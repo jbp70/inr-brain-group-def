@@ -1,0 +1,6 @@
+# torch is installed separately from the CUDA 12.6 wheel index (see README):
+#   pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+numpy
+scipy
+nibabel
+pytest

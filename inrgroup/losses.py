@@ -1,0 +1,266 @@
+"""Losses and regularisers at sampled template-space points (design 6).
+
+Inputs (one group of N subjects, K = P k^3 points shared by all subjects, ordered [P, k, k, k]):
+w [N, K] sampled intensities, s [N, K, C] sampled one-hot labels, d [N, K, 3] centered
+displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
+
+* Soft Dice per subject (or pair) and class: (2 sum a b + eps) / (sum a + sum b + eps) over the
+  points, background excluded, then the mean over the present classes (sum a + sum b > 1e-3);
+  no present class gives 1 (the sibling's `soft_dice` rule with sums over points).
+  Template: leave-one-out P_-i = (sum_j s_j - s_i) / (N - 1), gradients through the template.
+  Pairs: unordered i < j (all, or a random subset), intersections from one einsum.
+* Patch LNCC (squared): box means over a w^3 window (avg_pool3d, stride 1, no padding) of
+  [a, b, a^2, b^2, ab] on each patch; cc = cov^2 / (var_a var_b + eps). ROI per window: the
+  window sum of the foreground probability > 1e-3 (no gradient); masked mean per subject/pair.
+  Template: a = w_i, b = LOO template, ROI from the inclusive template foreground. Pairs: the
+  Dice pairs, ROI from max(fg_i, fg_j).
+* Smoothness: (1/3) sum_a mean(((d[p + e_a] - d[p]) / h)^2) over points and components.
+* Jacobian: J = I + grad d by central differences on the (k - 2)^3 interior lattice points;
+  folding penalty mean(relu(tau - det J)); fold_frac = mean(det J <= 0).
+"""
+from dataclasses import asdict, dataclass, fields
+
+import torch
+import torch.nn.functional as F
+
+PRESENT_THRESHOLD = 1e-3
+NCC_ROI_THRESHOLD = 1e-3
+
+
+# ------------------------------------------------------------------ soft Dice
+def _dice_from_sums(inter, total, eps, exclude_background):
+    """Present-class mean Dice [B] from per-class sums [B, C]."""
+    if exclude_background:
+        inter, total = inter[..., 1:], total[..., 1:]
+    dice = (2.0 * inter + eps) / (total + eps)
+    present = (total > PRESENT_THRESHOLD).to(dice.dtype)
+    count = present.sum(-1)
+    mean = (dice * present).sum(-1) / count.clamp(min=1.0)
+    return torch.where(count > 0, mean, torch.ones_like(mean))
+
+
+def soft_dice_points(a, b, eps=1e-5, exclude_background=True):
+    """Soft Dice [B] of point one-hots a [B, K, C] and b [B | 1, K, C]."""
+    inter = (a * b).sum(1)
+    total = a.sum(1) + b.sum(1)
+    return _dice_from_sums(inter, total, eps, exclude_background)
+
+
+def template_dice_loo(s, eps=1e-5):
+    """(loss, dice [N]): soft Dice of s_i vs the leave-one-out template (sum_j s_j - s_i) / (N - 1)."""
+    n = s.shape[0]
+    if n < 2:
+        raise ValueError("the leave-one-out template needs N >= 2")
+    tmpl = (s.sum(0, keepdim=True) - s) / (n - 1)
+    dice = soft_dice_points(s, tmpl, eps)
+    return (1.0 - dice).mean(), dice
+
+
+def pair_index(n, max_pairs=0, generator=None):
+    """(i, j) long tensors of unordered pairs i < j: all of them, or ``max_pairs`` random ones."""
+    ij = torch.triu_indices(int(n), int(n), offset=1)
+    count = ij.shape[1]
+    if count == 0:
+        raise ValueError("pairs need N >= 2")
+    if 0 < int(max_pairs) < count:
+        keep = torch.randperm(count, generator=generator)[:int(max_pairs)].sort().values
+        ij = ij[:, keep]
+    return ij[0], ij[1]
+
+
+def pair_dice(s, pairs, eps=1e-5):
+    """(loss, dice [P]) of soft Dice between s_i and s_j over the pairs (i, j).
+
+    The intersections of all subject pairs come from one einsum over [N, K, C]."""
+    i, j = pairs
+    i, j = i.to(s.device), j.to(s.device)
+    inter = torch.einsum("akc,bkc->abc", s, s)[i, j]
+    sums = s.sum(1)
+    dice = _dice_from_sums(inter, sums[i] + sums[j], eps, True)
+    return (1.0 - dice).mean(), dice
+
+
+# ------------------------------------------------------------------ patch LNCC
+def check_window(window, patch_size):
+    if isinstance(window, bool) or int(window) != window:
+        raise ValueError("LNCC window must be an integer, got {!r}".format(window))
+    window = int(window)
+    if window < 3 or window % 2 == 0 or window > int(patch_size):
+        raise ValueError("LNCC window must be odd, >= 3 and <= the patch size {}, got {}".format(
+            patch_size, window))
+    return window
+
+
+def patch_lncc(a, b, roi_fg, window=9, eps=1e-7):
+    """Masked mean squared LNCC [B] of patches a, b [B, P, k, k, k] (b and ``roi_fg`` may have
+    B = 1). Box means over window^3 (no padding: (k - w + 1)^3 windows per patch); ROI =
+    windows whose foreground sum is > 1e-3 (no gradient)."""
+    k = a.shape[-1]
+    window = check_window(window, k)
+    a, b = torch.broadcast_tensors(a, b)
+    bsz, p = a.shape[0], a.shape[1]
+    stack = torch.stack([a, b, a * a, b * b, a * b], dim=2).reshape(bsz * p, 5, k, k, k)
+    m = F.avg_pool3d(stack, window, stride=1)
+    mu_a, mu_b, m_aa, m_bb, m_ab = m.unbind(1)
+    cov = m_ab - mu_a * mu_b
+    var_a = (m_aa - mu_a * mu_a).clamp(min=0.0)
+    var_b = (m_bb - mu_b * mu_b).clamp(min=0.0)
+    cc = (cov * cov / (var_a * var_b + eps)).reshape(bsz, -1)
+    with torch.no_grad():
+        fg = roi_fg.to(a.dtype).expand(bsz, -1, -1, -1, -1).reshape(bsz * p, 1, k, k, k)
+        roi = (F.avg_pool3d(fg, window, stride=1) * float(window ** 3) > NCC_ROI_THRESHOLD)
+        roi = roi.to(a.dtype).reshape(bsz, -1)
+    return (cc * roi).sum(-1) / roi.sum(-1).clamp(min=1.0)
+
+
+def _patches(v, patch_shape):
+    return v.reshape((v.shape[0],) + tuple(patch_shape))
+
+
+def template_lncc_loo(w, fg_tmpl, patch_shape, window=9, eps=1e-7):
+    """(loss, ncc [N]): LNCC of w_i [N, K] vs the leave-one-out template (sum_j w_j - w_i) / (N - 1),
+    ROI from the inclusive template foreground ``fg_tmpl`` [K]."""
+    n = w.shape[0]
+    if n < 2:
+        raise ValueError("the leave-one-out template needs N >= 2")
+    tmpl = (w.sum(0, keepdim=True) - w) / (n - 1)
+    ncc = patch_lncc(_patches(w, patch_shape), _patches(tmpl, patch_shape),
+                     _patches(fg_tmpl.reshape(1, -1), patch_shape), window, eps)
+    return (1.0 - ncc).mean(), ncc
+
+
+def pair_lncc(w, fg, pairs, patch_shape, window=9, eps=1e-7):
+    """(loss, ncc [P]): LNCC of w_i vs w_j over the pairs, ROI from max(fg_i, fg_j) (fg [N, K])."""
+    i, j = pairs
+    i, j = i.to(w.device), j.to(w.device)
+    roi_fg = torch.maximum(fg[i], fg[j])
+    ncc = patch_lncc(_patches(w[i], patch_shape), _patches(w[j], patch_shape),
+                     _patches(roi_fg, patch_shape), window, eps)
+    return (1.0 - ncc).mean(), ncc
+
+
+# ------------------------------------------------------------------ regularisers
+def _lattice(d, patch_shape):
+    return d.reshape((d.shape[0],) + tuple(patch_shape) + (3,))       # [N, P, k, k, k, 3]
+
+
+def smoothness_patches(d, patch_shape, h):
+    """(1/3) sum_a mean(((d[p + e_a] - d[p]) / h)^2) over the patch lattices (mm / mm)."""
+    v = _lattice(d, patch_shape)
+    k = v.shape[2]
+    total = 0.0
+    for axis in (2, 3, 4):
+        diff = (v.narrow(axis, 1, k - 1) - v.narrow(axis, 0, k - 1)) / float(h)
+        total = total + diff.square().mean()
+    return total / 3.0
+
+
+def jacobian_det_patches(d, patch_shape, h):
+    """det(I + grad d) [N, P, k - 2, k - 2, k - 2] by central differences on the interior points."""
+    v = _lattice(d, patch_shape)
+    inner = slice(1, -1)
+    cols = []
+    for axis in (2, 3, 4):
+        hi = [slice(None), slice(None), inner, inner, inner, slice(None)]
+        lo = list(hi)
+        hi[axis] = slice(2, None)
+        lo[axis] = slice(None, -2)
+        cols.append((v[tuple(hi)] - v[tuple(lo)]) / (2.0 * float(h)))   # d d / d x_axis, [..., 3]
+    # J[c][a] = delta_ca + d d_c / d x_a
+    j = [[cols[a][..., c] + (1.0 if a == c else 0.0) for a in range(3)] for c in range(3)]
+    return (j[0][0] * (j[1][1] * j[2][2] - j[1][2] * j[2][1])
+            - j[0][1] * (j[1][0] * j[2][2] - j[1][2] * j[2][0])
+            + j[0][2] * (j[1][0] * j[2][1] - j[1][1] * j[2][0]))
+
+
+def fold_penalty(det, tau=0.05):
+    """mean(relu(tau - det J)): penalizes folds and extreme compression."""
+    return F.relu(tau - det).mean()
+
+
+# ------------------------------------------------------------------ total
+@dataclass
+class LossConfig:
+    lambda_dice_tmpl: float = 1.0
+    lambda_dice_pair: float = 1.0
+    lambda_ncc_tmpl: float = 1.0
+    lambda_ncc_pair: float = 1.0
+    lambda_smooth: float = 1.0
+    lambda_fold: float = 1.0
+    fold_tau: float = 0.05
+    ncc_window: int = 9
+    max_pairs: int = 0                 # 0 = all unordered pairs
+    dice_eps: float = 1e-5
+    ncc_eps: float = 1e-7
+
+    def __post_init__(self):
+        weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
+                   self.lambda_smooth, self.lambda_fold]
+        if any(float(v) < 0 for v in weights):
+            raise ValueError("loss weights must be >= 0")
+        if not any(float(v) > 0 for v in weights[:4]):
+            raise ValueError("at least one similarity weight (Dice / LNCC, template / pair) must be > 0")
+        if int(self.max_pairs) < 0:
+            raise ValueError("max_pairs must be >= 0")
+
+    def to_dict(self):
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, d):
+        known = {f.name for f in fields(cls)}
+        unknown = set(d) - known
+        if unknown:
+            raise ValueError("unknown LossConfig keys: {}".format(sorted(unknown)))
+        return cls(**d)
+
+
+def compute_losses(w, s, d, patch_shape, h, cfg, generator=None):
+    """All losses of one step (design 6.4). Returns a dict of scalar tensors:
+    ``total`` (weighted sum, with gradient), the unweighted terms ``loss_<term>`` and the
+    detached logging values ``dice_tmpl``, ``dice_pair``, ``ncc_tmpl``, ``ncc_pair`` (means) and
+    ``fold_frac``. LNCC and smoothness terms with weight 0 are not computed (their keys are
+    absent); the Dice values and the Jacobian (for ``fold_frac``) are always computed, without a
+    graph when their weight is 0."""
+    n = w.shape[0]
+    if n < 2:
+        raise ValueError("compute_losses needs a group of N >= 2")
+    pairs = pair_index(n, cfg.max_pairs, generator)
+    out = {}
+    total = w.new_zeros(())
+
+    def term(name, weight, fn):
+        nonlocal total
+        if float(weight) > 0:
+            loss, values = fn()
+            total = total + float(weight) * loss
+        else:
+            with torch.no_grad():
+                loss, values = fn()
+        out["loss_" + name] = loss
+        return values
+
+    out["dice_tmpl"] = term("dice_tmpl", cfg.lambda_dice_tmpl, lambda: template_dice_loo(s, cfg.dice_eps)).mean().detach()
+    out["dice_pair"] = term("dice_pair", cfg.lambda_dice_pair, lambda: pair_dice(s, pairs, cfg.dice_eps)).mean().detach()
+    if cfg.lambda_ncc_tmpl > 0 or cfg.lambda_ncc_pair > 0:
+        fg = s[..., 1:].sum(-1)
+    if cfg.lambda_ncc_tmpl > 0:
+        ncc = term("ncc_tmpl", cfg.lambda_ncc_tmpl,
+                   lambda: template_lncc_loo(w, fg.mean(0), patch_shape, cfg.ncc_window, cfg.ncc_eps))
+        out["ncc_tmpl"] = ncc.mean().detach()
+    if cfg.lambda_ncc_pair > 0:
+        ncc = term("ncc_pair", cfg.lambda_ncc_pair,
+                   lambda: pair_lncc(w, fg, pairs, patch_shape, cfg.ncc_window, cfg.ncc_eps))
+        out["ncc_pair"] = ncc.mean().detach()
+    if cfg.lambda_smooth > 0:
+        out["loss_smooth"] = smoothness_patches(d, patch_shape, h)
+        total = total + float(cfg.lambda_smooth) * out["loss_smooth"]
+
+    def fold():
+        det = jacobian_det_patches(d, patch_shape, h)
+        return fold_penalty(det, cfg.fold_tau), det
+
+    det = term("fold", cfg.lambda_fold, fold)
+    out["fold_frac"] = (det <= 0).to(d.dtype).mean().detach()
+    out["total"] = total
+    return out
