@@ -19,8 +19,10 @@ pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
 pip install -r requirements.txt
 ```
 
-Dependencies are limited to torch, numpy, scipy, nibabel and the standard library. The code
-works with numpy 1.26 and 2.x and avoids APIs newer than torch 2.8 (no `torch.compile`).
+Dependencies are limited to torch, numpy, scipy, nibabel and the standard library. The
+requirements pin numpy 1.26.4, scipy 1.15.3 and nibabel 5.3.3, the versions in the cluster
+container, so local tests match the cluster. The code avoids APIs newer than torch 2.8 (no
+`torch.compile`).
 
 ## Tests
 

@@ -1,6 +1,8 @@
 # torch is installed separately from the CUDA 12.6 wheel index (see README):
 #   pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cu126
-numpy
-scipy
-nibabel
+# Pinned to the versions in the cluster container (NGC PyTorch 25.06) so local tests catch
+# version-specific behaviour (e.g. numpy 1.26 vs 2.x type promotion).
+numpy==1.26.4
+scipy==1.15.3
+nibabel==5.3.3
 pytest

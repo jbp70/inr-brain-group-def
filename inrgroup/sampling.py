@@ -45,7 +45,7 @@ def sample_labels_onehot(labels, pts, grid, n_classes=19):
 
 
 def _step_seed(seed, step):
-    return int(np.random.SeedSequence([int(seed), int(step)]).generate_state(1, dtype=np.uint64)[0] >> 1)
+    return int(np.random.SeedSequence([int(seed), int(step)]).generate_state(1, dtype=np.uint64)[0]) >> 1  # Python int shift: numpy 1.26 rejects uint64 >> int
 
 
 class PatchSampler:

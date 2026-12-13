@@ -42,7 +42,7 @@ EXIT_NONFINITE = 3
 
 
 def _seed_for(seed, step, stream):
-    return int(np.random.SeedSequence([int(seed), int(step), int(stream)]).generate_state(1, dtype=np.uint64)[0] >> 1)
+    return int(np.random.SeedSequence([int(seed), int(step), int(stream)]).generate_state(1, dtype=np.uint64)[0]) >> 1  # Python int shift: numpy 1.26 rejects uint64 >> int
 
 
 def flip_axes_for_step(seed, step, prob):

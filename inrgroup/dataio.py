@@ -93,7 +93,7 @@ class GroupDataset(Dataset):
 
 
 def _epoch_seed(seed, epoch):
-    return int(np.random.SeedSequence([int(seed), int(epoch)]).generate_state(1, dtype=np.uint64)[0] >> 1)
+    return int(np.random.SeedSequence([int(seed), int(epoch)]).generate_state(1, dtype=np.uint64)[0]) >> 1  # Python int shift: numpy 1.26 rejects uint64 >> int
 
 
 class GroupBatchSampler(Sampler):
