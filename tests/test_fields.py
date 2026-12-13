@@ -119,6 +119,58 @@ def test_warp_zero_field_is_identity(device, rng):
     assert torch.equal(FL.warp_nearest(labs, zero, GRID), labs)
 
 
+def test_compose_grid_matches_evaluator(device, rng):
+    a = _random_field(GRID.shape, rng, 4.0)
+    b = _random_field(GRID.shape, rng, 4.0)                 # a pushes points outside: border clamping
+    out = FL.compose_grid(torch.from_numpy(a).to(device), torch.from_numpy(b).to(device)).cpu().numpy()
+    coords = _np_coords(a)
+    ref = a + np.stack([ndimage.map_coordinates(b[..., c], coords, order=1, mode="nearest", prefilter=False)
+                        for c in range(3)], -1)
+    assert np.max(np.abs(out - ref)) < 1e-5
+    hi = (np.array(GRID.shape) - 1)[:, None, None, None]
+    assert (~np.all((coords >= 0) & (coords <= hi), axis=0)).sum() > 50
+    sib = _sibling_fields()
+    if sib is not None:
+        assert np.max(np.abs(out - sib.compose(a, b))) < 1e-5
+
+
+def _smooth_invertible(shape, rng, max_vox, sigma=4.0):
+    f = np.stack([ndimage.gaussian_filter(rng.standard_normal(shape), sigma) for _ in range(3)], -1)
+    return (f * (max_vox / np.sqrt((f ** 2).sum(-1)).max())).astype(np.float32)
+
+
+@pytest.mark.parametrize("spacing", [(1.0, 1.0, 1.0), (1.0, 2.0, 1.5)], ids=["iso", "aniso"])
+def test_invert_fixed_point(device, rng, spacing):
+    grid = Grid((32, 30, 28), spacing)
+    f_vox = _smooth_invertible(grid.shape, rng, 3.0)
+    assert _np_jacobian(f_vox).min() > 0.2                  # a smooth, invertible test field
+    s = np.array(spacing, np.float32)
+    fwd = torch.from_numpy(f_vox * s).to(device)
+    mask = torch.zeros(grid.shape, dtype=torch.bool, device=device)
+    mask[4:-4, 4:-4, 4:-4] = True
+    inv, st = FL.invert_fixed_point(fwd, grid, iters=50, tol=1e-4, mask=mask)
+    assert inv.shape == fwd.shape and inv.dtype == torch.float32
+    assert st["converged"] and 1 < st["iters"] < 50 and st["max_step"] < 1e-4
+    sv = torch.tensor(spacing, device=device)
+    res = FL.compose_grid(inv / sv, fwd / sv).abs().max(-1).values           # voxels
+    assert float(res[4:-4, 4:-4, 4:-4].max()) < 1e-3
+    assert st["residual_max_mm"] < 1e-3 * max(spacing) * 3 and st["nonconverged_frac"] == 0.0
+    assert st["residual_mean_mm"] <= st["residual_max_mm"]
+    # The forward composition (the evaluator's inv_err_fwd) is limited by trilinear interpolation
+    # of the inverse (~0.04 voxel for this 3-voxel field), not by the fixed point.
+    res_fwd = FL.compose_grid(fwd / sv, inv / sv).abs().max(-1).values
+    assert float(res_fwd[6:-6, 6:-6, 6:-6].max()) < 0.1
+    sib = _sibling_fields()
+    if sib is not None:
+        e = sib.norm_mm(sib.compose(inv.cpu().numpy() / s, f_vox), spacing)
+        assert float(e[4:-4, 4:-4, 4:-4].max()) < 1e-3 * max(spacing) * 3
+
+
+def test_invert_zero_field(device):
+    inv, st = FL.invert_fixed_point(torch.zeros(GRID.shape + (3,), device=device), GRID)
+    assert float(inv.abs().max()) == 0.0 and st["iters"] == 1 and st["converged"]
+
+
 def _np_jacobian(u):
     g = [[np.gradient(u[..., c].astype(np.float64), axis=a) for a in range(3)] for c in range(3)]
     j = np.zeros(u.shape[:3] + (3, 3))

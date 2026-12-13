@@ -120,6 +120,70 @@ def warp_nearest(labels, fwd_mm, grid):
     return out
 
 
+# ------------------------------------------------------------------ composition / inverse
+def _sample_border(f_vox, q):
+    """Trilinear samples of a voxel field f_vox [X, Y, Z, 3] at voxel coordinates q [X, Y, Z, 3],
+    coordinates clamped to the grid (scipy map_coordinates order 1, mode='nearest')."""
+    shape = tuple(f_vox.shape[:3])
+    half = torch.tensor([(n - 1) / 2.0 if n > 1 else 1.0 for n in shape], dtype=q.dtype, device=q.device)
+    g = (q / half - 1.0).flip(-1)[None]
+    v = F.grid_sample(f_vox.permute(3, 0, 1, 2)[None], g, mode="bilinear", padding_mode="border",
+                      align_corners=True)[0]
+    return v.permute(1, 2, 3, 0)
+
+
+def _identity_vox(shape, ref):
+    axes = [torch.arange(n, device=ref.device, dtype=ref.dtype) for n in shape]
+    return torch.stack(torch.meshgrid(*axes, indexing="ij"), dim=-1)
+
+
+def compose_grid(a_vox, b_vox):
+    """Voxel displacement of (p -> p + a(p)) followed by b: u(p) = a(p) + b(p + a(p)), on a's
+    grid [X, Y, Z, 3]; b is sampled trilinearly with border clamping (evaluation/fields.py compose)."""
+    a = a_vox.float()
+    b = b_vox.float()
+    return a + _sample_border(b, _identity_vox(tuple(a.shape[:3]), a) + a)
+
+
+def invert_fixed_point(fwd_mm, grid, iters=50, tol=1e-4, mask=None):
+    """Inverse of a forward field by fixed-point iteration (design 8, step 4).
+
+    ``fwd_mm`` [X, Y, Z, 3] mm on ``grid``; with f = fwd / s, e_0 = -f and
+    e_{k+1}(p) = -f(p + e_k(p)) (trilinear, border clamping) until max |e_{k+1} - e_k| < ``tol``
+    voxels or ``iters`` iterations. Returns (inv_mm [X, Y, Z, 3] float32, stats) with stats
+    {iters, max_step (voxels, last iteration), converged, residual_mean_mm, residual_max_mm,
+    nonconverged_frac}: the residual |e(p) + f(p + e(p))| in mm (the evaluator's inv_err_inv
+    term) over ``mask`` (bool [X, Y, Z], e.g. subject image > 0; all voxels if None), and the
+    fraction of those voxels with residual > 0.1 mm."""
+    grid = _grid(grid)
+    if tuple(fwd_mm.shape) != grid.shape + (3,):
+        raise ValueError("field {} does not match the grid {}".format(tuple(fwd_mm.shape), grid.shape))
+    s = _spacing(grid, fwd_mm.float())
+    f = fwd_mm.float() / s
+    p = _identity_vox(grid.shape, f)
+    e = -f
+    used, step = 0, float("nan")
+    with torch.no_grad():
+        for k in range(int(iters)):
+            e_new = -_sample_border(f, p + e)
+            step = float((e_new - e).abs().max())
+            e = e_new
+            used = k + 1
+            if step < tol:
+                break
+        res = torch.linalg.vector_norm((e + _sample_border(f, p + e)) * s, dim=-1)
+        m = torch.ones(grid.shape, dtype=torch.bool, device=f.device) if mask is None else mask.bool()
+        r = res[m]
+        if r.numel():
+            stats = {"residual_mean_mm": float(r.mean()), "residual_max_mm": float(r.max()),
+                     "nonconverged_frac": float((r > 0.1).float().mean())}
+        else:
+            stats = {"residual_mean_mm": float("nan"), "residual_max_mm": float("nan"),
+                     "nonconverged_frac": float("nan")}
+    stats.update(iters=used, max_step=step, converged=bool(step < tol))
+    return e * s, stats
+
+
 # ------------------------------------------------------------------ Jacobian / folding
 def jacobian_det_grid(d_vox):
     """det(I + grad u) of a voxel displacement [..., X, Y, Z, 3] by the np.gradient rule

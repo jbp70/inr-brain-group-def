@@ -1,0 +1,95 @@
+#!/bin/bash
+#SBATCH --job-name=inr-predict
+#SBATCH -A qtim
+#SBATCH -p rtx8000
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=3
+#SBATCH --mem=96G
+#SBATCH --time=04:00:00
+#SBATCH --output=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.out
+#SBATCH --error=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.err
+#
+# Groupwise prediction on the processed Mindboggle grid (python -m inrgroup.predict, all subjects,
+# N = 101) in pt_nv.sif, then the sibling evaluator's check-convention and a template-only
+# evaluation (--pairs none). The full pairwise evaluation runs separately on the basic partition
+# (slurm/eval_mindboggle.sh); its command is printed at the end. DO NOT submit without Jay's approval.
+#
+# Outputs: $OUT (default $PROJ/inr_runs/results/predict_mindboggle/$NAME): <subject_dir>_{fwd,inv,
+# moved,moved_seg}.nii.gz, atlas.nii.gz, atlas_seg.nii.gz, predict.json (done marker),
+# convention.json, eval_template/.
+#
+# Submit (from the repo clone):
+#   CKPT=$PROJ/inr_runs/results/v0_fourier_n16/ckpt/best.pt NAME=v0_fourier_n16_best sbatch slurm/predict_mindboggle.sh
+#
+# Environment overrides: CKPT (required), NAME (method name / output folder, required), PROCESSED
+# (default $PROJ/data/processed/mindboggle), BGR_REPO (default $PROJ/brain-group-rad), OUT,
+# SUBJECTS_FILE (optional subject list), ENC_CHUNK (subjects per encoder chunk, 8), STORE_DEVICE
+# (cuda | cpu: where the encoder features are kept, default cuda; cpu if the GPU runs out of memory),
+# POINT_CHUNK (131072), SUBJECT_CHUNK (32), EVAL_PAIRS (default none), OVERWRITE (1 = --overwrite),
+# EXTRA (more inrgroup.predict flags), REPO, SIF.
+set -uo pipefail
+PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
+REPO=${REPO:-$PROJ/inr-brain-group-def}
+SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/pt_nv.sif}
+PROCESSED=${PROCESSED:-$PROJ/data/processed/mindboggle}
+BGR_REPO=${BGR_REPO:-$PROJ/brain-group-rad}
+CKPT=${CKPT:?set CKPT (checkpoint path)}
+NAME=${NAME:?set NAME (method name)}
+OUT=${OUT:-$PROJ/inr_runs/results/predict_mindboggle/$NAME}
+SUBJECTS_FILE=${SUBJECTS_FILE:-}
+ENC_CHUNK=${ENC_CHUNK:-8}
+STORE_DEVICE=${STORE_DEVICE:-cuda}
+POINT_CHUNK=${POINT_CHUNK:-131072}
+SUBJECT_CHUNK=${SUBJECT_CHUNK:-32}
+EVAL_PAIRS=${EVAL_PAIRS:-none}
+OVERWRITE=${OVERWRITE:-0}
+EXTRA=${EXTRA:-}
+JOB=${SLURM_JOB_ID:-manual}
+export PYTHONDONTWRITEBYTECODE=1 BGR_REPO
+export TMPDIR=/scratch/$JOB
+[ -f "$CKPT" ] || { echo "missing checkpoint $CKPT"; exit 2; }
+[ -f "$BGR_REPO/evaluation/evaluate.py" ] || { echo "missing $BGR_REPO/evaluation/evaluate.py"; exit 2; }
+mkdir -p "$TMPDIR" "$OUT"
+echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1)  evaluator $(git -C "$BGR_REPO" log --oneline -1)"
+echo "checkpoint $CKPT  name $NAME  out $OUT"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+run() {
+    singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' \
+        inr "$REPO" "$@" </dev/null
+}
+run_eval() {
+    singularity exec -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python -m evaluation "$@"' \
+        ev "$BGR_REPO" "$@" </dev/null
+}
+SEL=()
+[ -n "$SUBJECTS_FILE" ] && SEL=(--subjects-file "$SUBJECTS_FILE")
+
+echo "=== 1 predict ==="
+ARGS=(-m inrgroup.predict --checkpoint "$CKPT" --processed-dir "$PROCESSED" ${SEL[@]+"${SEL[@]}"} --out "$OUT"
+      --encoder-chunk "$ENC_CHUNK" --store-device "$STORE_DEVICE" --point-chunk "$POINT_CHUNK"
+      --subject-chunk "$SUBJECT_CHUNK" --device cuda)
+[ "$OVERWRITE" = "1" ] && ARGS+=(--overwrite)
+# shellcheck disable=SC2206
+ARGS+=($EXTRA)
+run "${ARGS[@]}" || exit $?
+FWD="$OUT/{subject_dir}_fwd.nii.gz"
+INV="$OUT/{subject_dir}_inv.nii.gz"
+MOVED="$OUT/{subject_dir}_moved.nii.gz"
+CONV="--components xyz --signs +++ --units mm"
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+echo "=== 2 evaluation check-convention ==="
+run_eval check-convention --processed-dir "$PROCESSED" ${SEL[@]+"${SEL[@]}"} --fwd "$FWD" --inv "$INV" --moved "$MOVED" \
+    --out "$OUT/convention.json" || exit $?
+echo "=== 3 template-only evaluation (--pairs $EVAL_PAIRS) ==="
+# shellcheck disable=SC2086
+run_eval run --processed-dir "$PROCESSED" ${SEL[@]+"${SEL[@]}"} --method "$NAME" --fwd "$FWD" --inv "$INV" \
+    --atlas "$OUT/atlas.nii.gz" --atlas-seg "$OUT/atlas_seg.nii.gz" $CONV --pairs "$EVAL_PAIRS" --workers 3 \
+    --out "$OUT/eval_template" || exit $?
+EVAL_SEL=""
+[ -n "$SUBJECTS_FILE" ] && EVAL_SEL=" SUBJECTS_FILE=$SUBJECTS_FILE"
+echo "Full pairwise evaluation (basic partition; ask Jay before submitting):"
+echo "  METHOD=$NAME FIELDS=$OUT$EVAL_SEL sbatch slurm/eval_mindboggle.sh"
+echo "finished predict_mindboggle exit code 0"
+exit 0
