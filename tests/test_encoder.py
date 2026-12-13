@@ -77,8 +77,12 @@ def test_streaming_equals_unchunked(device, group_blocks, chunk):
         stored = enc(images.cpu(), chunk=chunk, store_device="cpu")
     assert all(g.device == images.device for g in out.grids)
     assert all(g.device.type == "cpu" for g in stored.grids + stored.means)
-    assert _max_diff(out, ref) <= 1e-5
-    assert _max_diff(stored, ref) <= 1e-5
+    # cuDNN may pick different conv algorithms for different batch sizes (8.7e-6 on the GTX 1080;
+    # other GPUs differ), so the float32 CUDA bound is loose; the float64 check below is the
+    # exactness proof.
+    tol = 1e-5 if device.type == "cpu" else 5e-5
+    assert _max_diff(out, ref) <= tol
+    assert _max_diff(stored, ref) <= tol
     # float64 with the default backends: exact up to rounding on every device.
     enc = enc.double()
     with torch.no_grad():
