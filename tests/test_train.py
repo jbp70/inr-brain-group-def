@@ -1,0 +1,104 @@
+import json
+import os
+import subprocess
+import sys
+
+import pytest
+import torch
+
+from inrgroup import compat
+from inrgroup.synthetic import write_npy_export
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SHAPE = (24, 28, 24)
+BASE = ["--grid", "24,28,24", "--enc-widths", "8,16,16", "--feature-dim", "8", "--hidden", "16", "--layers", "2",
+        "--group-size", "3", "--patches", "4", "--patch-size", "5", "--ncc-window", "5", "--workers", "0",
+        "--log-every", "1", "--warmup", "2", "--lr", "1e-3", "--val-n", "3", "--val-groups", "1",
+        "--device", "cpu", "--seed", "0"]
+
+
+@pytest.fixture(scope="module")
+def export(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("export"))
+    write_npy_export(root, n_train=7, n_val=3, shape=SHAPE, seed=3)
+    return root
+
+
+def _train(export, run_dir, *extra):
+    cmd = [sys.executable, "-m", "inrgroup.train", "--export-root", export, "--run-dir", str(run_dir)] + BASE + list(extra)
+    return subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=600)
+
+
+def _records(run_dir, kind):
+    with open(os.path.join(str(run_dir), "metrics.jsonl")) as f:
+        recs = [json.loads(l) for l in f if l.strip()]
+    return [r for r in recs if r["type"] == kind]
+
+
+def _ok(res):
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+
+
+def test_train_cli_resume_and_mismatch(export, tmp_path):
+    run = tmp_path / "run"
+    _ok(_train(export, run, "--steps", "6", "--val-every", "3", "--ckpt-every", "3"))
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2, 3, 4, 5, 6]
+    for key in ("total", "loss_dice_tmpl", "loss_dice_pair", "loss_ncc_tmpl", "loss_ncc_pair", "loss_smooth",
+                "loss_fold", "lr", "step_s", "data_wait_s", "gpu_peak_allocated_mib", "gpu_peak_reserved_mib",
+                "nonfinite", "k_points"):
+        assert key in tr[0], key
+    assert tr[0]["k_points"] == 4 * 5 ** 3 and all(r["nonfinite"] == 0 for r in tr)
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [3, 6]
+    for m in ("pair_dice", "tmpl_dice_loo", "fold_pct", "lncc_tmpl", "centrality_mm"):
+        assert "val/" + m in val[0] and "val/%s_identity" % m in val[0]
+    assert val[0]["val/centrality_mm"] < 1e-4
+    with open(os.path.join(str(run), "config.json")) as f:
+        cfg = json.load(f)
+    for key in ("args", "model_config", "loss_config", "git_sha", "torch"):
+        assert key in cfg
+    assert cfg["model_config"]["grid_shape"] == list(SHAPE) and cfg["model_config"]["hidden"] == 16
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["step"] == 6
+    assert os.path.isfile(os.path.join(str(run), "ckpt", "best.pt"))
+
+    # Same command with more steps: resumes at step 6, metrics continue.
+    res = _train(export, run, "--steps", "10", "--val-every", "3", "--ckpt-every", "3")
+    _ok(res)
+    assert "resumed" in res.stderr + res.stdout
+    assert [r["step"] for r in _records(run, "train")] == list(range(1, 11))
+    assert [r["step"] for r in _records(run, "val")] == [3, 6, 9, 10]
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["step"] == 10
+    steps = {int(s["step"]) for s in ck["optimizer"]["state"].values()}
+    assert steps == {10}                                  # optimizer state restored and continued
+    with open(os.path.join(str(run), "config.json")) as f:
+        assert json.load(f)["resumed_at_step"] == 6
+
+    # A different ModelConfig on resume of this run dir exits 2 and leaves the run untouched.
+    res = _train(export, run, "--steps", "12", "--hidden", "24")
+    assert res.returncode == 2, res.stderr[-2000:]
+    assert "ModelConfig" in res.stderr
+    assert compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))["step"] == 10
+
+
+def test_train_resume_is_exact(export, tmp_path):
+    """--max-steps-this-run 4 then the same command == one uninterrupted run (CPU, deterministic)."""
+    args = ["--steps", "8", "--val-every", "0", "--ckpt-every", "100"]
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(export, a, *args, "--max-steps-this-run", "4"))
+    assert compat.torch_load(os.path.join(str(a), "ckpt", "last.pt"))["step"] == 4
+    assert [r["step"] for r in _records(a, "train")] == [1, 2, 3, 4]
+    _ok(_train(export, a, *args))
+    _ok(_train(export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == list(range(1, 9))
+    for x, y in zip(ra, rb):
+        assert x["total"] == pytest.approx(y["total"], rel=1e-5, abs=1e-7)
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa = compat.torch_load(os.path.join(str(a), "ckpt", "last.pt"))["model"]
+    sb = compat.torch_load(os.path.join(str(b), "ckpt", "last.pt"))["model"]
+    for k in sa:
+        assert torch.allclose(sa[k], sb[k], rtol=1e-5, atol=1e-6), k
+    assert [r["step"] for r in _records(a, "val")] == [8]   # validation at the end
