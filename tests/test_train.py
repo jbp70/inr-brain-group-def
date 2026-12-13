@@ -83,6 +83,29 @@ def test_train_cli_resume_and_mismatch(export, tmp_path):
     assert compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))["step"] == 10
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_train_cli_amp_resume(export, tmp_path):
+    """--amp on CUDA: finite steps, the GradScaler state goes into ckpt/last.pt and the resumed
+    run continues from it."""
+    run = tmp_path / "run"
+    args = ["--device", "cuda", "--amp", "--steps", "6", "--val-every", "0", "--ckpt-every", "100"]
+    _ok(_train(export, run, *args, "--max-steps-this-run", "3"))
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["step"] == 3 and ck["args"]["amp"] is True
+    assert ck["scaler"]["scale"] == 65536.0 and ck["scaler"]["_growth_tracker"] == 3
+    res = _train(export, run, *args)
+    _ok(res)
+    assert "resumed" in res.stderr + res.stdout
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == list(range(1, 7))
+    assert all(r["nonfinite"] == 0 and r["gpu_peak_allocated_mib"] > 0 for r in tr)
+    assert all(r[k] == r[k] for r in tr for k in ("total", "loss_dice_pair", "grad_norm"))   # no NaN
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["step"] == 6 and ck["scaler"]["_growth_tracker"] == 6     # counted on from the resumed state
+    assert {int(s["step"]) for s in ck["optimizer"]["state"].values()} == {6}
+    assert [r["step"] for r in _records(run, "val")] == [6]
+
+
 def test_train_resume_is_exact(export, tmp_path):
     """--max-steps-this-run 4 then the same command == one uninterrupted run (CPU, deterministic)."""
     args = ["--steps", "8", "--val-every", "0", "--ckpt-every", "100"]

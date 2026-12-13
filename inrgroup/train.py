@@ -114,11 +114,13 @@ class Trainer:
             self.scaler.unscale_(self.optimizer)
             gn = torch.nn.utils.clip_grad_norm_(model.parameters(), self.clip if self.clip > 0 else float("inf"))
             grad_norm = float(gn)
-            if not self.amp and not math.isfinite(grad_norm):
+            if math.isfinite(grad_norm):
+                self.scaler.step(self.optimizer)
+            else:
+                # Skipped and reported like a non-finite loss, under AMP too (fp16 overflow); the
+                # scaler's update() below then lowers the loss scale (unscale_ recorded the infs).
                 finite = False
                 self.optimizer.zero_grad(set_to_none=True)
-            else:
-                self.scaler.step(self.optimizer)   # skips the update on inf/nan grads under AMP
             self.scaler.update()
         self.scheduler.step()
         out = {k: float(v.detach()) for k, v in losses.items()}
