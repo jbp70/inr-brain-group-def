@@ -1,4 +1,13 @@
-"""ModelConfig and GroupRegNet = GroupUNet encoder + deformation model (design 4.5)."""
+"""ModelConfig and GroupRegNet = GroupUNet encoder + deformation model (design 4.5, 5.4).
+
+Which modules exist depends on ``deformation`` and ``svf_residual``: ``centered_disp`` and
+``svf_coarse`` with a residual build the encoder feature heads and the point decoder;
+``svf_coarse`` adds the velocity head; ``svf_coarse`` without a residual builds neither feature
+heads nor a point decoder. Every parameter then receives a gradient in a training step for all
+``svf_coarse`` configurations and for ``centered_disp`` with the default ``feature_scales``
+(2, 4, 8). ``centered_disp`` with feature scales that omit 2 keeps the original, unused 2 mm
+decoder stage ``encoder.dec.0`` (gradient None) so that existing checkpoints load unchanged
+(round-3 NIT)."""
 from dataclasses import asdict, dataclass, fields
 from typing import Tuple
 
@@ -32,6 +41,10 @@ class ModelConfig:
     n_freqs: int = 6
     omega0: float = 30.0
     deformation: str = "centered_disp"
+    # svf_coarse only (design 5.4); validated and used only for that deformation.
+    svf_factor: int = 2                # velocity grid factor (2 mm at 1 mm spacing)
+    svf_steps: int = 7                 # scaling-and-squaring steps (0 = no integration)
+    svf_residual: bool = True          # centred INR residual on top of the coarse SVF
 
     def to_dict(self):
         d = asdict(self)
@@ -82,6 +95,13 @@ class ModelConfig:
         need(int(self.n_freqs) >= 0 and float(self.omega0) > 0, "n_freqs must be >= 0 and omega0 > 0")
         need(self.deformation in DEFORMATION_MODELS,
              "deformation must be one of {}".format(tuple(DEFORMATION_MODELS)))
+        if self.deformation == "svf_coarse":
+            need(isinstance(self.svf_factor, int) and self.svf_factor in levels,
+                 "svf_factor {!r} must be in {}".format(self.svf_factor, levels))
+            need(isinstance(self.svf_steps, int) and 0 <= self.svf_steps <= 12,
+                 "svf_steps must be an int in [0, 12], got {!r}".format(self.svf_steps))
+            need(isinstance(self.svf_residual, bool), "svf_residual must be a bool, got {!r}".format(
+                self.svf_residual))
 
     @property
     def cond_dim(self):
@@ -91,30 +111,41 @@ class ModelConfig:
 
 class GroupRegNet(nn.Module):
     """Encoder + deformation model. ``ckpt_encoder``: per-block checkpointing of the encoder;
-    ``ckpt_decoder``: point-chunk checkpointing of the decoder (rows of the flattened batch)."""
+    ``ckpt_decoder``: point-chunk checkpointing of the decoder (rows of the flattened batch).
+
+    For ``svf_coarse`` the encoder gets a velocity head at ``svf_factor``; without a residual
+    (``svf_residual`` False) it gets no feature heads (the stored ``feature_scales`` are unused)
+    and no point decoder is built, so no parameter is left without a gradient (module docstring)."""
 
     def __init__(self, cfg, ckpt_encoder=False, ckpt_decoder=None):
         super().__init__()
         cfg.validate()
         self.cfg = cfg
         self.grid = Grid(cfg.grid_shape, cfg.spacing)
+        svf = cfg.deformation == "svf_coarse"
+        point_decoder = not svf or bool(cfg.svf_residual)
         self.encoder = GroupUNet(in_ch=1, enc_widths=cfg.enc_widths, group_blocks=cfg.group_blocks,
-                                 norm=cfg.norm, feature_scales=cfg.feature_scales,
-                                 feature_dim=cfg.feature_dim, ckpt=ckpt_encoder)
-        if cfg.decoder == "fourier":
-            kw = dict(hidden=cfg.hidden, layers=cfg.layers, n_freqs=cfg.n_freqs)
-        else:
-            kw = dict(hidden=cfg.hidden, layers=cfg.layers, omega0=cfg.omega0)
-        decoder = build_decoder(cfg.decoder, cfg.cond_dim, **kw)
-        decoder.ckpt_chunk = ckpt_decoder
-        self.deformation = DEFORMATION_MODELS[cfg.deformation](decoder, self.grid)
+                                 norm=cfg.norm, feature_scales=cfg.feature_scales if point_decoder else (),
+                                 feature_dim=cfg.feature_dim, ckpt=ckpt_encoder,
+                                 velocity_factor=cfg.svf_factor if svf else 0)
+        decoder = None
+        if point_decoder:
+            if cfg.decoder == "fourier":
+                kw = dict(hidden=cfg.hidden, layers=cfg.layers, n_freqs=cfg.n_freqs)
+            else:
+                kw = dict(hidden=cfg.hidden, layers=cfg.layers, omega0=cfg.omega0)
+            decoder = build_decoder(cfg.decoder, cfg.cond_dim, **kw)
+            decoder.ckpt_chunk = ckpt_decoder
+        extra = dict(factor=cfg.svf_factor, steps=cfg.svf_steps, residual=cfg.svf_residual) if svf else {}
+        self.deformation = DEFORMATION_MODELS[cfg.deformation](decoder, self.grid, **extra)
 
     def _param_dtype(self):
         return self.encoder.stem.weight.dtype
 
     def encode(self, images, chunk=None, store_device=None, amp=False):
         """images [N, 1, X, Y, Z] on the template grid -> GroupFeatures in the parameter dtype
-        (float32; AMP runs the CNN under fp16 autocast on CUDA and casts the outputs back)."""
+        (float32; AMP runs the CNN under fp16 autocast on CUDA and casts the outputs, including
+        the velocity, back)."""
         if tuple(images.shape[2:]) != self.grid.shape:
             raise ValueError("image shape {} does not match grid_shape {}".format(
                 tuple(images.shape[2:]), self.grid.shape))
@@ -126,6 +157,10 @@ class GroupRegNet(nn.Module):
     def maps(self, feats, x_mm, subject_chunk=None):
         """x_mm [K, 3] template points -> T_i(x) [N, K, 3] mm."""
         return self.deformation.maps(feats, x_mm, subject_chunk)
+
+    def maps_parts(self, feats, x_mm, subject_chunk=None):
+        """x_mm [K, 3] -> `deformation.DeformationParts` (maps plus the parts the regularisers use)."""
+        return self.deformation.forward_parts(feats, x_mm, subject_chunk)
 
     def forward(self, images, x_mm):
         feats = self.encode(images)

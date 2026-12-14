@@ -3,10 +3,16 @@ import json
 import pytest
 import torch
 
-from inrgroup.coords import Grid
+from inrgroup import deformation, svf
+from inrgroup import fields as FL
+from inrgroup.coords import Grid, coarse_shape, sample_volume, voxel_center_points
 from inrgroup.decoders import FiLMSiren
-from inrgroup.deformation import DEFORMATION_MODELS, CenteredDisplacement, DeformationModel
+from inrgroup.deformation import DEFORMATION_MODELS, CenteredDisplacement, DeformationModel, SVFCoarse
+from inrgroup.encoder import GroupFeatures
+from inrgroup.losses import LossConfig, compute_losses
 from inrgroup.model import GroupRegNet, ModelConfig, build_model
+from inrgroup.sampling import PatchSampler, sample_labels_onehot
+from tests.test_svf import _smooth_velocity
 
 ODD = (21, 26, 19)
 KINDS = ["fourier", "siren"]
@@ -108,13 +114,19 @@ def test_subject_chunked_maps_and_displacements(device, kind):
 
 
 def test_registry_and_interface():
-    assert DEFORMATION_MODELS == {"centered_disp": CenteredDisplacement}
+    assert DEFORMATION_MODELS == {"centered_disp": CenteredDisplacement, "svf_coarse": SVFCoarse}
     assert CenteredDisplacement.name == "centered_disp" and CenteredDisplacement.exact_center
-    assert issubclass(CenteredDisplacement, DeformationModel)
+    assert not CenteredDisplacement.has_coarse
+    assert SVFCoarse.name == "svf_coarse" and SVFCoarse.exact_center is False and SVFCoarse.has_coarse is True
+    assert issubclass(CenteredDisplacement, DeformationModel) and issubclass(SVFCoarse, DeformationModel)
     model = build_model(_cfg())
     assert isinstance(model, GroupRegNet) and isinstance(model.deformation, CenteredDisplacement)
     with pytest.raises(ValueError):
         model.encode(torch.zeros(2, 1, 20, 26, 19))
+    model = build_model(_cfg(deformation="svf_coarse"))
+    assert isinstance(model.deformation, SVFCoarse)
+    assert (model.deformation.factor, model.deformation.steps, model.deformation.residual) == (2, 7, True)
+    assert model.deformation.coarse_spacing == (2.0, 2.0, 2.0)
 
 
 def test_model_config_round_trip_and_validation():
@@ -130,3 +142,334 @@ def test_model_config_round_trip_and_validation():
                 dict(enc_widths=(8, 8, 8, 8, 8)), dict(decoder="siren", layers=1)):
         with pytest.raises(ValueError):
             _cfg(**bad).validate()
+    # svf_coarse configurations.
+    for kw in (dict(), dict(svf_factor=4, svf_steps=0, svf_residual=False), dict(svf_factor=16, svf_steps=12)):
+        svf = _cfg(deformation="svf_coarse", **kw)
+        back = ModelConfig.from_dict(json.loads(json.dumps(svf.to_dict())))
+        assert back == svf and isinstance(back.svf_residual, bool)
+    for bad in (dict(svf_factor=3), dict(svf_factor=32), dict(svf_steps=-1), dict(svf_steps=13),
+                dict(svf_residual=1)):
+        with pytest.raises(ValueError):
+            _cfg(deformation="svf_coarse", **bad).validate()
+    _cfg(svf_factor=3, svf_steps=-1).validate()  # the svf fields are checked only for svf_coarse
+    # A config dict written before the svf fields existed (e.g. the v0 / sweep checkpoints).
+    old = {k: v for k, v in d.items() if not k.startswith("svf_")}
+    assert len(old) == len(d) - 3
+    back = ModelConfig.from_dict(old)
+    assert back == cfg and (back.svf_factor, back.svf_steps, back.svf_residual) == (2, 7, True)
+
+
+# ------------------------------------------------------------------ centered_disp unchanged
+def test_centered_disp_construction_unchanged():
+    """Seed-0 initialisation of the test config at 413b34e (64 tensors, float64 sums)."""
+    torch.manual_seed(0)
+    model = build_model(_cfg())
+    sd = model.state_dict()
+    assert len(sd) == 64 and not any("vel_head" in k for k in sd)
+    assert sum(float(v.double().abs().sum()) for v in sd.values()) == pytest.approx(4544.479783061553, rel=1e-12)
+    assert float(sd["encoder.heads.2.conv.weight"].double().sum()) == pytest.approx(2.5836832362620044, rel=1e-12)
+    assert float(sd["deformation.decoder.hidden.3.weight"].double().sum()) == pytest.approx(
+        -4.490339509007754, rel=1e-12)
+
+
+def test_centered_disp_forward_parts_and_invert(device):
+    model = _model("fourier", device).eval()
+    _perturb(model, std=0.02)
+    feats = model.encode(_images(2, device))
+    x = _points(300, device)
+    with torch.no_grad():
+        parts = model.maps_parts(feats, x)
+        maps = model.maps(feats, x)
+    assert torch.equal(parts.maps, maps) and torch.equal(parts.reg_disp, maps - x)
+    assert parts.coarse_disp is None and parts.coarse_spacing is None
+    fwd = FL.dense_maps(model, feats)
+    mask = _images(1, device)[0, 0] > 0.3
+    inv, stats = model.deformation.invert(feats, 1, fwd[1], None, model.grid, 20, 1e-4, mask)
+    ref, ref_stats = FL.invert_fixed_point(fwd[1], model.grid, 20, 1e-4, mask)
+    assert torch.equal(inv, ref) and stats == ref_stats
+
+
+def test_centered_disp_unused_decoder_stage_without_scale_2(device):
+    """Round-3 NIT: centered_disp with feature_scales omitting 2 keeps today's unused encoder.dec.0
+    (gradient None); every other parameter gets a gradient."""
+    torch.manual_seed(0)
+    model = build_model(_cfg(feature_scales=(4, 8))).to(device).train()
+    _perturb(model)
+    images, x = _images(3, device), _points(400, device)
+    phi, _ = model(images, x)
+    (phi - x).square().sum().backward()
+    none = sorted(n for n, p in model.named_parameters() if p.grad is None)
+    assert none and all(n.startswith("encoder.dec.0.") for n in none)
+    assert none == sorted(n for n, _ in model.named_parameters() if n.startswith("encoder.dec.0."))
+
+
+# ------------------------------------------------------------------ svf_coarse
+def _svf_model(device, residual=True, factor=2, steps=7, seed=0, **kw):
+    torch.manual_seed(seed)
+    cfg = _cfg(deformation="svf_coarse", svf_factor=factor, svf_steps=steps, svf_residual=residual, **kw)
+    return build_model(cfg).to(device)
+
+
+def _perturb_svf(model, vel_std=0.05, dec_std=0.02, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        w = model.encoder.vel_head.conv.weight
+        w.copy_((torch.randn(w.shape, generator=g, dtype=torch.float64) * vel_std).to(w))
+    if model.deformation.residual:
+        _perturb(model, std=dec_std, seed=seed + 1)
+
+
+def _with_velocity(feats, v):
+    return GroupFeatures(feats.grids, feats.means, feats.factors, velocity=v.to(feats.velocity),
+                         velocity_factor=feats.velocity_factor)
+
+
+def _smooth_feats(model, feats, amp_vox, seed=0):
+    n = feats.n_subjects
+    v = _smooth_velocity(n, tuple(feats.velocity.shape[2:]), amp_vox, model.deformation.coarse_spacing, seed=seed)
+    return _with_velocity(feats, v)
+
+
+def _dense_reg(model, feats):
+    x = voxel_center_points(model.grid, device=feats.velocity.device, dtype=feats.velocity.dtype)
+    with torch.no_grad():
+        parts = model.maps_parts(feats, x)
+    n = feats.n_subjects
+    reg = None if parts.reg_disp is None else parts.reg_disp.float().reshape((n,) + model.grid.shape + (3,))
+    return (parts.maps - x).float().reshape((n,) + model.grid.shape + (3,)), reg
+
+
+def test_svf_constructor_and_structure():
+    grid = Grid(ODD)
+    with pytest.raises(ValueError):
+        SVFCoarse(None, grid, residual=True)
+    d = SVFCoarse(None, grid, factor=4, steps=3, residual=False)
+    assert d.decoder is None and d.coarse_grid_shape == coarse_shape(ODD, 4)
+    for factor in (2, 4):
+        model = build_model(_cfg(deformation="svf_coarse", svf_factor=factor, svf_residual=False))
+        names = [n for n, _ in model.named_parameters()]
+        assert model.deformation.decoder is None and len(model.encoder.heads) == 0
+        assert not any(n.startswith("deformation.") or n.startswith("encoder.heads.") for n in names)
+        assert any(n.startswith("encoder.vel_head.") for n in names)
+        assert isinstance(model.encoder.dec[0], torch.nn.Identity) == (factor == 4)
+    # With a residual (and for centered_disp) the decoder and its ckpt_chunk are set as before.
+    for kw in (dict(deformation="svf_coarse"), dict()):
+        model = build_model(_cfg(**kw), ckpt_decoder=64)
+        assert model.deformation.decoder.ckpt_chunk == 64
+        assert len(model.encoder.heads) == 3
+
+
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("factor", [2, 4])
+def test_svf_zero_init_identity(device, residual, factor):
+    model = _svf_model(device, residual, factor).train()
+    images, x = _images(3, device), _points(500, device)
+    feats = model.encode(images)
+    parts = model.maps_parts(feats, x)
+    assert torch.equal(parts.maps, x.unsqueeze(0).expand(3, -1, -1))
+    assert torch.equal(parts.coarse_disp, torch.zeros_like(parts.coarse_disp))
+    assert tuple(parts.coarse_disp.shape) == (3, 3) + coarse_shape(ODD, factor)
+    assert parts.coarse_spacing == (float(factor),) * 3
+    if residual:
+        assert torch.equal(parts.reg_disp, torch.zeros_like(parts.reg_disp))
+    else:
+        assert parts.reg_disp is None
+    phi, _ = model(images, x)
+    assert torch.equal(phi, parts.maps)
+
+
+def test_svf_centring(device):
+    # steps 0: coarse() returns the centred velocity itself.
+    model = _svf_model(device, residual=True, steps=0).eval()
+    _perturb_svf(model)
+    with torch.no_grad():
+        feats = model.encode(_images(4, device))
+        v = model.deformation.coarse(feats, device)
+        parts = model.maps_parts(feats, _points(1000, device))
+    vmax = feats.velocity.abs().max().item()
+    assert vmax > 1e-2 and v.dtype == torch.float32
+    assert v.sum(0).abs().max().item() <= 1e-6 * vmax
+    assert torch.allclose(v, feats.velocity - feats.velocity.mean(0, keepdim=True), atol=1e-6 * vmax)
+    rmax = parts.reg_disp.abs().max().item()
+    assert rmax > 1e-3
+    assert parts.reg_disp.sum(0).abs().max().item() <= 1e-6 * rmax
+
+
+def test_svf_no_residual_smooth_velocity_does_not_fold(device):
+    model = _svf_model(device, residual=False).eval()
+    with torch.no_grad():
+        feats = _smooth_feats(model, model.encode(_images(3, device)), amp_vox=1.5)
+    fwd = FL.dense_maps(model, feats)
+    s = torch.tensor(model.grid.spacing, device=device)
+    det = FL.jacobian_det_grid(fwd / s)
+    assert fwd.abs().max().item() > 1.0 and det.min().item() < 0.9
+    assert FL.folding_pct(det, torch.ones(det.shape, dtype=torch.bool, device=device)) == 0.0
+
+
+def test_svf_subject_chunked_equals_unchunked(device):
+    model = _svf_model(device).eval().double()
+    _perturb_svf(model)
+    x = _points(800, device).double()
+    with torch.no_grad():
+        feats = model.encode(_images(5, device).double())
+        ref = model.maps_parts(feats, x)
+        feats.cache.clear()
+        out = model.maps_parts(feats, x, subject_chunk=2)
+    assert (ref.maps - x).abs().max().item() > 1e-2 and ref.reg_disp.abs().max().item() > 1e-3
+    assert torch.max(torch.abs(out.maps - ref.maps)).item() <= 1e-10
+    assert torch.max(torch.abs(out.reg_disp - ref.reg_disp)).item() <= 1e-10
+    assert torch.max(torch.abs(out.coarse_disp - ref.coarse_disp)).item() <= 1e-10
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_streamed_dense_maps_equal_whole_group(device, residual):
+    model = _svf_model(device, residual).eval().double()
+    _perturb_svf(model)
+    images = _images(5, device).double()
+    with torch.no_grad():
+        whole = model.encode(images)
+        streamed = model.encode(images, chunk=1, store_device="cpu")
+    assert streamed.velocity.device.type == "cpu" and streamed.n_subjects == whole.n_subjects == 5
+    ref = FL.dense_maps(model, whole, point_chunk=4000)
+    out = FL.dense_maps(model, streamed, point_chunk=3000, subject_chunk=2, out_device="cpu")
+    assert out.device.type == "cpu" and ref.abs().max().item() > 1e-2
+    assert torch.max(torch.abs(out - ref.cpu())).item() <= 1e-10
+
+
+def test_svf_gradients_reach_velocity_head_and_decoder(device):
+    model = _svf_model(device).train()
+    _perturb_svf(model)
+    images, x = _images(3, device), _points(500, device)
+    feats = model.encode(images)
+    parts = model.maps_parts(feats, x)
+    ((parts.maps - x).square().sum() + parts.reg_disp.square().sum()).backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    vel = sum(p.grad.abs().sum().item() for p in model.encoder.vel_head.parameters())
+    dec = sum(p.grad.abs().sum().item() for p in model.deformation.decoder.parameters())
+    heads = sum(p.grad.abs().sum().item() for p in model.encoder.heads.parameters())
+    assert vel > 0 and dec > 0 and heads > 0
+
+
+@pytest.mark.parametrize("residual", [True, False])
+@pytest.mark.parametrize("factor", [2, 4])
+def test_svf_every_parameter_gets_a_finite_gradient(device, residual, factor):
+    """The train step's forward (maps_parts + compute_losses on patch points) and backward."""
+    model = _svf_model(device, residual, factor).train()
+    _perturb_svf(model)
+    if factor == 4 and not residual:
+        assert isinstance(model.encoder.dec[0], torch.nn.Identity)
+    images = _images(3, device)
+    labels = torch.randint(0, 5, (3,) + ODD, generator=torch.Generator().manual_seed(0)).to(device)
+    sampler = PatchSampler(model.grid, 2, 5, 1.0, None, 0.0, seed=0)
+    x, patch_shape = sampler.sample(0, device=device)
+    feats = model.encode(images)
+    parts = model.maps_parts(feats, x)
+    w = sample_volume(images, parts.maps, model.grid)[..., 0]
+    s = sample_labels_onehot(labels, parts.maps, model.grid, 5)
+    losses = compute_losses(w, s, parts.maps - x, patch_shape, 1.0, LossConfig(ncc_window=5),
+                            torch.Generator().manual_seed(0))
+    losses["total"].backward()
+    for name, p in model.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    assert sum(p.grad.abs().sum().item() for p in model.parameters()) > 0
+
+
+def test_svf_feature_positions_carry_no_gradient(device, monkeypatch):
+    model = _svf_model(device).train()
+    _perturb_svf(model)
+    calls = []
+    orig = deformation.sample_features_points
+
+    def spy(grids, factors, pts, grid):
+        calls.append((tuple(factors), pts.requires_grad))
+        return orig(grids, factors, pts, grid)
+
+    monkeypatch.setattr(deformation, "sample_features_points", spy)
+    feats = model.encode(_images(3, device))
+    x = _points(200, device)
+    model.maps_parts(feats, x)
+    model.maps_parts(feats, x, subject_chunk=2)
+    feature_calls = [c for c in calls if c[0] == feats.factors]
+    coarse_calls = [c for c in calls if c[0] == (2,)]
+    assert len(feature_calls) == 1 + 2 * 2 and not any(g for _, g in feature_calls)
+    assert len(coarse_calls) == 2 and all(g for _, g in coarse_calls)  # u at x + r keeps its gradient
+
+
+def test_svf_coarse_cache(device, monkeypatch):
+    model = _svf_model(device).train()
+    _perturb_svf(model)
+    count = []
+    orig = svf.integrate_svf
+    monkeypatch.setattr(svf, "integrate_svf", lambda *a, **k: count.append(1) or orig(*a, **k))
+    images, x = _images(3, device), _points(300, device)
+    feats = model.encode(images)               # one training step: several calls, one integration
+    model.maps_parts(feats, x)
+    model.maps(feats, x[:100])
+    assert len(count) == 1
+    # A no-grad entry is not reused under grad (and vice versa).
+    feats = model.encode(images)
+    with torch.no_grad():
+        model.maps(feats, x)
+    assert len(count) == 2
+    phi = model.maps(feats, x)
+    assert len(count) == 3 and phi.requires_grad
+    # One integration per dense_maps call over several point chunks (and per subject chunk).
+    model.eval()
+    with torch.no_grad():
+        feats = model.encode(images)
+    count.clear()
+    FL.dense_maps(model, feats, point_chunk=1000)
+    assert len(count) == 1
+    count.clear()
+    FL.dense_maps(model, feats, point_chunk=1000, subject_chunk=2)
+    assert len(count) == 2
+    FL.dense_maps(model, feats, point_chunk=1000, subject_chunk=2)
+    assert len(count) == 2                     # same feats object, cached
+
+
+def test_svf_invert(device):
+    # The coarse part is exact up to the trilinear interpolation of exp(-v) vs exp(v) to the fine
+    # grid (error ~ amplitude x curvature; 0.03 voxel at 0.5 coarse voxels on this small grid,
+    # 0.06 at 1 coarse voxel), so the field is kept at half a coarse voxel.
+    model = _svf_model(device).eval()
+    _perturb_svf(model, dec_std=0.2)
+    with torch.no_grad():
+        feats = _smooth_feats(model, model.encode(_images(3, device)), amp_vox=0.5)
+    fwd, reg = _dense_reg(model, feats)
+    assert fwd.abs().max().item() > 1.0 and 1e-2 < reg.abs().max().item() < 0.5
+    s = torch.tensor(model.grid.spacing, device=device)
+    inner = (slice(3, -3),) * 3
+    for i in range(3):
+        inv, stats = model.deformation.invert(feats, i, fwd[i], reg[i], model.grid, 50, 1e-5)
+        err = torch.linalg.vector_norm(FL.compose_grid(inv / s, fwd[i] / s), dim=-1)[inner].max().item()
+        assert err < 0.05, (i, err)
+        assert stats["residual_inverse_iters"] == stats["iters"] >= 1 and stats["converged"]
+        assert stats["residual_max_mm"] >= err * 0.999 - 1e-6
+        assert set(stats) == {"residual_mean_mm", "residual_max_mm", "nonconverged_frac", "iters", "max_step",
+                              "converged", "residual_inverse_iters"}
+    assert ("vbar", feats.velocity.device, False) in feats.cache
+
+
+def test_svf_invert_no_residual_and_steps_zero(device):
+    model = _svf_model(device, residual=False).eval()
+    with torch.no_grad():
+        feats = _smooth_feats(model, model.encode(_images(2, device)), amp_vox=0.5)
+    fwd, reg = _dense_reg(model, feats)
+    assert reg is None and fwd.abs().max().item() > 0.5
+    s = torch.tensor(model.grid.spacing, device=device)
+    inv, stats = model.deformation.invert(feats, 0, fwd[0], None, model.grid)
+    err = torch.linalg.vector_norm(FL.compose_grid(inv / s, fwd[0] / s), dim=-1)[3:-3, 3:-3, 3:-3].max().item()
+    assert err < 0.05
+    assert stats["iters"] == 0 and stats["max_step"] == 0.0 and stats["converged"] is True
+    assert stats["residual_inverse_iters"] == 0
+    # steps 0: no factorisation; the full field is inverted by the fixed point.
+    model = _svf_model(device, residual=True, steps=0).eval()
+    _perturb_svf(model)
+    with torch.no_grad():
+        feats = model.encode(_images(2, device))
+    fwd, reg = _dense_reg(model, feats)
+    inv, stats = model.deformation.invert(feats, 1, fwd[1], reg[1], model.grid, 30, 1e-4)
+    ref, ref_stats = FL.invert_fixed_point(fwd[1], model.grid, 30, 1e-4)
+    assert torch.equal(inv, ref)
+    assert stats == dict(ref_stats, residual_inverse_iters=ref_stats["iters"])

@@ -8,7 +8,7 @@ import torch
 from scipy import ndimage
 
 from inrgroup.coords import (Grid, coarse_shape, mm_to_norm, mm_to_vox, norm_to_grid, sample_features,
-                             sample_volume, vox_to_mm, voxel_center_points)
+                             sample_features_points, sample_volume, vox_to_mm, voxel_center_points)
 
 GRID = Grid((12, 14, 10), (1.0, 1.0, 1.0))
 ANISO = Grid((12, 14, 10), (1.0, 2.0, 1.5))
@@ -176,3 +176,40 @@ def test_sample_features_alignment(device, rng):
     # Misaligned shapes are rejected.
     with pytest.raises(ValueError):
         sample_features([grids[1][..., :-1]], (2,), x, grid)
+
+
+def test_sample_features_points(device, rng):
+    grid = ANISO
+    n, k = 3, 200
+    factors = (2, 4)
+    grids = [torch.from_numpy(rng.random((n, 2) + coarse_shape(grid.shape, f))).float().to(device)
+             for f in factors]
+    x = vox_to_mm(torch.from_numpy(rng.random((k, 3)) * (np.array(grid.shape) - 1)), grid).float().to(device)
+    # Identical points for every subject: exactly sample_features.
+    out = sample_features_points(grids, factors, x.unsqueeze(0).expand(n, -1, -1), grid)
+    assert out.shape == (n, k, 4)
+    assert torch.equal(out, sample_features(grids, factors, x, grid))
+    # A coarse field linear in the fine index p (voxel q at fine index f q), different per subject,
+    # read at different points per subject inside the covered region (fine index <= f (m - 1)).
+    f = 2
+    m = coarse_shape(grid.shape, f)
+    q = np.indices(m).astype(np.float64)
+    coef = rng.normal(size=(n, 3))
+    off = rng.normal(size=n)
+    lin = np.stack([(coef[i][:, None, None, None] * f * q).sum(0) + off[i] for i in range(n)])[:, None]
+    g = torch.from_numpy(lin).to(device)                                            # float64
+    upper = np.array([f * (mi - 1) for mi in m], np.float64)
+    pv = rng.random((n, k, 3)) * upper
+    pts = vox_to_mm(torch.from_numpy(pv), grid).to(device)
+    got = sample_features_points([g], (f,), pts, grid)[..., 0].cpu().numpy()
+    want = (pv * coef[:, None, :]).sum(-1) + off[:, None]
+    assert np.max(np.abs(got - want)) <= 1e-10
+    # Shape errors: subject count, point layout, misaligned grid, grids / factors mismatch.
+    with pytest.raises(ValueError):
+        sample_features_points(grids, factors, x.unsqueeze(0).expand(n - 1, -1, -1), grid)
+    with pytest.raises(ValueError):
+        sample_features_points(grids, factors, x, grid)
+    with pytest.raises(ValueError):
+        sample_features_points([grids[0][..., :-1]], (2,), x.unsqueeze(0).expand(n, -1, -1), grid)
+    with pytest.raises(ValueError):
+        sample_features_points(grids, (2,), x.unsqueeze(0).expand(n, -1, -1), grid)

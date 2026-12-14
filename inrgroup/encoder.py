@@ -11,9 +11,15 @@ Streaming: ``forward(images, chunk=c)`` runs every op over subject chunks of siz
 the activations on ``store_device``. A group block makes two passes (pass 1 sums its
 pre-activation over all chunks, pass 2 recomputes it per chunk and adds the conv of the mean).
 Instance norm is per image, so the chunked output equals the unchunked one up to rounding.
+
+Velocity head (``velocity_factor`` > 0, deformation ``svf_coarse``, design 5.4): a zero-initialised
+norm -> act -> conv block on the decoder output of the level with that factor gives a 3-channel
+stationary velocity (mm) per subject, `GroupFeatures.velocity`. With a velocity head the feature
+heads may be omitted (``feature_scales=()``), and decoder stages below the lowest level that is
+read are not built. ``velocity_factor`` 0 builds exactly the original modules.
 """
-from dataclasses import dataclass
-from typing import List, Tuple
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -71,14 +77,23 @@ class GroupFeatures:
 
     ``grids``: per scale [N, C, ...] subject feature grids; ``means``: per scale [1, C, ...]
     group means of the grids; ``factors``: downsampling factors of the grids relative to the
-    input grid (`coords.sample_features`)."""
+    input grid (`coords.sample_features`); ``velocity``: [N, 3, ...] coarse velocities (mm) of
+    the velocity head at ``velocity_factor`` (None without a head); ``cache``: per-group results
+    of the deformation model (e.g. the integrated coarse field), dropped by `to`."""
     grids: List[torch.Tensor]
     means: List[torch.Tensor]
     factors: Tuple[int, ...]
+    velocity: Optional[torch.Tensor] = None
+    velocity_factor: int = 0
+    cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     @property
     def n_subjects(self):
-        return int(self.grids[0].shape[0])
+        if self.grids:
+            return int(self.grids[0].shape[0])
+        if self.velocity is not None:
+            return int(self.velocity.shape[0])
+        raise ValueError("GroupFeatures holds no subject tensor (no grids and no velocity)")
 
     def to(self, device=None, dtype=None):
         kw = {}
@@ -86,8 +101,9 @@ class GroupFeatures:
             kw["device"] = device
         if dtype is not None:
             kw["dtype"] = dtype
+        vel = self.velocity.to(**kw) if self.velocity is not None else None
         return GroupFeatures([g.to(**kw) for g in self.grids], [m.to(**kw) for m in self.means],
-                             tuple(self.factors))
+                             tuple(self.factors), velocity=vel, velocity_factor=int(self.velocity_factor))
 
 
 class GroupUNet(nn.Module):
@@ -102,10 +118,13 @@ class GroupUNet(nn.Module):
       feature_scales: downsampling factors of the feature heads, each 2^(l+1) for a level l.
       feature_dim: channels per feature head.
       ckpt: gradient checkpointing per block (whole-group path, training with grad only).
+      velocity_factor: 0 = no velocity head; otherwise the factor 2^(l+1) of the level whose
+        decoder output feeds the zero-initialised velocity head (3 channels, mm).
     """
 
     def __init__(self, in_ch=1, enc_widths=(16, 32, 64, 96, 128), group_blocks="decoder",
-                 norm="instance", feature_scales=(2, 4, 8), feature_dim=32, ckpt=False, slope=0.2):
+                 norm="instance", feature_scales=(2, 4, 8), feature_dim=32, ckpt=False, slope=0.2,
+                 velocity_factor=0):
         super().__init__()
         if group_blocks not in GROUP_BLOCKS:
             raise ValueError("group_blocks must be one of {}, got {!r}".format(GROUP_BLOCKS, group_blocks))
@@ -114,14 +133,22 @@ class GroupUNet(nn.Module):
         if n_levels < 1:
             raise ValueError("enc_widths must not be empty")
         level_of = {2 ** (l + 1): l for l in range(n_levels)}
+        vf = int(velocity_factor)
+        if vf != 0 and vf not in level_of:
+            raise ValueError("velocity_factor {} must be 0 or in {}".format(vf, sorted(level_of)))
         bad = [s for s in feature_scales if int(s) not in level_of]
-        if bad or not feature_scales:
-            raise ValueError("feature_scales {} must be non-empty and in {}".format(
-                tuple(feature_scales), sorted(level_of)))
+        if bad or (not feature_scales and vf == 0):
+            raise ValueError("feature_scales {} must be in {} and non-empty unless a velocity head is "
+                             "built".format(tuple(feature_scales), sorted(level_of)))
         self.enc_widths = w
         self.feature_scales = tuple(int(s) for s in feature_scales)
         self.head_levels = tuple(level_of[s] for s in self.feature_scales)
         self.ckpt = bool(ckpt)
+        self.velocity_factor = vf
+        self.vel_level = level_of[vf] if vf else None
+        # Lowest level whose decoder output is read; stages below it are unused. Only pruned with a
+        # velocity head, so velocity_factor 0 keeps the original modules (and checkpoint keys).
+        self.min_level = min(self.head_levels + (self.vel_level,)) if vf else 0
         g_enc = group_blocks == "all"
         g_dec = group_blocks in ("all", "decoder")
 
@@ -135,9 +162,17 @@ class GroupUNet(nn.Module):
         self.enc = nn.ModuleList([block(w[l], w[l], group=g_enc or (g_dec and l == n_levels - 1))
                                   for l in range(n_levels)])
         self.down = nn.ModuleList([block(w[l - 1], w[l], stride=2, group=g_enc) for l in range(1, n_levels)])
-        # dec[l]: upsample level l+1, concat the level-l skip, block -> w[l] (l = 0 .. L-2).
-        self.dec = nn.ModuleList([block(w[l + 1] + w[l], w[l], group=g_dec) for l in range(n_levels - 1)])
+        # dec[l]: upsample level l+1, concat the level-l skip, block -> w[l] (l = 0 .. L-2);
+        # nn.Identity placeholders (no parameters) below min_level.
+        self.dec = nn.ModuleList([block(w[l + 1] + w[l], w[l], group=g_dec) if l >= self.min_level
+                                  else nn.Identity() for l in range(n_levels - 1)])
         self.heads = nn.ModuleList([block(w[l], feature_dim, kernel=1) for l in self.head_levels])
+        if vf:
+            self.vel_head = block(w[self.vel_level], 3, kernel=3)
+            nn.init.zeros_(self.vel_head.conv.weight)  # identity deformation at initialisation
+            nn.init.zeros_(self.vel_head.conv.bias)
+        else:
+            self.vel_head = None
 
     # ----------------------------------------------------------------------------------------
     @staticmethod
@@ -169,11 +204,13 @@ class GroupUNet(nn.Module):
             h = self._call(self.enc[l], h)
             skips.append(h)
         outs = {n_levels - 1: h}
-        for l in range(n_levels - 2, -1, -1):
+        for l in range(n_levels - 2, self.min_level - 1, -1):
             h = self._call(lambda a, b, blk=self.dec[l]: blk(self._up_cat(a, b)), h, skips[l])
             outs[l] = h
         grids = [self._call(head, outs[l]) for head, l in zip(self.heads, self.head_levels)]
-        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales)
+        vel = self._call(self.vel_head, outs[self.vel_level]) if self.velocity_factor else None
+        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
+                             velocity=vel, velocity_factor=self.velocity_factor)
 
     def _forward_chunked(self, images, chunk, store_device):
         if chunk < 1:
@@ -210,9 +247,13 @@ class GroupUNet(nn.Module):
             h = run(self.enc[l], from_list(h))
             skips.append(h)
         outs = {n_levels - 1: h}
-        for l in range(n_levels - 2, -1, -1):
+        for l in range(n_levels - 2, self.min_level - 1, -1):
             h = run(self.dec[l], lambda i, a=h, b=skips[l]: self._up_cat(a[i].to(dev), b[i].to(dev)))
             outs[l] = h
         grids = [torch.cat(run(head, from_list(outs[l])), dim=0)
                  for head, l in zip(self.heads, self.head_levels)]
-        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales)
+        vel = None
+        if self.velocity_factor:
+            vel = torch.cat(run(self.vel_head, from_list(outs[self.vel_level])), dim=0)
+        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
+                             velocity=vel, velocity_factor=self.velocity_factor)

@@ -3,6 +3,7 @@ import time
 
 import pytest
 import torch
+import torch.nn as nn
 
 from inrgroup.coords import coarse_shape
 from inrgroup.encoder import GroupFeatures, GroupUNet
@@ -137,3 +138,132 @@ def test_checkpointing_matches(device):
     scale = max(torch.max(torch.abs(a)).item() for a in grads[0])
     for a, b in zip(*grads):
         assert torch.max(torch.abs(a - b)).item() <= 1e-5 * scale
+
+
+# ------------------------------------------------------------------ velocity head (svf_coarse)
+# state_dict keys of GroupUNet(**SMALL) at 413b34e (before the velocity head existed).
+SMALL_KEYS_413B34E = [
+    'stem.weight', 'stem.bias', 'enc.0.norm.weight', 'enc.0.norm.bias', 'enc.0.conv.weight', 'enc.0.conv.bias',
+    'enc.1.norm.weight', 'enc.1.norm.bias', 'enc.1.conv.weight', 'enc.1.conv.bias', 'enc.2.norm.weight',
+    'enc.2.norm.bias', 'enc.2.conv.weight', 'enc.2.conv.bias', 'enc.3.norm.weight', 'enc.3.norm.bias',
+    'enc.3.conv.weight', 'enc.3.conv.bias', 'down.0.norm.weight', 'down.0.norm.bias', 'down.0.conv.weight',
+    'down.0.conv.bias', 'down.1.norm.weight', 'down.1.norm.bias', 'down.1.conv.weight', 'down.1.conv.bias',
+    'down.2.norm.weight', 'down.2.norm.bias', 'down.2.conv.weight', 'down.2.conv.bias', 'dec.0.norm.weight',
+    'dec.0.norm.bias', 'dec.0.conv.weight', 'dec.0.conv.bias', 'dec.1.norm.weight', 'dec.1.norm.bias',
+    'dec.1.conv.weight', 'dec.1.conv.bias', 'dec.2.norm.weight', 'dec.2.norm.bias', 'dec.2.conv.weight',
+    'dec.2.conv.bias', 'heads.0.norm.weight', 'heads.0.norm.bias', 'heads.0.conv.weight', 'heads.0.conv.bias',
+    'heads.1.norm.weight', 'heads.1.norm.bias', 'heads.1.conv.weight', 'heads.1.conv.bias', 'heads.2.norm.weight',
+    'heads.2.norm.bias', 'heads.2.conv.weight', 'heads.2.conv.bias']
+
+
+def _perturb_vel_head(enc, std=0.1, seed=1):
+    g = torch.Generator().manual_seed(seed)
+    with torch.no_grad():
+        w = enc.vel_head.conv.weight
+        w.copy_(torch.randn(w.shape, generator=g, dtype=w.dtype).to(w.device) * std)
+
+
+def _max_vel_diff(a, b):
+    return torch.max(torch.abs(a.velocity.to(b.velocity.device) - b.velocity)).item()
+
+
+@pytest.mark.parametrize("factor,level", [(2, 0), (4, 1)])
+def test_velocity_head_level_shape_and_zero_init(device, factor, level):
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=factor, **SMALL).to(device)
+    assert enc.vel_level == level and enc.velocity_factor == factor
+    assert enc.vel_head.conv.in_channels == SMALL["enc_widths"][level] and enc.vel_head.conv.out_channels == 3
+    assert not enc.vel_head.group
+    with torch.no_grad():
+        feats = enc(_images(3, ODD).to(device))
+    assert tuple(feats.velocity.shape) == (3, 3) + coarse_shape(ODD, factor)
+    assert feats.velocity_factor == factor
+    assert torch.equal(feats.velocity, torch.zeros_like(feats.velocity))
+    _check_shapes(feats, 3, ODD, SMALL["feature_scales"], SMALL["feature_dim"])
+
+
+@pytest.mark.parametrize("scales", [(2, 4, 8), ()])
+@pytest.mark.parametrize("factor", [2, 4])
+def test_velocity_head_chunked_equals_unchunked(device, scales, factor):
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=factor, **dict(SMALL, feature_scales=scales)).to(device).eval().double()
+    _perturb_vel_head(enc)
+    images = _images(5, ODD).double().to(device)
+    with torch.no_grad():
+        ref = enc(images)
+        out = enc(images, chunk=2)
+        stored = enc(images.cpu(), chunk=1, store_device="cpu")
+    assert ref.velocity.abs().max().item() > 1e-3
+    assert _max_vel_diff(out, ref) <= 1e-10 and _max_vel_diff(stored, ref) <= 1e-10
+    assert stored.velocity.device.type == "cpu"
+    if scales:
+        assert _max_diff(out, ref) <= 1e-10
+    else:
+        assert ref.grids == [] and ref.means == [] and out.grids == [] and ref.factors == ()
+    for f in (ref, out, stored):
+        assert f.n_subjects == 5
+
+
+def test_velocity_factor_and_feature_scales_validation():
+    with pytest.raises(ValueError):
+        GroupUNet(velocity_factor=3, **SMALL)
+    with pytest.raises(ValueError):
+        GroupUNet(velocity_factor=32, **SMALL)
+    with pytest.raises(ValueError):
+        GroupUNet(**dict(SMALL, feature_scales=()))
+    enc = GroupUNet(velocity_factor=2, **dict(SMALL, feature_scales=()))
+    assert len(enc.heads) == 0 and enc.min_level == 0
+    assert all(not isinstance(d, nn.Identity) for d in enc.dec)
+
+
+def test_velocity_factor_4_prunes_unused_decoder_stage(device):
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=4, **dict(SMALL, feature_scales=())).to(device)
+    assert enc.min_level == 1 and isinstance(enc.dec[0], nn.Identity)
+    assert not any(k.startswith("dec.0.") for k in enc.state_dict())
+    _perturb_vel_head(enc)
+    enc.train()
+    feats = enc(_images(3, ODD).to(device))
+    feats.velocity.square().sum().backward()
+    for name, p in enc.named_parameters():
+        assert p.grad is not None and torch.isfinite(p.grad).all(), name
+    # With the default heads (2 mm level read) nothing is pruned.
+    enc = GroupUNet(velocity_factor=4, **SMALL)
+    assert enc.min_level == 0 and not isinstance(enc.dec[0], nn.Identity)
+
+
+def test_velocity_factor_0_keeps_todays_modules():
+    torch.manual_seed(0)
+    enc = GroupUNet(**SMALL)
+    assert list(enc.state_dict().keys()) == SMALL_KEYS_413B34E
+    assert enc.vel_head is None and enc.velocity_factor == 0 and enc.min_level == 0
+    # A v0-style state dict (exactly these keys and shapes) loads strictly into a fresh encoder
+    # and gives the same features.
+    sd = {k: v.clone() for k, v in enc.state_dict().items()}
+    other = GroupUNet(**SMALL)
+    other.load_state_dict(sd, strict=True)
+    images = _images(2, ODD)
+    with torch.no_grad():
+        a, b = enc.eval()(images), other.eval()(images)
+    assert a.velocity is None and a.velocity_factor == 0
+    assert _max_diff(a, b) == 0.0
+    # A state dict with a velocity head does not load into a velocity_factor 0 encoder.
+    with pytest.raises(RuntimeError):
+        other.load_state_dict(GroupUNet(velocity_factor=2, **SMALL).state_dict(), strict=True)
+
+
+def test_group_features_velocity_to_and_cache(device):
+    v = torch.randn(4, 3, 2, 3, 2, dtype=torch.float64)
+    feats = GroupFeatures([], [], (), velocity=v, velocity_factor=4)
+    assert feats.n_subjects == 4
+    feats.cache["u"] = 1
+    moved = feats.to(device=device, dtype=torch.float32)
+    assert moved.velocity.device.type == device.type and moved.velocity.dtype == torch.float32
+    assert moved.velocity_factor == 4 and moved.cache == {} and feats.cache == {"u": 1}
+    assert torch.equal(moved.velocity.cpu(), v.float())
+    assert "cache" not in repr(feats)
+    old = GroupFeatures([torch.zeros(2, 1, 1, 1, 1)], [torch.zeros(1, 1, 1, 1, 1)], (1,))
+    assert old.velocity is None and old.velocity_factor == 0 and old.n_subjects == 2
+    assert old.to(dtype=torch.float64).velocity is None
+    with pytest.raises(ValueError):
+        GroupFeatures([], [], ()).n_subjects

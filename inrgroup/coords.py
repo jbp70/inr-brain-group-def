@@ -133,3 +133,30 @@ def sample_features(grids, factors, x, grid):
         s = F.grid_sample(g, gg, mode="bilinear", padding_mode="border", align_corners=True)
         out.append(s.reshape(b, g.shape[1], k).transpose(1, 2))
     return torch.cat(out, dim=-1)
+
+
+def sample_features_points(grids, factors, pts, grid):
+    """Sample feature grids at per-subject points: grid b of every scale is read at ``pts[b]``.
+
+    ``grids``: list of [N, C_l, ...] tensors, ``factors`` their downsampling factors relative to
+    ``grid``, ``pts``: [N, K, 3] centered mm on ``grid``. Returns [N, K, sum_l C_l]. Same
+    alignment rule and border padding as `sample_features` (coarse voxel q at fine index f q)."""
+    if len(grids) != len(factors):
+        raise ValueError("got {} grids but {} factors".format(len(grids), len(factors)))
+    if pts.dim() != 3 or pts.shape[-1] != 3:
+        raise ValueError("pts must be [N, K, 3], got {}".format(tuple(pts.shape)))
+    n, k = int(pts.shape[0]), int(pts.shape[1])
+    p = mm_to_vox(pts, grid)
+    out = []
+    for g, f in zip(grids, factors):
+        m = tuple(g.shape[2:])
+        if m != coarse_shape(grid.shape, f):
+            raise ValueError("feature grid shape {} != ceil({} / {})".format(m, grid.shape, f))
+        if int(g.shape[0]) != n:
+            raise ValueError("feature grids have {} subjects but pts {}".format(int(g.shape[0]), n))
+        half = _vec(tuple((mi - 1) / 2.0 if mi > 1 else 1.0 for mi in m), p)
+        qn = (p / float(f)) / half - 1.0
+        gg = norm_to_grid(qn).to(g.dtype).reshape(n, k, 1, 1, 3)
+        s = F.grid_sample(g, gg, mode="bilinear", padding_mode="border", align_corners=True)
+        out.append(s.reshape(n, g.shape[1], k).transpose(1, 2))
+    return torch.cat(out, dim=-1)
