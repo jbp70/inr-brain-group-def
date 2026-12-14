@@ -102,6 +102,22 @@ reserved GPU memory and the median step time. `--memory-fraction F` caps the GPU
 probe the svf_coarse model (the records and the table carry the deformation settings);
 `slurm/probe_memory.sh` has the variants `svf2_res`, `svf2_nores` and `svf4_res` for this.
 
+### Fold diagnostic
+
+```bash
+python scripts/diagnose_folds.py --checkpoint $RUNS/sw1_f1000/ckpt/last.pt --export-root $EXPORT \
+    [--val-n 8] [--val-groups 2] [--train-groups 2] [--train-group-size 32] [--patches 48] \
+    [--patch-size 11] [--estimator-draws 64] [--point-chunk 131072] [--subject-chunk 8] \
+    --out $RUNS/diagnose_folds/sw1_f1000_last.json
+```
+
+Dense folds of the validation groups (V8), the first 16 training cases in groups of 8 (T8), the
+first 32 training cases as one group (T32, contains the T8 subjects) and, if the val set has 32
+cases, V32; per group the fold and near-det rates, where the folds sit (template label, distance
+to the mask edge, 26-connected clusters, |d| and |grad d|) and the training patch estimate on the
+same fields. The JSON compares T8 vs T32 (group size), T32 patch vs dense (sampling bias), V8 vs
+T8 (generalisation) and V8 vs V32. `slurm/diagnose_folds.sh` runs it for a list of checkpoints.
+
 ### Export (predict)
 
 ```bash
@@ -154,8 +170,8 @@ is not found).
 
 ### Cluster scripts
 
-`slurm/` holds the SLURM jobs (smoke test, memory probe, training, Mindboggle prediction and
-full evaluation). Each script documents its resources and environment overrides in its header.
+`slurm/` holds the SLURM jobs (smoke test, memory probe, training, fold diagnostic, Mindboggle
+prediction and full evaluation). Each script documents its resources and environment overrides in its header.
 
 ## Conventions
 
