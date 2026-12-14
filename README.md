@@ -67,6 +67,7 @@ fields existed are compared with those fields' defaults, so they resume).
 |---|---|
 | `--fold-form hinge\|barrier` | fold penalty: `hinge` (default) = mean(relu(tau - det J)); `barrier` = margin log-barrier, 0 above `--fold-tau`, log(tau / det) down to `--fold-delta`, linear below (needs 0 < delta < tau) |
 | `--fold-delta` | barrier: start of the linear part (default 0.02) |
+| `--patch-align off\|voxel` | `off` (default): patch lattices at continuous offsets; `voxel`: every lattice point snapped to a template voxel center, where the dense maps and the evaluator are computed (same random draws, shift <= half a voxel; needs `--patch-spacing` = a multiple of the grid spacing) |
 | `--deformation centered_disp\|svf_coarse` | deformation model (see the interface section below) |
 | `--svf-factor F` | svf_coarse: velocity grid factor, a CNN level (default 2 = 2 mm) |
 | `--svf-steps T` | svf_coarse: scaling-and-squaring steps, 0-12 (default 7; 0 = no integration) |
@@ -107,7 +108,7 @@ probe the svf_coarse model (the records and the table carry the deformation sett
 ```bash
 python scripts/diagnose_folds.py --checkpoint $RUNS/sw1_f1000/ckpt/last.pt --export-root $EXPORT \
     [--val-n 8] [--val-groups 2] [--train-groups 2] [--train-group-size 32] [--patches 48] \
-    [--patch-size 11] [--estimator-draws 64] [--point-chunk 131072] [--subject-chunk 8] \
+    [--patch-size 11] [--patch-align off|voxel] [--estimator-draws 64] [--point-chunk 131072] [--subject-chunk 8] \
     --out $RUNS/diagnose_folds/sw1_f1000_last.json
 ```
 
@@ -116,7 +117,7 @@ first 32 training cases as one group (T32, contains the T8 subjects) and, if the
 cases, V32; per group the fold and near-det rates, where the folds sit (template label, distance
 to the mask edge, 26-connected clusters, |d| and |grad d|) and the training patch estimate on the
 same fields. The JSON compares T8 vs T32 (group size), T32 patch vs dense (sampling bias), V8 vs
-T8 (generalisation) and V8 vs V32. `slurm/diagnose_folds.sh` runs it for a list of checkpoints.
+T8 (generalisation) and V8 vs V32. `--patch-align` sets the estimator's lattice alignment (default: the checkpoint's training `--patch-align`, `off` for older runs), so the same checkpoint can be measured with continuous and voxel-aligned patches. `slurm/diagnose_folds.sh` runs it for a list of checkpoints (`EXTRA_ARGS="--patch-align voxel"`, with a different `NAME`).
 
 ### Export (predict)
 

@@ -100,6 +100,57 @@ def test_determinism():
     assert not torch.equal(a.sample(4)[0], c.sample(4)[0])
 
 
+ODD_ANISO = Grid((13, 16, 11), (1.0, 0.5, 2.0))   # odd / even sizes, anisotropic spacing
+
+
+def _on_voxel_centers(x, grid, tol=1e-4):
+    v = mm_to_vox(x.double().cpu(), grid)
+    hi = torch.tensor([n - 1 for n in grid.shape], dtype=torch.float64)
+    return bool((torch.abs(v - torch.round(v)) <= tol).all()) and bool(((v >= -tol) & (v <= hi + tol)).all())
+
+
+@pytest.mark.parametrize("grid,k,h", [(GRID, 5, 1.0), (GRID, 4, 1.0), (BIG, 11, 1.0), (BIG, 4, 2.0),
+                                      (ODD_ANISO, 3, 2.0), (ODD_ANISO, 4, 2.0)])
+def test_voxel_aligned_patches(device, grid, k, h):
+    """align='voxel': every lattice point is a voxel center inside the grid, the patches are the
+    'off' patches shifted by at most half a voxel per axis (same random draws), the lattice keeps
+    its spacing, and flips keep the alignment."""
+    off = PatchSampler(grid, 30, k, patch_spacing=h, seed=5)
+    vox = PatchSampler(grid, 30, k, patch_spacing=h, seed=5, align="voxel")
+    sp = torch.tensor(grid.spacing, dtype=torch.float32, device=device)
+    for step in range(6):
+        for flips in [(False, False, False), (True, False, True), (False, True, False)]:
+            x0, shape0 = off.sample(step, flips, device=device)
+            x1, shape1 = vox.sample(step, flips, device=device)
+            assert shape1 == shape0 and x1.shape == x0.shape and x1.dtype == torch.float32
+            assert _on_voxel_centers(x1, grid), (step, flips)
+            shift = (x1 - x0).reshape(30, -1, 3)
+            assert torch.allclose(shift, shift[:, :1].expand_as(shift), atol=1e-4)   # one shift per patch
+            assert bool((shift[:, 0].abs() <= sp / 2 + 1e-4).all())
+            lat = x1.reshape(30, k, k, k, 3)
+            for a in range(3):
+                diff = lat.narrow(a + 1, 1, k - 1) - lat.narrow(a + 1, 0, k - 1)
+                expect = torch.zeros(3, device=device)
+                expect[a] = h
+                assert torch.allclose(diff, expect.expand_as(diff), atol=1e-4)
+
+
+def test_voxel_alignment_default_unchanged():
+    a = PatchSampler(BIG, 16, 5, seed=4)
+    b = PatchSampler(BIG, 16, 5, seed=4, align="off")
+    assert a.align == "off" and torch.equal(a.sample(3)[0], b.sample(3)[0])
+    assert not _on_voxel_centers(a.sample(3)[0], BIG)          # continuous offsets by default
+
+
+def test_voxel_alignment_rejects_bad_settings():
+    with pytest.raises(ValueError):
+        PatchSampler(GRID, 4, 5, patch_spacing=1.5, align="voxel")   # not a multiple of 1 mm
+    with pytest.raises(ValueError):
+        PatchSampler(ODD_ANISO, 4, 3, patch_spacing=1.0, align="voxel")  # not a multiple of 2 mm
+    with pytest.raises(ValueError):
+        PatchSampler(GRID, 4, 5, align="grid")
+
+
 def test_flip_negation(device):
     sampler = PatchSampler(GRID, 6, 5, patch_spacing=1.0, seed=2)
     flips = (True, False, True)

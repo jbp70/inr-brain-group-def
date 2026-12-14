@@ -194,6 +194,30 @@ def test_cli_svf_checkpoint(export, checkpoints, tmp_path):
         assert r["fold_pct"] is not None and r["median_abs_disp_mm"]["all"] > 0
 
 
+def test_cli_patch_align(export, checkpoints, tmp_path):
+    """--patch-align voxel runs and is recorded; the default follows the checkpoint (off here)."""
+    reps = {}
+    for name, extra in (("default", []), ("voxel", ["--patch-align", "voxel"])):
+        out = tmp_path / ("diag_align_%s.json" % name)
+        res = _diagnose(export, checkpoints["disp"], out, extra=extra)
+        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+        with open(out) as f:
+            reps[name] = json.load(f)
+    assert reps["default"]["patch_sampler"]["align"] == "off"
+    assert reps["voxel"]["patch_sampler"]["align"] == "voxel"
+    for a, b in zip(reps["default"]["records"], reps["voxel"]["records"]):   # same dense fields
+        assert a["group"] == b["group"] and a["fold_pct"] == b["fold_pct"]
+
+
+def test_train_parser_patch_align():
+    from inrgroup.train import build_parser
+    base = ["--export-root", "e", "--run-dir", "r"]
+    assert build_parser().parse_args(base).patch_align == "off"
+    assert build_parser().parse_args(base + ["--patch-align", "voxel"]).patch_align == "voxel"
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(base + ["--patch-align", "grid"])
+
+
 def test_cli_exit_2(export, checkpoints, tmp_path):
     out = tmp_path / "x.json"
     res = _diagnose(export, str(tmp_path / "missing.pt"), out)

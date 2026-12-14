@@ -71,6 +71,8 @@ def build_parser():
     a("--train-group-size", type=int, default=32)
     a("--patches", type=int, default=48)
     a("--patch-size", type=int, default=11)
+    a("--patch-align", default=None, choices=("off", "voxel"),  # = inrgroup.sampling.PatchSampler.ALIGNS
+      help="patch estimator lattice alignment (default: the checkpoint's training --patch-align, off for older runs)")
     a("--estimator-draws", type=int, default=64)
     a("--point-chunk", type=int, default=131072)
     a("--subject-chunk", type=int, default=8)
@@ -436,9 +438,10 @@ def run(args):
             return _bad("template mask %s does not match the grid %s" % (fg_mask.shape, model.grid.shape))
     else:
         log.warning("no %s: patch centers are drawn uniformly", fg_path)
+    align = args.patch_align if args.patch_align is not None else str(train_args.get("patch_align", "off"))
     try:
         sampler = PatchSampler(model.grid, args.patches, args.patch_size, float(train_args.get("patch_spacing", 1.0)),
-                               fg_mask, FG_FRACTION, int(train_args.get("seed", 0)))
+                               fg_mask, FG_FRACTION, int(train_args.get("seed", 0)), align=align)
     except ValueError as e:
         return _bad(e)
     log.info("checkpoint %s (step %s, %s), %d groups, device %s", args.checkpoint, step, cfg.deformation,
@@ -452,7 +455,7 @@ def run(args):
         records.append(rec)
     out = {"checkpoint": os.path.abspath(args.checkpoint), "step": step, "model_config": cfg.to_dict(),
            "args": vars(args), "patch_sampler": {"patches": args.patches, "patch_size": args.patch_size,
-                                                 "patch_spacing": sampler.patch_spacing, "fg_fraction": FG_FRACTION,
+                                                 "patch_spacing": sampler.patch_spacing, "fg_fraction": FG_FRACTION, "align": sampler.align,
                                                  "seed": sampler.seed, "template_mask": fg_mask is not None},
            "records": records, "skipped": skipped, "comparisons": comparisons(records),
            "git_sha": git_sha(), "torch": torch.__version__, "device": str(device)}

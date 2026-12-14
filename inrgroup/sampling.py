@@ -55,20 +55,38 @@ class PatchSampler:
     spacing h (mm); ``fg_mask``: optional bool [X, Y, Z] (numpy or tensor); a fraction
     ``fg_fraction`` of the centers is drawn uniformly (with replacement) from its voxels, the
     rest uniformly in the grid box. Every center gets a U[-0.5, 0.5) mm jitter per axis and is
-    clamped so the whole patch lies inside [-(n - 1)/2 s, +(n - 1)/2 s]."""
+    clamped so the whole patch lies inside [-(n - 1)/2 s, +(n - 1)/2 s].
 
-    def __init__(self, grid, n_patches, patch_size, patch_spacing=1.0, fg_mask=None, fg_fraction=0.9, seed=0):
+    ``align``: "off" (default, continuous offsets) or "voxel": after jitter and clamping, each
+    patch is shifted (by at most half a voxel per axis) so that every lattice point is a voxel
+    center of ``grid``, i.e. the points where dense maps and the evaluator are computed. The
+    random draws are identical in both modes, so "off" is unchanged; "voxel" needs a patch
+    spacing that is an integer multiple of the grid spacing on every axis."""
+
+    ALIGNS = ("off", "voxel")
+
+    def __init__(self, grid, n_patches, patch_size, patch_spacing=1.0, fg_mask=None, fg_fraction=0.9, seed=0,
+                 align="off"):
         self.grid = grid
         self.n_patches = int(n_patches)
         self.patch_size = int(patch_size)
         self.patch_spacing = float(patch_spacing)
         self.fg_fraction = float(fg_fraction)
         self.seed = int(seed)
+        self.align = str(align)
         if self.n_patches < 1 or self.patch_size < 1 or self.patch_spacing <= 0:
             raise ValueError("invalid patch sampler settings")
         if not 0.0 <= self.fg_fraction <= 1.0:
             raise ValueError("fg_fraction must be in [0, 1], got {}".format(fg_fraction))
+        if self.align not in self.ALIGNS:
+            raise ValueError("align must be one of {}, got {!r}".format(self.ALIGNS, align))
         self.half = torch.tensor(grid.half_extent_mm(), dtype=torch.float64)
+        self.vox = torch.tensor(grid.spacing, dtype=torch.float64)
+        if self.align == "voxel":
+            ratio = self.patch_spacing / self.vox
+            if bool((torch.abs(ratio - torch.round(ratio)) > 1e-9).any()) or bool((torch.round(ratio) < 1).any()):
+                raise ValueError("align='voxel' needs a patch spacing that is a multiple of the grid spacing {}, "
+                                 "got {}".format(tuple(grid.spacing), self.patch_spacing))
         self.radius = (self.patch_size - 1) / 2.0 * self.patch_spacing
         if bool((self.half < self.radius).any()):
             raise ValueError("patch of {} x {} mm does not fit the grid {}".format(
@@ -114,6 +132,14 @@ class PatchSampler:
         c = c + torch.rand((p, 3), generator=gen, dtype=torch.float64) - 0.5
         lim = self.half - self.radius
         c = torch.maximum(torch.minimum(c, lim), -lim)
+        if self.align == "voxel":
+            # Snap the first lattice point to a voxel center (voxel i at -half + i s). The clamp
+            # bounds of the first point, -half and half - 2 radius, are voxel centers, so the
+            # snapped patch stays inside the grid; voxel centers are symmetric about 0, so the
+            # flip negation below keeps the alignment.
+            first = c - self.radius
+            first = torch.round((first + self.half) / self.vox) * self.vox - self.half
+            c = first + self.radius
         sign = torch.tensor([-1.0 if f else 1.0 for f in flip_axes], dtype=torch.float64)
         x = (c * sign)[:, None, :] + self.offsets[None]
         return x.reshape(-1, 3).to(device=device, dtype=torch.float32), self.patch_shape

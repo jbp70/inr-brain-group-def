@@ -175,6 +175,8 @@ def build_parser():
     a("--patches", type=int, default=48)
     a("--patch-size", type=int, default=11)
     a("--patch-spacing", type=float, default=1.0)
+    a("--patch-align", default="off", choices=PatchSampler.ALIGNS,
+      help="voxel: snap every patch lattice point to a template voxel center (where the dense maps and the evaluator are computed)")
     a("--fg-mask", default="auto", help="auto (<export_root>/template/template_mask.npy), none or a .npy path")
     a("--fg-fraction", type=float, default=0.9)
     a("--flip-prob", type=float, default=0.5)
@@ -369,7 +371,7 @@ def run(argv=None):
     compat.seed_all(args.seed)
     model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder).to(device)
     sampler = PatchSampler(model.grid, args.patches, args.patch_size, args.patch_spacing, fg_mask,
-                           args.fg_fraction, args.seed)
+                           args.fg_fraction, args.seed, align=getattr(args, "patch_align", "off"))
     coarse_mask = None
     if svf and fg_mask is not None:
         # coarse voxel q sits on fine voxel f q: its footprint is [f q - f + 1, f q + f - 1] per axis
