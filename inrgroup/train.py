@@ -322,6 +322,10 @@ def run(argv=None):
         if not cfg.svf_residual and (loss_cfg.lambda_smooth > 0 or loss_cfg.lambda_fold > 0):
             log.warning("--lambda-smooth %g / --lambda-fold %g are ignored without a residual (--svf-residual 0); "
                         "use --lambda-smooth-coarse", loss_cfg.lambda_smooth, loss_cfg.lambda_fold)
+    if loss_cfg.fold_form == "barrier" and loss_cfg.fold_tau == LossConfig().fold_tau:
+        log.warning("--fold-form barrier with the hinge default --fold-tau %g: the barrier's margin zone is "
+                    "(%g, %g); the design's barrier uses --fold-tau 0.3", loss_cfg.fold_tau, loss_cfg.fold_delta,
+                    loss_cfg.fold_tau)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
     os.makedirs(ckpt_dir, exist_ok=True)

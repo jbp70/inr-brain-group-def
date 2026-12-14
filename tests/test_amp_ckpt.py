@@ -230,6 +230,66 @@ def test_amp_train_step_svf_coarse_all_parameters(residual):
     assert model.encoder.vel_head.conv.weight.grad.abs().sum() > 0
 
 
+def _svf_trainer(residual, device, ckpt_encoder):
+    """A float64 svf_coarse Trainer with identical weights for every checkpointing option."""
+    compat.seed_all(0)
+    model = build_model(ModelConfig(grid_shape=SHAPE, deformation="svf_coarse", svf_residual=residual, **MODEL),
+                        ckpt_encoder=ckpt_encoder)
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        mods = [model.encoder.vel_head.conv] + ([model.deformation.decoder.out] if residual else [])
+        for lin in mods:
+            lin.weight.copy_(torch.randn(lin.weight.shape, generator=g) * 0.05)
+    model = model.to(device=device, dtype=torch.float64)
+    sampler = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, None, 0.0, seed=0)
+    cmask = torch.ones((1, 1) + tuple(model.deformation.coarse_grid_shape), dtype=torch.bool, device=device)
+    loss = LossConfig(ncc_window=5, lambda_smooth_coarse=1.0)
+    return Trainer(model, loss, sampler, device, lr=1e-3, warmup=0, steps=1000, clip=0.0, amp=False, seed=0,
+                   flip_prob=0.0, n_classes=N_CLASSES, coarse_mask=cmask)
+
+
+@pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
+def test_svf_checkpointing_keeps_train_step_gradients(device, residual, monkeypatch):
+    """svf_coarse adds three checkpointed computations: the velocity head inside the encoder's
+    blocks (--ckpt-encoder), the per-squaring scaling-and-squaring checkpoint in training, and the
+    checkpointed coarse smoothness. A full float64 Trainer.train_step with all of them must give
+    the same loss and gradients as the same step with every compat.checkpoint call replaced by a
+    direct call (and the encoder built without checkpointing)."""
+    images, labels = _group(torch.float64)
+    plain = _svf_trainer(residual, device, ckpt_encoder=False)
+    ck = _svf_trainer(residual, device, ckpt_encoder=True)
+    for k, v in plain.model.state_dict().items():   # before any optimizer step
+        assert torch.equal(v, ck.model.state_dict()[k]), k
+    real = compat.checkpoint
+    monkeypatch.setattr(compat, "checkpoint", lambda fn, *args: fn(*args))
+    out_ref = plain.train_step(images, labels, 0)
+    ref = {k: p.grad.detach().clone() for k, p in plain.model.named_parameters()}
+    calls = []
+
+    def counting(fn, *args):
+        calls.append(getattr(fn, "__name__", repr(fn)))
+        return real(fn, *args)
+
+    monkeypatch.setattr(compat, "checkpoint", counting)
+    out = ck.train_step(images, labels, 0)
+    got = {k: p.grad.detach().clone() for k, p in ck.model.named_parameters()}
+    assert "_square" in calls and "smoothness_grid" in calls, calls     # S&S and smoothness checkpointed
+    assert len(calls) > calls.count("_square") + calls.count("smoothness_grid"), calls  # encoder blocks too
+    assert out_ref["nonfinite"] == 0 and out["nonfinite"] == 0
+    assert set(got) == set(ref)
+    scale = max(torch.max(torch.abs(g)).item() for g in ref.values())
+    assert scale > 0 and torch.max(torch.abs(ref["encoder.vel_head.conv.weight"])).item() > 1e-3 * scale
+    if residual:   # the residual decoder and its feature heads are part of the compared graph
+        for k in ("deformation.decoder.out.weight", "encoder.heads.0.conv.weight"):
+            assert torch.max(torch.abs(ref[k])).item() > 0, k
+    worst = max(torch.max(torch.abs(got[k] - ref[k])).item() for k in ref) / scale
+    print("\nsvf ckpt grads %s residual=%s: total %.6g, max rel diff %.2e" % (
+        device.type, residual, out_ref["total"], worst))
+    for key in ("total", "loss_smooth_coarse"):
+        assert abs(out[key] - out_ref[key]) <= 1e-11 * max(1.0, abs(out_ref[key])), key
+    assert worst <= GRAD_TOL[torch.float64], worst
+
+
 def _inf_grad_hook(model):
     return model.deformation.decoder.out.weight.register_hook(lambda g: torch.full_like(g, float("inf")))
 
