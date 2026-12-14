@@ -2,15 +2,21 @@
 
 One step = one group of N distinct training cases:
 1. images [N, 1, X, Y, Z] float32 and labels [N, X, Y, Z] uint8 on the device, group flip;
-2. feats = model.encode(images); x = sampler.sample(step); phi = model.maps(feats, x); d = phi - x;
+2. feats = model.encode(images); x = sampler.sample(step); phi = model.maps(feats, x); d = phi - x
+   (deformations with a coarse field, --deformation svf_coarse: parts = model.maps_parts(feats, x),
+   phi = parts.maps, and the parts go to the regularisers);
 3. w = sample_volume(images, phi)[..., 0]; s = sample_labels_onehot(labels, phi);
 4. losses (losses.compute_losses), AdamW, grad-norm clip, GradScaler with --amp.
+For svf_coarse with a foreground mask, the coarse-grid mask (max-pool of the template mask over
+each coarse voxel's footprint) gives the logged smooth_coarse_fg. --lambda-smooth-coarse > 0
+without a coarse field exits 2.
 Non-finite steps are skipped (never applied); 20 consecutive ones abort with exit 3.
 
 Run directory: config.json, metrics.jsonl (train records every --log-every steps, one record
 per validation), ckpt/last.pt (every --ckpt-every steps and at the end of the invocation,
 atomic) and ckpt/best.pt (best val/pair_dice). Re-running the same command resumes from
-ckpt/last.pt; a different ModelConfig exits 2.
+ckpt/last.pt; a different ModelConfig exits 2 (the checkpoint's config is completed with the
+defaults of fields added later, so older checkpoints resume).
 """
 import argparse
 import json
@@ -24,9 +30,11 @@ from dataclasses import fields as dc_fields
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 
 from . import compat
-from .coords import sample_volume
+from .coords import Grid, coarse_shape, sample_volume
+from .deformation import DEFORMATION_MODELS
 from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatchSampler, GroupDataset,
                      case_files, default_workers, load_fg_mask, make_loader, read_manifest)
 from .losses import LossConfig, compute_losses
@@ -67,11 +75,13 @@ class Trainer:
     and scripts/probe_memory.py)."""
 
     def __init__(self, model, loss_cfg, sampler, device, lr=1e-4, weight_decay=0.0, warmup=500, steps=20000,
-                 clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999)):
+                 clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999), coarse_mask=None):
         self.model = model
         self.loss_cfg = loss_cfg
         self.sampler = sampler
         self.device = torch.device(device)
+        # bool [1, 1, X', Y', Z'] foreground mask of the coarse grid (svf_coarse diagnostic smooth_coarse_fg)
+        self.coarse_mask = None if coarse_mask is None else coarse_mask.to(self.device)
         self.clip = float(clip)
         self.amp = bool(amp) and self.device.type == "cuda"
         self.seed = int(seed)
@@ -100,12 +110,20 @@ class Trainer:
         self.optimizer.zero_grad(set_to_none=True)
         feats = model.encode(images, amp=self.amp)
         x, patch_shape = self.sampler.sample(step, flips, device=self.device)
-        phi = model.maps(feats, x)
+        parts, coarse_mask = None, None
+        if model.deformation.has_coarse:     # the parts feed the parts-aware regularisers (design 5.4)
+            parts = model.maps_parts(feats, x)
+            phi = parts.maps
+            if self.coarse_mask is not None:  # the flipped group sees the mirrored template
+                coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
+        else:                                # centered_disp: the original graph, unchanged
+            phi = model.maps(feats, x)
         d = phi - x
         w = sample_volume(images, phi, grid)[..., 0]
         s = sample_labels_onehot(labels, phi, grid, self.n_classes)
         gen = torch.Generator().manual_seed(_seed_for(self.seed, step, 2))
-        losses = compute_losses(w, s, d, patch_shape, self.sampler.patch_spacing, self.loss_cfg, gen)
+        losses = compute_losses(w, s, d, patch_shape, self.sampler.patch_spacing, self.loss_cfg, gen,
+                                reg=parts, coarse_mask=coarse_mask)
         total = losses["total"]
         finite = bool(torch.isfinite(total).item())
         grad_norm = float("nan")
@@ -191,7 +209,11 @@ def build_parser():
     a("--layers", type=int, default=mc.layers)
     a("--n-freqs", type=int, default=mc.n_freqs)
     a("--omega0", type=float, default=mc.omega0)
-    a("--deformation", default=mc.deformation)
+    a("--deformation", default=mc.deformation, help="centered_disp (default) or svf_coarse")
+    a("--svf-factor", type=int, default=mc.svf_factor, help="svf_coarse: velocity grid factor (a CNN level)")
+    a("--svf-steps", type=int, default=mc.svf_steps, help="svf_coarse: scaling-and-squaring steps (0-12)")
+    a("--svf-residual", type=int, choices=(0, 1), default=int(mc.svf_residual),
+      help="svf_coarse: 1 = centred INR residual on top of the coarse SVF, 0 = coarse SVF only")
     # LossConfig: every field as --<name with dashes>
     for f in dc_fields(LossConfig):
         a("--" + f.name.replace("_", "-"), type=type(getattr(lc, f.name)), default=getattr(lc, f.name))
@@ -202,7 +224,8 @@ def model_config_from_args(args):
     cfg = ModelConfig(grid_shape=tuple(args.grid), spacing=float(args.spacing), enc_widths=tuple(args.enc_widths),
                       group_blocks=args.group_blocks, norm=args.norm, feature_scales=tuple(args.feature_scales),
                       feature_dim=args.feature_dim, decoder=args.mlp, hidden=args.hidden, layers=args.layers,
-                      n_freqs=args.n_freqs, omega0=args.omega0, deformation=args.deformation)
+                      n_freqs=args.n_freqs, omega0=args.omega0, deformation=args.deformation,
+                      svf_factor=args.svf_factor, svf_steps=args.svf_steps, svf_residual=bool(args.svf_residual))
     cfg.validate()
     return cfg
 
@@ -283,9 +306,22 @@ def run(argv=None):
     try:
         cfg = model_config_from_args(args)
         loss_cfg = loss_config_from_args(args)
+        if loss_cfg.lambda_smooth_coarse > 0 and not DEFORMATION_MODELS[cfg.deformation].has_coarse:
+            raise ValueError("--lambda-smooth-coarse > 0 needs a deformation with a coarse field (svf_coarse), "
+                             "got --deformation %s" % cfg.deformation)
     except ValueError as e:
         print("error: %s" % e, file=sys.stderr)
         return EXIT_CONFIG_MISMATCH
+    svf = cfg.deformation == "svf_coarse"
+    if svf:
+        log.info("svf_coarse: velocity grid %s at factor %d (spacing %s mm), %d scaling-and-squaring steps, "
+                 "residual %s%s", coarse_shape(cfg.grid_shape, cfg.svf_factor), cfg.svf_factor,
+                 tuple(cfg.svf_factor * s for s in Grid(cfg.grid_shape, cfg.spacing).spacing), cfg.svf_steps,
+                 "on" if cfg.svf_residual else "off",
+                 "" if cfg.svf_residual else " (feature_scales %s unused)" % (tuple(cfg.feature_scales),))
+        if not cfg.svf_residual and (loss_cfg.lambda_smooth > 0 or loss_cfg.lambda_fold > 0):
+            log.warning("--lambda-smooth %g / --lambda-fold %g are ignored without a residual (--svf-residual 0); "
+                        "use --lambda-smooth-coarse", loss_cfg.lambda_smooth, loss_cfg.lambda_fold)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
     os.makedirs(ckpt_dir, exist_ok=True)
@@ -295,7 +331,11 @@ def run(argv=None):
     ck = None
     if os.path.isfile(last_path):
         ck = compat.torch_load(last_path)
-        if ck.get("model_config") != cfg.to_dict():
+        try:        # checkpoints written before newer ModelConfig fields compare with their defaults
+            old_cfg = ModelConfig.from_dict(ck["model_config"]).to_dict()
+        except (KeyError, TypeError, ValueError):
+            old_cfg = None
+        if old_cfg is None or old_cfg != cfg.to_dict():
             print("error: ModelConfig of %s differs from this command:\n  checkpoint: %s\n  command:    %s\n"
                   "use a new --run-dir or the checkpoint's settings" % (
                       last_path, json.dumps(ck.get("model_config"), sort_keys=True),
@@ -326,9 +366,16 @@ def run(argv=None):
     model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder).to(device)
     sampler = PatchSampler(model.grid, args.patches, args.patch_size, args.patch_spacing, fg_mask,
                            args.fg_fraction, args.seed)
+    coarse_mask = None
+    if svf and fg_mask is not None:
+        # coarse voxel q sits on fine voxel f q: its footprint is [f q - f + 1, f q + f - 1] per axis
+        f = cfg.svf_factor
+        fg = torch.as_tensor(np.asarray(fg_mask, dtype=np.float32))[None, None].to(device)
+        coarse_mask = F.max_pool3d(fg, kernel_size=2 * f - 1, stride=f, padding=f - 1) > 0
+        del fg
     trainer = Trainer(model, loss_cfg, sampler, device, lr=args.lr, weight_decay=args.weight_decay,
                       warmup=args.warmup, steps=args.steps, clip=args.clip, amp=args.amp, seed=args.seed,
-                      flip_prob=args.flip_prob, n_classes=args.n_classes)
+                      flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask)
     step, best = 0, -float("inf")
     if ck is not None:
         trainer.load_state_dict(ck)

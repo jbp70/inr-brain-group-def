@@ -111,6 +111,85 @@ def test_train_cli_fold_form_and_new_keys(export, tmp_path):
     assert "resumed" in res.stderr + res.stdout and "LossConfig differs" not in res.stderr + res.stdout
 
 
+SVF = ["--deformation", "svf_coarse", "--svf-factor", "2", "--svf-steps", "7"]
+
+
+def test_train_cli_svf_coarse(export, tmp_path):
+    """svf_coarse with the residual: trains, validates and resumes; the parts-aware keys are logged."""
+    run = tmp_path / "svf"
+    args = SVF + ["--lambda-smooth-coarse", "1", "--val-every", "2", "--ckpt-every", "2"]
+    res = _train(export, run, "--steps", "2", *args)
+    _ok(res)
+    assert "svf_coarse: velocity grid (12, 14, 12) at factor 2" in res.stderr
+    res = _train(export, run, "--steps", "4", *args)
+    _ok(res)
+    assert "resumed" in res.stderr + res.stdout
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2, 3, 4]
+    for r in tr:
+        for key in ("loss_smooth_coarse", "smooth_coarse_fg", "fold_frac", "fold_frac_reg", "neardet_frac",
+                    "neardet_frac_full", "loss_smooth", "loss_fold"):
+            assert key in r, key
+        assert r["nonfinite"] == 0
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [2, 4]
+    for m in ("lncc_tmpl_incl", "lncc_tmpl_sib", "neardet_pct", "neardet02_pct", "pair_dice", "fold_pct"):
+        assert "val/" + m in val[0] and "val/%s_identity" % m in val[0], m
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["step"] == 4 and ck["model_config"]["deformation"] == "svf_coarse"
+    assert ck["model_config"]["svf_residual"] is True and ck["loss_config"]["lambda_smooth_coarse"] == 1.0
+    assert any(k.startswith("encoder.vel_head.") for k in ck["model"])
+
+
+def test_train_cli_svf_coarse_without_residual(export, tmp_path):
+    run = tmp_path / "nores"
+    res = _train(export, run, "--steps", "2", "--val-every", "2", *SVF, "--svf-residual", "0",
+                 "--lambda-smooth", "0", "--lambda-fold", "0", "--lambda-smooth-coarse", "1")
+    _ok(res)
+    assert "feature_scales (2, 4, 8) unused" in res.stderr and "ignored without a residual" not in res.stderr
+    tr = _records(run, "train")
+    for r in tr:
+        for key in ("loss_smooth", "loss_fold", "neardet_frac", "fold_frac_reg"):
+            assert key not in r, key
+        for key in ("loss_smooth_coarse", "smooth_coarse_fg", "fold_frac", "neardet_frac_full"):
+            assert key in r, key
+    assert "val/fold_pct" in _records(run, "val")[0]
+    ck = compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))
+    assert ck["model_config"]["svf_residual"] is False
+    assert not any(k.startswith(("deformation.decoder.", "encoder.heads.")) for k in ck["model"])
+    # The lattice weights are ignored without a residual: one warning.
+    res = _train(export, tmp_path / "nores_warn", "--steps", "1", "--val-every", "0", *SVF, "--svf-residual", "0")
+    _ok(res)
+    assert res.stderr.count("ignored without a residual") == 1
+
+
+def test_train_cli_svf_config_errors_and_old_checkpoint(export, tmp_path):
+    """--lambda-smooth-coarse needs a coarse field (exit 2); --svf-residual takes 0 / 1; a centered_disp
+    last.pt whose model_config predates the svf keys resumes."""
+    res = _train(export, tmp_path / "bad", "--steps", "1", "--lambda-smooth-coarse", "1")
+    assert res.returncode == 2 and "lambda-smooth-coarse" in res.stderr
+    assert not os.path.exists(os.path.join(str(tmp_path / "bad"), "ckpt"))
+    res = _train(export, tmp_path / "bad2", "--steps", "1", *SVF, "--svf-residual", "2")
+    assert res.returncode == 2 and "svf-residual" in res.stderr
+    res = _train(export, tmp_path / "bad3", "--steps", "1", *SVF[:2], "--svf-factor", "3")
+    assert res.returncode == 2 and "svf_factor" in res.stderr
+
+    run = tmp_path / "old"
+    _ok(_train(export, run, "--steps", "2", "--val-every", "0"))
+    path = os.path.join(str(run), "ckpt", "last.pt")
+    ck = compat.torch_load(path)
+    for k in ("svf_factor", "svf_steps", "svf_residual"):
+        del ck["model_config"][k]
+    torch.save(ck, path)
+    res = _train(export, run, "--steps", "3", "--val-every", "0")
+    _ok(res)
+    assert "resumed" in res.stderr + res.stdout
+    assert compat.torch_load(path)["step"] == 3
+    # A config that differs from the normalised checkpoint config still exits 2.
+    res = _train(export, run, "--steps", "4", "--val-every", "0", *SVF)
+    assert res.returncode == 2 and "ModelConfig" in res.stderr
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_train_cli_amp_resume(export, tmp_path):
     """--amp on CUDA: finite steps, the GradScaler state goes into ckpt/last.pt and the resumed

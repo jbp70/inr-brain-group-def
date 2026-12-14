@@ -40,12 +40,17 @@ def grid_points(grid, chunk, device=None, dtype=torch.float32):
         yield start, vox_to_mm(p, grid)
 
 
-def dense_maps(model, feats, grid=None, point_chunk=131072, subject_chunk=None, device=None, out_device=None):
+def dense_maps(model, feats, grid=None, point_chunk=131072, subject_chunk=None, device=None, out_device=None,
+               with_parts=False):
     """Centered displacements d_i at every voxel center: [N, X, Y, Z, 3] float32 mm (no grad).
 
     ``device``: where the decoder runs (default: the model's); ``out_device``: where the result
     is stored (default ``device``). ``subject_chunk``: decoder subject chunks (feature grids stay
-    where they are and are moved per chunk)."""
+    where they are and are moved per chunk). ``with_parts``: return ``(disp, reg_disp)``, the
+    dense reg_disp of `DeformationModel.forward_parts` ([N, X, Y, Z, 3] float32 on
+    ``out_device``) for models with a coarse field (``has_coarse``; None if the model has no
+    residual); other models keep the ``displacements`` path and return reg_disp None (their
+    ``invert`` does not read it)."""
     grid = _grid(grid if grid is not None else model.grid)
     if device is None:
         device = next(model.parameters()).device
@@ -56,11 +61,26 @@ def dense_maps(model, feats, grid=None, point_chunk=131072, subject_chunk=None, 
     n = feats.n_subjects
     total = grid.shape[0] * grid.shape[1] * grid.shape[2]
     out = torch.empty((n, total, 3), dtype=torch.float32, device=out_device)
+    parts = with_parts and bool(getattr(model.deformation, "has_coarse", False))
+    reg = None
     with torch.no_grad():
         for start, x in grid_points(grid, point_chunk, device=device):
-            d = model.deformation.displacements(feats, x, subject_chunk)
-            out[:, start:start + x.shape[0]] = d.to(device=out_device, dtype=torch.float32)
-    return out.reshape((n,) + grid.shape + (3,))
+            stop = start + x.shape[0]
+            if parts:
+                p = model.deformation.forward_parts(feats, x, subject_chunk)
+                d = p.maps - x
+                if p.reg_disp is not None:
+                    if reg is None:
+                        reg = torch.empty((n, total, 3), dtype=torch.float32, device=out_device)
+                    reg[:, start:stop] = p.reg_disp.to(device=out_device, dtype=torch.float32)
+                del p
+            else:
+                d = model.deformation.displacements(feats, x, subject_chunk)
+            out[:, start:stop] = d.to(device=out_device, dtype=torch.float32)
+    out = out.reshape((n,) + grid.shape + (3,))
+    if not with_parts:
+        return out
+    return out, None if reg is None else reg.reshape((n,) + grid.shape + (3,))
 
 
 # ------------------------------------------------------------------ warps

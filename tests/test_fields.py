@@ -79,6 +79,37 @@ def test_dense_maps_equal_point_maps(device, decoder):
     assert d2.device.type == "cpu"
     assert torch.allclose(d2, ref.cpu(), atol=1e-5)
     assert d.mean(0).abs().max() < 1e-6                  # centered displacements
+    # with_parts: centered_disp keeps the displacements path (identical output) and has no reg_disp.
+    d3, reg = FL.dense_maps(model, feats, GRID, point_chunk=777, device=device, with_parts=True)
+    assert reg is None and torch.equal(d3, d)
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_dense_maps_with_parts_svf(device, residual):
+    """svf_coarse: with_parts gives the same displacements and the dense residual r (None without)."""
+    cfg = ModelConfig(grid_shape=GRID.shape, enc_widths=(8, 12, 16), feature_scales=(2, 4, 8), feature_dim=8,
+                      hidden=32, layers=3, deformation="svf_coarse", svf_residual=residual)
+    torch.manual_seed(0)
+    model = build_model(cfg).to(device).eval()
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        mods = [model.encoder.vel_head.conv] + ([model.deformation.decoder.out] if residual else [])
+        for lin in mods:
+            lin.weight.copy_(torch.randn(lin.weight.shape, generator=g) * 0.05)
+    images = torch.rand((3, 1) + GRID.shape, generator=torch.Generator().manual_seed(2)).to(device)
+    with torch.no_grad():
+        feats = model.encode(images)
+        x = voxel_center_points(GRID, device=device)
+        parts = model.maps_parts(feats, x)
+    d, reg = FL.dense_maps(model, feats, GRID, point_chunk=777, device=device, with_parts=True)
+    plain = FL.dense_maps(model, feats, GRID, point_chunk=777, device=device)
+    assert torch.equal(d, plain) and d.abs().max() > 1e-3
+    assert torch.allclose(d, (parts.maps - x).reshape(d.shape), atol=1e-5)
+    if residual:
+        assert reg.shape == d.shape and reg.dtype == torch.float32 and reg.abs().max() > 1e-4
+        assert torch.allclose(reg, parts.reg_disp.reshape(d.shape), atol=1e-6)
+    else:
+        assert reg is None
 
 
 @pytest.mark.parametrize("grid", [GRID, ANISO], ids=["iso", "aniso"])

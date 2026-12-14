@@ -6,8 +6,9 @@ import torch
 from scipy import ndimage
 
 from inrgroup.coords import Grid
+from inrgroup.deformation import DeformationParts
 from inrgroup.losses import (LossConfig, compute_losses, fold_barrier, fold_penalty, jacobian_det_patches, pair_dice,
-                             pair_index, pair_lncc, patch_lncc, smoothness_patches, soft_dice_points,
+                             pair_index, pair_lncc, patch_lncc, smoothness_grid, smoothness_patches, soft_dice_points,
                              template_dice_loo, template_lncc_loo)
 from inrgroup.sampling import PatchSampler
 
@@ -369,3 +370,139 @@ def test_hinge_golden_413b34e(device, rng, kw):
         assert torch.equal(new[key], old[key]), key
     for a, b in zip(g_new, g_old):
         assert torch.equal(a, b)
+
+
+# ------------------------------------------------------------------ parts-aware regularisers (design 5.4)
+def _golden_inputs(device, rng):
+    sampler = PatchSampler(GRID, 4, 7, seed=3)
+    x, shape = sampler.sample(0, device=device)
+    n, k = 5, x.shape[0]
+    w = torch.rand(n, k, generator=torch.Generator().manual_seed(1)).to(device)
+    s = torch.from_numpy(_soft_onehot(rng, (n, k), 5)).float().to(device)
+    d = 0.4 * torch.randn(n, k, 3, generator=torch.Generator().manual_seed(2)).to(device)
+    return x, shape, w, s, d
+
+
+@pytest.mark.parametrize("kw", [{}, dict(lambda_fold=1000.0, lambda_smooth=8.0, fold_form="barrier", fold_tau=0.3)])
+def test_compute_losses_reg_from_centered_disp_equals_none(device, rng, kw):
+    """reg_disp = maps - x (the centered_disp parts) gives exactly the reg=None outputs and gradients;
+    an equal but separate reg_disp tensor adds fold_frac_reg / neardet_frac_full with equal values."""
+    x, shape, w0, s0, d0 = _golden_inputs(device, rng)
+    cfg = LossConfig(ncc_window=5, **kw)
+    res = []
+    for mode in ("none", "same", "copy"):
+        w, s, d0g = (t.clone().requires_grad_(True) for t in (w0, s0, d0))
+        maps = x + d0g
+        d = maps - x
+        reg = {"none": None, "same": DeformationParts(maps, d), "copy": DeformationParts(maps, maps - x)}[mode]
+        out = compute_losses(w, s, d, shape, 1.0, cfg, torch.Generator().manual_seed(0), reg=reg)
+        out["total"].backward()
+        res.append((out, [t.grad for t in (w, s, d0g)]))
+    (ref, g_ref), (same, g_same), (copy, g_copy) = res
+    assert set(same) == set(ref) and "fold_frac_reg" not in ref and "neardet_frac_full" not in ref
+    for key in ref:
+        assert torch.equal(same[key], ref[key]), key
+        assert torch.equal(copy[key], ref[key]), key
+    assert set(copy) - set(ref) == {"fold_frac_reg", "neardet_frac_full"}
+    assert ref["fold_frac"].item() > 0
+    assert torch.equal(copy["fold_frac_reg"], ref["fold_frac"])
+    assert torch.equal(copy["neardet_frac_full"], ref["neardet_frac"])
+    for a, b, c in zip(g_ref, g_same, g_copy):
+        assert torch.equal(a, b) and torch.allclose(a, c, rtol=1e-6, atol=1e-7)
+
+
+def _linear_grid_field(device, g, shape, spacing, n=2, dtype=torch.float64):
+    """u_c(p) = sum_a G[c, a] x_a with x_a = p_a s_a, [n, 3, X, Y, Z] mm."""
+    axes = [torch.arange(m, dtype=dtype, device=device) * float(sp) for m, sp in zip(shape, spacing)]
+    xs = torch.stack(torch.meshgrid(*axes, indexing="ij"), 0)                     # [3, X, Y, Z]
+    gm = torch.tensor(g, dtype=dtype, device=device)
+    u = torch.einsum("ca,axyz->cxyz", gm, xs)
+    return u[None].expand(n, -1, -1, -1, -1).contiguous()
+
+
+def _np_smoothness_grid(u, spacing, mask=None):
+    total = 0.0
+    for a in range(3):
+        m = u.shape[2 + a]
+        hi = np.take(u, np.arange(1, m), axis=2 + a)
+        lo = np.take(u, np.arange(0, m - 1), axis=2 + a)
+        sq = ((hi - lo) / spacing[a]) ** 2
+        if mask is None:
+            total += sq.mean()
+        else:
+            w = np.take(mask, np.arange(0, m - 1), axis=a)[None, None]
+            total += (sq * w).sum() / max(w.sum() * u.shape[0] * u.shape[1], 1.0)
+    return total / 3.0
+
+
+def test_smoothness_grid(device, rng):
+    shape, spacing = (6, 7, 5), (1.0, 2.0, 1.5)
+    g = [[0.1, 0.2, 0.0], [0.0, -0.3, 0.1], [0.2, 0.0, 0.05]]
+    u = _linear_grid_field(device, g, shape, spacing)
+    ref = (np.array(g) ** 2).sum() / 9.0
+    assert smoothness_grid(u, spacing).item() == pytest.approx(ref, rel=1e-12)
+    mask = torch.from_numpy(rng.random(shape) < 0.4).to(device)
+    assert smoothness_grid(u, spacing, mask).item() == pytest.approx(ref, rel=1e-12)
+    assert smoothness_grid(u, spacing, mask[None, None]).item() == pytest.approx(ref, rel=1e-12)
+    assert smoothness_grid(u, spacing, torch.zeros(shape, dtype=torch.bool, device=device)).item() == 0.0
+    assert smoothness_grid(torch.ones(2, 3, 4, 4, 4, device=device), 2.0).item() == 0.0
+    # A random field: masked and unmasked means vs numpy.
+    v = rng.standard_normal((3, 3) + shape)
+    m = rng.random(shape) < 0.5
+    tv = torch.from_numpy(v).to(device)
+    assert smoothness_grid(tv, spacing).item() == pytest.approx(_np_smoothness_grid(v, spacing), rel=1e-12)
+    assert smoothness_grid(tv, spacing, torch.from_numpy(m).to(device)).item() == pytest.approx(
+        _np_smoothness_grid(v, spacing, m), rel=1e-12)
+
+
+def test_compute_losses_coarse_terms(device, rng):
+    x, shape, w, s, d = _golden_inputs(device, rng)
+    n = w.shape[0]
+    coarse = (0.5 * torch.randn(n, 3, 4, 5, 4, generator=torch.Generator().manual_seed(5))).to(device)
+    coarse.requires_grad_(True)
+    spacing = (2.0, 2.0, 2.0)
+    reg = DeformationParts(x + d, d, coarse, spacing)
+    cmask = torch.from_numpy(rng.random((4, 5, 4)) < 0.5).to(device)[None, None]
+    base = compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=5), reg=reg)
+    assert "loss_smooth_coarse" not in base and "smooth_coarse_fg" not in base       # weight 0, no mask
+    out = compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=5, lambda_smooth_coarse=2.0), reg=reg,
+                         coarse_mask=cmask)
+    assert torch.allclose(out["loss_smooth_coarse"], smoothness_grid(coarse, spacing))
+    assert torch.allclose(out["total"], base["total"] + 2.0 * out["loss_smooth_coarse"])
+    assert out["smooth_coarse_fg"].item() == pytest.approx(smoothness_grid(coarse, spacing, cmask).item(), rel=1e-6)
+    assert not out["smooth_coarse_fg"].requires_grad
+    out["total"].backward()
+    assert coarse.grad is not None and coarse.grad.abs().sum() > 0
+    # coarse_mask without a coarse field: no key; lambda_smooth_coarse > 0 without one raises.
+    out = compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=5), coarse_mask=cmask)
+    assert "smooth_coarse_fg" not in out
+    for r in (None, DeformationParts(x + d, d)):
+        with pytest.raises(ValueError, match="coarse"):
+            compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=5, lambda_smooth_coarse=1.0), reg=r)
+    with pytest.raises(ValueError):
+        LossConfig(lambda_smooth_coarse=-1.0)
+    old = LossConfig().to_dict()
+    del old["lambda_smooth_coarse"]
+    assert LossConfig.from_dict(old) == LossConfig()
+
+
+def test_compute_losses_residual_regularisers(device):
+    """svf_coarse parts: the lattice terms and neardet_frac act on reg_disp, fold_frac on the full d."""
+    d, shape = _affine_patch_field(device, [[-1.0, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])   # det -1
+    r, _ = _affine_patch_field(device, [[0.04, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])        # det 0.04
+    n, k = d.shape[0], d.shape[1]
+    w = torch.rand(n, k, device=device)
+    s = torch.full((n, k, 3), 1 / 3, device=device)
+    cfg = LossConfig(ncc_window=3)
+    out = compute_losses(w, s, d, shape, 1.0, cfg, reg=DeformationParts(d, r))
+    assert out["fold_frac"].item() == 1.0 and out["neardet_frac_full"].item() == 1.0
+    assert out["fold_frac_reg"].item() == 0.0 and out["neardet_frac"].item() == 1.0
+    assert out["loss_fold"].item() == pytest.approx(0.01, abs=1e-6)                  # relu(0.05 - 0.04) on r
+    assert torch.equal(out["loss_smooth"], smoothness_patches(r, shape, 1.0))
+    # No residual: no lattice terms, no neardet_frac / fold_frac_reg; fold_frac still on d.
+    out = compute_losses(w, s, d, shape, 1.0, cfg, reg=DeformationParts(d, None))
+    for key in ("loss_smooth", "loss_fold", "neardet_frac", "fold_frac_reg"):
+        assert key not in out, key
+    assert out["fold_frac"].item() == 1.0 and out["neardet_frac_full"].item() == 1.0
+    sim = sum(out[key] for key in ("loss_dice_tmpl", "loss_dice_pair", "loss_ncc_tmpl", "loss_ncc_pair"))
+    assert torch.allclose(out["total"], sim)

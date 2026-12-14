@@ -12,6 +12,7 @@ from inrgroup.encoder import GroupFeatures
 from inrgroup.losses import LossConfig, compute_losses
 from inrgroup.model import GroupRegNet, ModelConfig, build_model
 from inrgroup.sampling import PatchSampler, sample_labels_onehot
+from inrgroup.train import Trainer
 from tests.test_svf import _smooth_velocity
 
 ODD = (21, 26, 19)
@@ -354,7 +355,8 @@ def test_svf_gradients_reach_velocity_head_and_decoder(device):
 @pytest.mark.parametrize("residual", [True, False])
 @pytest.mark.parametrize("factor", [2, 4])
 def test_svf_every_parameter_gets_a_finite_gradient(device, residual, factor):
-    """The train step's forward (maps_parts + compute_losses on patch points) and backward."""
+    """One `Trainer.train_step` (parts-aware losses incl. the coarse smoothness): every parameter
+    has a non-None, finite gradient."""
     model = _svf_model(device, residual, factor).train()
     _perturb_svf(model)
     if factor == 4 and not residual:
@@ -362,14 +364,11 @@ def test_svf_every_parameter_gets_a_finite_gradient(device, residual, factor):
     images = _images(3, device)
     labels = torch.randint(0, 5, (3,) + ODD, generator=torch.Generator().manual_seed(0)).to(device)
     sampler = PatchSampler(model.grid, 2, 5, 1.0, None, 0.0, seed=0)
-    x, patch_shape = sampler.sample(0, device=device)
-    feats = model.encode(images)
-    parts = model.maps_parts(feats, x)
-    w = sample_volume(images, parts.maps, model.grid)[..., 0]
-    s = sample_labels_onehot(labels, parts.maps, model.grid, 5)
-    losses = compute_losses(w, s, parts.maps - x, patch_shape, 1.0, LossConfig(ncc_window=5),
-                            torch.Generator().manual_seed(0))
-    losses["total"].backward()
+    trainer = Trainer(model, LossConfig(ncc_window=5, lambda_smooth_coarse=1.0), sampler, device, warmup=0,
+                      steps=10, clip=0.0, seed=0, flip_prob=0.0, n_classes=5)
+    out = trainer.train_step(images, labels, 0)
+    assert out["nonfinite"] == 0 and "loss_smooth_coarse" in out
+    assert ("loss_smooth" in out) == residual
     for name, p in model.named_parameters():
         assert p.grad is not None and torch.isfinite(p.grad).all(), name
     assert sum(p.grad.abs().sum().item() for p in model.parameters()) > 0

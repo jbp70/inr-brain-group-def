@@ -6,8 +6,10 @@
    and the spacing must be 1 mm, else exit 2;
 2. feats = model.encode(images, chunk=--encoder-chunk, store_device=--store-device) (exact
    streaming over the whole group);
-3. fwd = fields.dense_maps(...) over chunks of template voxel centers, kept in host RAM;
-4. per subject on the device: inverse (fields.invert_fixed_point), moved image (trilinear) and
+3. fwd = fields.dense_maps(..., with_parts=True) over chunks of template voxel centers, kept in
+   host RAM (plus the dense residual r for svf_coarse);
+4. per subject on the device: inverse (DeformationModel.invert: the fixed point of the full field
+   for centered_disp, (id + r)^-1 o exp(-v_i) for svf_coarse), moved image (trilinear) and
    moved labels (nearest, int32) by the evaluator's warp rules; atlas = mean of the moved images
    (float64 sum), atlas_seg = majority vote of the moved labels (ties to the smaller label);
 5. files <out>/<subject_dir>_{fwd,inv,moved,moved_seg}.nii.gz, atlas.nii.gz, atlas_seg.nii.gz
@@ -144,8 +146,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     """Dense fields, inverses, moved images / labels and the group atlas of one group, written to
     ``out`` in the MultiMorph layout; predict.json (``meta`` + export record) is written last.
 
-    ``deformation``: a `deformation.DeformationModel` (``maps`` / ``displacements``) evaluated with
-    ``feats`` (its `encoder.GroupFeatures`); ``subjects``: dicts with 'dir' (and 'subject');
+    ``deformation``: a `deformation.DeformationModel` (``displacements`` / ``forward_parts`` and
+    ``invert``) evaluated with ``feats`` (its `encoder.GroupFeatures`); ``subjects``: dicts with 'dir' (and 'subject');
     ``images`` float32 / ``labels`` int [N, X, Y, Z] (numpy or CPU tensors) on ``grid``;
     ``affine``: the subjects' affine. Returns the predict.json record."""
     opt = options or ExportOptions()
@@ -168,8 +170,9 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         torch.cuda.reset_peak_memory_stats(device)
     timing = {}
     t0 = time.time()
-    fwd = FL.dense_maps(types.SimpleNamespace(deformation=deformation), feats, grid, point_chunk=opt.point_chunk,
-                        subject_chunk=opt.subject_chunk, device=device, out_device="cpu")
+    fwd, reg = FL.dense_maps(types.SimpleNamespace(deformation=deformation), feats, grid,
+                             point_chunk=opt.point_chunk, subject_chunk=opt.subject_chunk, device=device,
+                             out_device="cpu", with_parts=True)
     timing["dense_maps_s"] = time.time() - t0
     log.info("dense maps of %d subjects on %s: %.1f s", n, grid.shape, timing["dense_maps_s"])
 
@@ -183,7 +186,9 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         f = fwd[i].to(device)
         img = images[i].to(device)
         lab = labels[i].to(device)
-        inv, st = FL.invert_fixed_point(f, grid, opt.inverse_iters, opt.inverse_tol, mask=img > 0)
+        reg_i = None if reg is None else reg[i].to(device)
+        inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol, mask=img > 0)
+        del reg_i
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t_inv += time.time() - t
@@ -231,7 +236,7 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                "n_not_converged": int(sum(not p["converged"] for p in per_subject))}
     mem = compat.gpu_memory_stats(device)
     record = dict(meta or {})
-    record.update(convention=CONVENTION, n=n, subjects=[p["subject"] for p in per_subject],
+    record.update(convention=CONVENTION, deformation=getattr(deformation, "name", None), n=n, subjects=[p["subject"] for p in per_subject],
                   subject_dirs=[s["dir"] for s in subjects], grid_shape=list(grid.shape),
                   spacing=list(grid.spacing), options=asdict(opt), device=str(device),
                   timing_s=dict(record.get("timing_s", {}), **timing), gpu_peak=mem,

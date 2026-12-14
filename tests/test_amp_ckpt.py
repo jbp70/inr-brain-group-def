@@ -197,7 +197,37 @@ def test_amp_gradients_close_to_fp32_and_checkpointing(ckpt_encoder, ckpt_decode
     ckpt_rel = (torch.max(torch.abs(grads["amp_ckpt"] - amp)) / torch.max(torch.abs(amp))).item()
     print("\namp vs fp32 grads: cos %.6f, norm ratio %.5f; amp ckpt vs amp max rel %.2e" % (cos, ratio, ckpt_rel))
     assert cos >= 0.999 and abs(ratio - 1.0) <= 1e-2       # unscaled correctly, fp16 rounding only
-    assert ckpt_rel <= 1e-3                                  # the recompute runs under the same autocast
+    # The recompute runs under the same autocast. GTX 1080 measurements: two plain AMP runs differ by
+    # up to 5.6e-4 (fp16 CUDA nondeterminism), AMP ckpt vs AMP up to 1.9e-3 over 18 runs, while a
+    # recompute in fp32 would differ at the fp32-vs-AMP scale (4.8e-2): 5e-3 separates the two.
+    assert ckpt_rel <= 5e-3
+
+
+@needs_cuda
+@pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
+def test_amp_train_step_svf_coarse_all_parameters(residual):
+    """The AMP train step of svf_coarse (fp16 encoder incl. the velocity head, float32 integration,
+    coarse smoothness, parts-aware lattice terms): non-None, finite gradients for every parameter."""
+    compat.seed_all(0)
+    model = build_model(ModelConfig(grid_shape=SHAPE, deformation="svf_coarse", svf_residual=residual, **MODEL),
+                        ckpt_encoder=True).cuda()
+    g = torch.Generator().manual_seed(1)
+    with torch.no_grad():
+        mods = [model.encoder.vel_head.conv] + ([model.deformation.decoder.out] if residual else [])
+        for lin in mods:
+            lin.weight.copy_(torch.randn(lin.weight.shape, generator=g) * 0.05)
+    sampler = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, None, 0.0, seed=0)
+    cmask = torch.ones((1, 1) + tuple(model.deformation.coarse_grid_shape), dtype=torch.bool)
+    tr = Trainer(model, LossConfig(ncc_window=5, lambda_smooth_coarse=1.0), sampler, "cuda", lr=1e-3, warmup=0,
+                 steps=1000, clip=0.0, amp=True, seed=0, flip_prob=0.0, n_classes=N_CLASSES, coarse_mask=cmask)
+    assert tr.amp
+    images, labels = _group()
+    out = tr.train_step(images.cuda(), labels.cuda(), 0)
+    assert out["nonfinite"] == 0 and _finite_losses(out), out
+    assert "loss_smooth_coarse" in out and "smooth_coarse_fg" in out and ("loss_fold" in out) == residual
+    grads = torch.cat([p.grad.flatten() for p in model.parameters()])
+    assert bool(torch.isfinite(grads).all()) and grads.abs().sum() > 0
+    assert model.encoder.vel_head.conv.weight.grad.abs().sum() > 0
 
 
 def _inf_grad_hook(model):

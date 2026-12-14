@@ -57,9 +57,36 @@ P x k^3 sampled template points (P patches of k^3 points). The run directory hol
 `config.json`, `metrics.jsonl` (training records every `--log-every` steps, validation records
 every `--val-every` steps), `ckpt/last.pt` and `ckpt/best.pt` (best `val/pair_dice`).
 Re-running the same command resumes from `ckpt/last.pt`; a different model configuration for an
-existing run directory exits with status 2. `python -m inrgroup.train --help` lists all flags,
-including every loss weight (`--lambda-dice-tmpl`, `--lambda-dice-pair`, `--lambda-ncc-tmpl`,
-`--lambda-ncc-pair`, `--lambda-smooth`, `--lambda-fold`, `--fold-tau`, `--ncc-window`).
+existing run directory exits with status 2 (checkpoints written before newer `ModelConfig`
+fields existed are compared with those fields' defaults, so they resume).
+`python -m inrgroup.train --help` lists all flags, including every loss weight
+(`--lambda-dice-tmpl`, `--lambda-dice-pair`, `--lambda-ncc-tmpl`, `--lambda-ncc-pair`,
+`--lambda-smooth`, `--lambda-fold`, `--lambda-smooth-coarse`, `--fold-tau`, `--ncc-window`) and:
+
+| Flag | Meaning |
+|---|---|
+| `--fold-form hinge\|barrier` | fold penalty: `hinge` (default) = mean(relu(tau - det J)); `barrier` = margin log-barrier, 0 above `--fold-tau`, log(tau / det) down to `--fold-delta`, linear below (needs 0 < delta < tau) |
+| `--fold-delta` | barrier: start of the linear part (default 0.02) |
+| `--deformation centered_disp\|svf_coarse` | deformation model (see the interface section below) |
+| `--svf-factor F` | svf_coarse: velocity grid factor, a CNN level (default 2 = 2 mm) |
+| `--svf-steps T` | svf_coarse: scaling-and-squaring steps, 0-12 (default 7; 0 = no integration) |
+| `--svf-residual 1\|0` | svf_coarse: with (default) or without the centred INR residual |
+| `--lambda-smooth-coarse` | weight of the smoothness of the coarse displacement grid (svf_coarse only; > 0 with `centered_disp` exits 2) |
+
+For `svf_coarse`, `--lambda-smooth` and `--lambda-fold` act on the residual r only (the lattice
+terms are skipped without a residual, with one warning), and the coarse field is regularised by
+`--lambda-smooth-coarse`.
+
+Logged values: training records hold every loss term (`loss_<term>`), `dice_*`, `ncc_*`,
+`fold_frac` (det J <= 0 at the patch points, on the full field) and `neardet_frac` (det J <=
+`--fold-tau` on the field the fold penalty acts on); svf_coarse adds `fold_frac_reg` (folds of r),
+`neardet_frac_full` (on the full field), `loss_smooth_coarse` and `smooth_coarse_fg` (coarse
+smoothness over the coarse foreground mask, no gradient). Validation records (dense, on
+`--val-groups` groups of `--val-n`) hold `val/<m>` and `val/<m>_identity` for `pair_dice`,
+`tmpl_dice_loo`, `fold_pct`, `lncc_tmpl` (leave-one-out template), `lncc_tmpl_incl` (the sibling
+evaluator's template LNCC: inclusive template, zero-padded windows, atlas mask), `lncc_tmpl_sib`
+(the sibling's training LNCC: count-normalised windows, eps 1e-7, dilated label ROI),
+`neardet_pct` / `neardet02_pct` (% of the atlas mask with det J <= 0.3 / 0.2) and `centrality_mm`.
 
 ### Memory / step-time probe
 
@@ -71,6 +98,9 @@ python scripts/probe_memory.py --n-list 4,8,16,32 --patches-list 16,32,64 --patc
 Runs every (MLP, P, N) configuration in its own subprocess on random data of the real shape
 (an out-of-memory error cannot affect later configurations) and records the peak allocated /
 reserved GPU memory and the median step time. `--memory-fraction F` caps the GPU memory.
+`--deformation svf_coarse --svf-factor F --svf-steps T --svf-residual 1|0 --lambda-smooth-coarse W`
+probe the svf_coarse model (the records and the table carry the deformation settings);
+`slurm/probe_memory.sh` has the variants `svf2_res`, `svf2_nores` and `svf4_res` for this.
 
 ### Export (predict)
 
@@ -84,8 +114,10 @@ python -m inrgroup.predict --checkpoint $RUNS/v0_fourier_n16/ckpt/best.pt \
 All subjects are registered as one group. Their images must share shape and affine, the shape
 must equal the checkpoint's `grid_shape` and the spacing must be 1 mm (else exit status 2).
 The encoder streams over subject chunks (exact), the displacements are decoded over chunks of
-template voxel centers on the GPU, and the inverse fields come from a fixed-point iteration on
-the GPU. A rerun with an existing `predict.json` exits 0 without work unless `--overwrite`.
+template voxel centers on the GPU, and the inverse fields come from the deformation model's
+`invert` on the GPU (`centered_disp`: a fixed-point iteration on the full field; `svf_coarse`:
+exp(-v_i) on the coarse grid composed with the fixed-point inverse of the residual, which keeps
+the dense residual in host RAM as well). A rerun with an existing `predict.json` exits 0 without work unless `--overwrite`.
 
 Output layout (the MultiMorph layout of the sibling evaluator):
 
@@ -96,7 +128,7 @@ Output layout (the MultiMorph layout of the sibling evaluator):
 | `<subject_dir>_moved.nii.gz` | image i pulled into template space (trilinear, 0 outside the grid) |
 | `<subject_dir>_moved_seg.nii.gz` | labels i pulled into template space (nearest neighbour, int32) |
 | `atlas.nii.gz`, `atlas_seg.nii.gz` | mean of the moved images; majority vote of the moved labels (ties to the smaller label) |
-| `predict.json` | written last (done marker): convention, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, git sha |
+| `predict.json` | written last (done marker): convention, deformation, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, git sha |
 
 ### Evaluation (sibling evaluator)
 
@@ -133,7 +165,8 @@ full evaluation). Each script documents its resources and environment overrides 
 | Template coordinates | centered mm: voxel index p maps to x = (p - (n - 1)/2) * s per axis (s = spacing). |
 | Normalized coordinates | x_n = x / ((n - 1)/2 * s) in [-1, 1]; with the components reversed (z, y, x) these are the `grid_sample(..., align_corners=True)` coordinates. |
 | Map T_i | template -> image i in centered mm: T_i(x) = x + d_i(x); image i in template space is the pull I_i(T_i(x)). |
-| Centered displacements | d_i(x) = u_i(x) - mean_j u_j(x) at the same template points, so sum_i d_i(x) = 0 at every point. |
+| Centered displacements | d_i(x) = u_i(x) - mean_j u_j(x) at the same template points, so sum_i d_i(x) = 0 at every point (`centered_disp`). |
+| svf_coarse centring | the velocities are centred on the coarse grid (sum_i v_i = 0) and the residuals at every point (sum_i r_i(x) = 0); the composed maps T_i = psi_i(x + r_i(x)) are not centred exactly (`exact_center` False). |
 | Sampling | images: trilinear, zero padding; labels: trilinear interpolation of the one-hot (zero outside the grid); feature grids: trilinear, border padding. A feature grid with factor f (shape ceil(n / f)) has its voxel q on fine voxel f q. |
 | Output fields | `<subject_dir>_fwd.nii.gz` on the template grid (fwd_i(p) = d_i(x(p)) in mm) and `<subject_dir>_inv.nii.gz` on the subject grid, `[X, Y, Z, 3]` float32, convention `--components xyz --signs +++ --units mm`. |
 | Units and dtypes | displacements in mm; coordinates, fields, decoder and losses in float32 (AMP only for the CNN). |
@@ -141,27 +174,39 @@ full evaluation). Each script documents its resources and environment overrides 
 
 ## Deformation-model interface
 
-Losses, regularisers, validation and export use only `DeformationModel.maps`
+Losses, regularisers, validation and export use only the `DeformationModel` interface
 (`inrgroup/deformation.py`):
 
 ```python
 class DeformationModel(nn.Module):
     name: str            # registry key, stored in the checkpoint's ModelConfig.deformation
     exact_center: bool   # True if sum_i d_i(x) = 0 holds exactly at every point
+    has_coarse: bool     # True if forward_parts returns a coarse displacement grid
 
     def maps(self, feats, x_mm, subject_chunk=None):
         """x_mm [K, 3] template points -> T_i(x) [N, K, 3] in centered mm (template -> image i)."""
+
+    def forward_parts(self, feats, x_mm, subject_chunk=None):
+        """DeformationParts(maps, reg_disp, coarse_disp, coarse_spacing): the maps plus the parts
+        the regularisers act on (default: reg_disp = maps - x, no coarse field)."""
+
+    def invert(self, feats, i, fwd_mm, reg_mm, grid, iters, tol, mask):
+        """Dense inverse of subject i at export (default: fixed point of the full field)."""
 ```
 
 `feats` is the encoder output (`GroupFeatures`: per-scale subject feature grids and their group
-means). The implemented model `centered_disp` (variant a) decodes u_i(x) with the MLP and
-returns T_i(x) = x + u_i(x) - mean_j u_j(x). Further variants register a class in
-`DEFORMATION_MODELS` and are selected with `--deformation <name>` (`ModelConfig.deformation`):
+means, plus the velocity grid for svf_coarse). Models register a class in `DEFORMATION_MODELS`
+and are selected with `--deformation <name>` (`ModelConfig.deformation`):
 
-- `svf_coarse` (variant b, not implemented): the encoder also outputs a coarse stationary
-  velocity grid per subject; `maps` integrates it on the coarse grid (scaling and squaring),
-  samples the displacement at x and composes it with a small INR residual.
-- `svf_points` (variant c, not implemented): the decoder predicts velocities at arbitrary
-  points; `maps` integrates the points with Euler steps, decoding at the moving points.
+| Model | Status | T_i(x) | Regularised parts | Inverse at export |
+|---|---|---|---|---|
+| `centered_disp` (variant a, default) | implemented | x + u_i(x) - mean_j u_j(x), u_i decoded by the MLP | the full displacement d (lattice smoothness, fold penalty) | fixed point of the full field |
+| `svf_coarse` (variant b) | implemented | psi_i(x + r_i(x)): psi_i = exp(v_i - mean_j v_j) by scaling and squaring of the encoder's coarse velocity grid (factor `--svf-factor`, `--svf-steps` steps), r_i the centred INR residual (optional) | r (lattice smoothness, fold penalty) and the coarse displacement psi_i - id (`--lambda-smooth-coarse`) | exp(-v_i) composed with the fixed-point inverse of r; predict.json adds `residual_inverse_iters` per subject |
+| `svf_points` (variant c) | planned | the decoder predicts velocities at arbitrary points, integrated by Euler steps | | |
 
-Neither needs changes to the losses, validation or export, which only see `maps`.
+The training step calls `forward_parts` only for models with `has_coarse`; `centered_disp` keeps
+the plain `maps` path. Every parameter receives a gradient in a training step for every
+`svf_coarse` configuration (without a residual the model builds neither feature heads nor a point
+decoder) and for `centered_disp` with the default `--feature-scales 2,4,8`; `centered_disp`
+with feature scales that omit 2 keeps the unused 2 mm decoder stage `encoder.dec.0` (gradient
+None) so that existing checkpoints load with the same state_dict keys.

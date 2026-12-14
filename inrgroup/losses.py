@@ -20,12 +20,20 @@ displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
   (design 5.3) the mean of the margin log-barrier B(z) = 0 for z >= tau, log(tau / z) for
   delta <= z < tau, log(tau / delta) + (delta - z) / delta below delta (linear, C^1 at delta);
   fold_frac = mean(det J <= 0), neardet_frac = mean(det J <= tau) (no gradient).
+* Parts-aware regularisers (design 5.4): with ``reg`` (a `deformation.DeformationParts`) the
+  lattice smoothness and the fold penalty act on ``reg.reg_disp`` (the svf_coarse residual r;
+  skipped when it is None), ``fold_frac`` stays on the full d. ``loss_smooth_coarse`` is
+  `smoothness_grid` of the coarse displacement grid ``reg.coarse_disp`` (forward differences
+  divided by the coarse spacing); ``smooth_coarse_fg`` the same over the foreground coarse mask
+  (no gradient). ``reg=None`` is the original code path.
 """
 import math
 from dataclasses import asdict, dataclass, fields
 
 import torch
 import torch.nn.functional as F
+
+from . import compat
 
 PRESENT_THRESHOLD = 1e-3
 NCC_ROI_THRESHOLD = 1e-3
@@ -159,6 +167,29 @@ def smoothness_patches(d, patch_shape, h):
     return total / 3.0
 
 
+def smoothness_grid(u, spacing, mask=None):
+    """(1/3) sum_a mean(((u[p + e_a] - u[p]) / s_a)^2) of a dense field u [N, 3, X', Y', Z'] (mm)
+    with grid spacing s (mm, scalar or per axis), over all difference pairs, components and N.
+    ``mask`` (bool, [X', Y', Z'] or [1, 1, X', Y', Z']): the mean over the difference pairs whose
+    first voxel is in the mask (denominator clamped to >= 1)."""
+    s = (float(spacing),) * 3 if isinstance(spacing, (int, float)) else tuple(float(v) for v in spacing)
+    if mask is not None:
+        mask = mask.reshape((1, 1) + tuple(u.shape[2:])).to(device=u.device, dtype=u.dtype)
+    total = 0.0
+    for a, axis in enumerate((2, 3, 4)):
+        m = u.shape[axis]
+        if m < 2:
+            continue
+        sq = ((u.narrow(axis, 1, m - 1) - u.narrow(axis, 0, m - 1)) / s[a]).square()
+        if mask is None:
+            total = total + sq.mean()
+        else:
+            w = mask.narrow(axis, 0, m - 1)
+            count = w.sum() * float(u.shape[0] * u.shape[1])
+            total = total + (sq * w).sum() / count.clamp(min=1.0)
+    return total / 3.0
+
+
 def jacobian_det_patches(d, patch_shape, h):
     """det(I + grad d) [N, P, k - 2, k - 2, k - 2] by central differences on the interior points."""
     v = _lattice(d, patch_shape)
@@ -213,10 +244,11 @@ class LossConfig:
     ncc_eps: float = 1e-7
     fold_form: str = "hinge"           # "hinge" | "barrier" (design 5.3)
     fold_delta: float = 0.02           # barrier: linear below delta (0 < delta < fold_tau)
+    lambda_smooth_coarse: float = 0.0  # smoothness of the coarse displacement grid (svf_coarse, design 5.4)
 
     def __post_init__(self):
         weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
-                   self.lambda_smooth, self.lambda_fold]
+                   self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse]
         if any(float(v) < 0 for v in weights):
             raise ValueError("loss weights must be >= 0")
         if not any(float(v) > 0 for v in weights[:4]):
@@ -244,13 +276,21 @@ class LossConfig:
         return cls(**d)
 
 
-def compute_losses(w, s, d, patch_shape, h, cfg, generator=None):
+def compute_losses(w, s, d, patch_shape, h, cfg, generator=None, reg=None, coarse_mask=None):
     """All losses of one step (design 6.4). Returns a dict of scalar tensors:
     ``total`` (weighted sum, with gradient), the unweighted terms ``loss_<term>`` and the
     detached logging values ``dice_tmpl``, ``dice_pair``, ``ncc_tmpl``, ``ncc_pair`` (means) and
     ``fold_frac``, ``neardet_frac``. LNCC and smoothness terms with weight 0 are not computed (their keys are
     absent); the Dice values and the Jacobian (for ``fold_frac``) are always computed, without a
-    graph when their weight is 0."""
+    graph when their weight is 0.
+
+    ``reg``: optional `deformation.DeformationParts` of the same points (design 5.4). The lattice
+    smoothness, the fold penalty and ``neardet_frac`` then use ``reg.reg_disp`` (all three are
+    absent when it is None); ``fold_frac`` stays on the full d; when ``reg.reg_disp`` is not d,
+    ``fold_frac_reg`` (on reg_disp, if any) and ``neardet_frac_full`` (on d) are logged too.
+    ``loss_smooth_coarse`` (weight ``lambda_smooth_coarse``, checkpointed) needs
+    ``reg.coarse_disp`` (ValueError otherwise); ``coarse_mask`` (bool coarse grid) adds the
+    no-grad ``smooth_coarse_fg`` when a coarse field exists."""
     n = w.shape[0]
     if n < 2:
         raise ValueError("compute_losses needs a group of N >= 2")
@@ -281,18 +321,38 @@ def compute_losses(w, s, d, patch_shape, h, cfg, generator=None):
         ncc = term("ncc_pair", cfg.lambda_ncc_pair,
                    lambda: pair_lncc(w, fg, pairs, patch_shape, cfg.ncc_window, cfg.ncc_eps))
         out["ncc_pair"] = ncc.mean().detach()
-    if cfg.lambda_smooth > 0:
-        out["loss_smooth"] = smoothness_patches(d, patch_shape, h)
+    rd = d if reg is None else reg.reg_disp
+    if cfg.lambda_smooth > 0 and rd is not None:
+        out["loss_smooth"] = smoothness_patches(rd, patch_shape, h)
         total = total + float(cfg.lambda_smooth) * out["loss_smooth"]
+    coarse = None if reg is None else reg.coarse_disp
+    if cfg.lambda_smooth_coarse > 0:
+        if coarse is None:
+            raise ValueError("lambda_smooth_coarse > 0 needs a deformation with a coarse field (svf_coarse)")
+        out["loss_smooth_coarse"] = compat.checkpoint(smoothness_grid, coarse, reg.coarse_spacing)
+        total = total + float(cfg.lambda_smooth_coarse) * out["loss_smooth_coarse"]
+    if coarse_mask is not None and coarse is not None:
+        with torch.no_grad():
+            out["smooth_coarse_fg"] = smoothness_grid(coarse, reg.coarse_spacing, coarse_mask).detach()
 
     def fold():
-        det = jacobian_det_patches(d, patch_shape, h)
+        det = jacobian_det_patches(rd, patch_shape, h)
         if cfg.fold_form == "barrier":
             return fold_barrier(det, cfg.fold_tau, cfg.fold_delta), det
         return fold_penalty(det, cfg.fold_tau), det
 
-    det = term("fold", cfg.lambda_fold, fold)
-    out["fold_frac"] = (det <= 0).to(d.dtype).mean().detach()
-    out["neardet_frac"] = (det <= cfg.fold_tau).to(d.dtype).mean().detach()
+    det = term("fold", cfg.lambda_fold, fold) if rd is not None else None
+    if rd is d:
+        det_full = det
+    else:
+        with torch.no_grad():
+            det_full = jacobian_det_patches(d, patch_shape, h)
+    out["fold_frac"] = (det_full <= 0).to(d.dtype).mean().detach()
+    if det is not None:
+        out["neardet_frac"] = (det <= cfg.fold_tau).to(d.dtype).mean().detach()
+    if rd is not d:
+        if det is not None:
+            out["fold_frac_reg"] = (det <= 0).to(d.dtype).mean().detach()
+        out["neardet_frac_full"] = (det_full <= cfg.fold_tau).to(d.dtype).mean().detach()
     out["total"] = total
     return out

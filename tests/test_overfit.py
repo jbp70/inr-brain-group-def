@@ -1,5 +1,5 @@
 """Synthetic groupwise overfit (slow): one phantom group of N = 4, both MLP types, cpu and cuda,
-and AMP vs fp32 on cuda.
+AMP vs fp32 on cuda, and svf_coarse (fourier) on cpu and cuda.
 
 The Trainer's train step (inrgroup.train) runs on the same group for a fixed budget; dense
 validation (inrgroup.validate) must then beat the identity by a clear margin."""
@@ -30,6 +30,7 @@ LOSS = dict(lambda_dice_tmpl=1.0, lambda_dice_pair=1.0, lambda_ncc_tmpl=0.5, lam
 MODEL = dict(enc_widths=(16, 32, 32), feature_scales=(2, 4, 8), feature_dim=16, hidden=64, layers=3)
 MLP_EXTRA = {"fourier": {}, "siren": {"omega0": 30.0}}
 AMP_DICE_TOL = 0.02      # |AMP - fp32| of the validation Dice values
+SVF_SMOOTH_COARSE = 1.0  # lambda_smooth_coarse of the svf_coarse overfit (design 5.4 tests)
 
 
 def _group():
@@ -38,17 +39,19 @@ def _group():
 
 
 @functools.lru_cache(maxsize=None)
-def _overfit(device_type, mlp, amp):
+def _overfit(device_type, mlp, amp, deformation="centered_disp"):
     """(validation results, non-finite steps) after STEPS train steps; cached per configuration
-    so the AMP comparison reuses the fp32 cuda run of test_overfit_group."""
+    so the AMP comparison reuses the fp32 cuda run of test_overfit_group. ``svf_coarse`` adds
+    lambda_smooth_coarse 1 to LOSS (factor 2, 7 steps, with the residual)."""
     device = torch.device(device_type)
     images, labels = _group()
     compat.seed_all(0)
-    cfg = ModelConfig(grid_shape=SHAPE, decoder=mlp, **MODEL, **MLP_EXTRA[mlp])
+    cfg = ModelConfig(grid_shape=SHAPE, decoder=mlp, deformation=deformation, **MODEL, **MLP_EXTRA[mlp])
     model = build_model(cfg).to(device)
     fg = (labels > 0).any(0).numpy()
     sampler = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, fg, 0.9, seed=0)
-    trainer = Trainer(model, LossConfig(**LOSS), sampler, device, lr=LR, warmup=WARMUP, steps=STEPS, clip=10.0,
+    loss = dict(LOSS, lambda_smooth_coarse=SVF_SMOOTH_COARSE) if deformation == "svf_coarse" else LOSS
+    trainer = Trainer(model, LossConfig(**loss), sampler, device, lr=LR, warmup=WARMUP, steps=STEPS, clip=10.0,
                       amp=amp, seed=0, flip_prob=0.0, n_classes=N_CLASSES)
     assert trainer.amp == amp
     images_d, labels_d = images.to(device), labels.to(device)
@@ -59,17 +62,21 @@ def _overfit(device_type, mlp, amp):
     train_s = time.time() - t0
     group = ValGroup(images, labels)
     res = validate(model, [group], model.grid, device, ncc_window=5, n_classes=N_CLASSES)
-    print("\noverfit %s %s%s: %d steps in %.1f s, nonfinite %d; %s" % (
-        mlp, device.type, " amp" if amp else "", STEPS, train_s, nonfinite,
+    print("\noverfit %s %s %s%s: %d steps in %.1f s, nonfinite %d; %s" % (
+        deformation, mlp, device.type, " amp" if amp else "", STEPS, train_s, nonfinite,
         " ".join("%s=%.4g" % (k[4:], v) for k, v in sorted(res.items()))))
     return res, nonfinite
 
 
-def _check_alignment(res):
+def _check_dice_gain(res):
     for m in ("pair_dice", "tmpl_dice_loo"):
         ident = res["val/%s_identity" % m]
         gain = res["val/" + m] - ident
         assert gain >= max(0.05, 0.3 * (1.0 - ident)), (m, res["val/" + m], ident)
+
+
+def _check_alignment(res):
+    _check_dice_gain(res)
     assert res["val/fold_pct"] <= 0.1, res["val/fold_pct"]
     assert res["val/centrality_mm"] <= 1e-4, res["val/centrality_mm"]
 
@@ -79,6 +86,16 @@ def _check_alignment(res):
 def test_overfit_group(device, mlp):
     res, _ = _overfit(device.type, mlp, False)
     _check_alignment(res)
+
+
+@pytest.mark.slow
+def test_overfit_svf_coarse(device):
+    """svf_coarse (coarse SVF + centred residual): the same Dice margins over the identity and no
+    folds in the dense field. No centrality check (the composed maps are not centred exactly)."""
+    res, nonfinite = _overfit(device.type, "fourier", False, "svf_coarse")
+    assert nonfinite == 0
+    _check_dice_gain(res)
+    assert res["val/fold_pct"] == 0.0, res["val/fold_pct"]
 
 
 @pytest.mark.slow

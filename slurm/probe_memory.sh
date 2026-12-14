@@ -19,10 +19,16 @@
 #   ckpt       --ckpt-encoder (the v0 training default)
 #   ckpt_amp   --ckpt-encoder --amp
 #   plain      no checkpointing, fp32
+#   svf2_res   --ckpt-encoder --amp, svf_coarse at factor 2 (2 mm velocity), 7 steps, with the INR
+#              residual, --lambda-smooth-coarse 4 (design 6.1 step 3)
+#   svf2_nores the same without the residual (--svf-residual 0)
+#   svf4_res   svf_coarse at factor 4 (4 mm velocity) with the residual (fallback if 2 mm is too big)
+# (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
 #   sbatch slurm/probe_memory.sh
 #   N_LIST=16,24,32,40 VARIANTS=ckpt sbatch slurm/probe_memory.sh
+#   VARIANTS="svf2_res svf2_nores svf4_res" N_LIST=24,32,40 P_LIST=48 MLPS=fourier sbatch --time=01:00:00 slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -54,6 +60,9 @@ variant_flags() {
         ckpt) echo "--ckpt-encoder" ;;
         ckpt_amp) echo "--ckpt-encoder --amp" ;;
         plain) echo "" ;;
+        svf2_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4" ;;
+        svf2_nores) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 0 --lambda-smooth-coarse 4" ;;
+        svf4_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 4 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4" ;;
         *) return 1 ;;
     esac
 }
