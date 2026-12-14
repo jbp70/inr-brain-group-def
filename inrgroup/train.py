@@ -301,7 +301,12 @@ def run(argv=None):
                       last_path, json.dumps(ck.get("model_config"), sort_keys=True),
                       json.dumps(cfg.to_dict(), sort_keys=True)), file=sys.stderr)
             return EXIT_CONFIG_MISMATCH
-        if ck.get("loss_config") != loss_cfg.to_dict():
+        old_loss = ck.get("loss_config")
+        try:        # older checkpoints lack the newer LossConfig fields: compare with their defaults
+            old_loss = LossConfig.from_dict(old_loss).to_dict()
+        except (TypeError, ValueError):
+            pass
+        if old_loss != loss_cfg.to_dict():
             log.warning("LossConfig differs from the checkpoint's; using this command's")
 
     rows = read_manifest(os.path.join(args.export_root, MANIFEST_NAME))

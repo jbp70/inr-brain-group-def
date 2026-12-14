@@ -16,8 +16,12 @@ displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
   Dice pairs, ROI from max(fg_i, fg_j).
 * Smoothness: (1/3) sum_a mean(((d[p + e_a] - d[p]) / h)^2) over points and components.
 * Jacobian: J = I + grad d by central differences on the (k - 2)^3 interior lattice points;
-  folding penalty mean(relu(tau - det J)); fold_frac = mean(det J <= 0).
+  folding penalty (``fold_form``): "hinge" (default) mean(relu(tau - det J)), or "barrier"
+  (design 5.3) the mean of the margin log-barrier B(z) = 0 for z >= tau, log(tau / z) for
+  delta <= z < tau, log(tau / delta) + (delta - z) / delta below delta (linear, C^1 at delta);
+  fold_frac = mean(det J <= 0), neardet_frac = mean(det J <= tau) (no gradient).
 """
+import math
 from dataclasses import asdict, dataclass, fields
 
 import torch
@@ -178,6 +182,21 @@ def fold_penalty(det, tau=0.05):
     return F.relu(tau - det).mean()
 
 
+FOLD_FORMS = ("hinge", "barrier")
+
+
+def fold_barrier(det, tau=0.3, delta=0.02):
+    """Mean margin log-barrier B(det J) (design 5.3): 0 for det >= tau, log(tau / det) for
+    delta <= det < tau, log(tau / delta) + (delta - det) / delta below delta. The log reads the
+    clamped det, so the unused branch stays finite (no NaN gradients at det <= 0)."""
+    tau, delta = float(tau), float(delta)
+    zc = det.clamp(min=delta)
+    zero = torch.zeros_like(det)
+    inner = torch.log(tau / zc)
+    outer = math.log(tau / delta) + (delta - det) / delta
+    return torch.where(det >= tau, zero, torch.where(det >= delta, inner, outer)).mean()
+
+
 # ------------------------------------------------------------------ total
 @dataclass
 class LossConfig:
@@ -192,6 +211,8 @@ class LossConfig:
     max_pairs: int = 0                 # 0 = all unordered pairs
     dice_eps: float = 1e-5
     ncc_eps: float = 1e-7
+    fold_form: str = "hinge"           # "hinge" | "barrier" (design 5.3)
+    fold_delta: float = 0.02           # barrier: linear below delta (0 < delta < fold_tau)
 
     def __post_init__(self):
         weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
@@ -202,6 +223,14 @@ class LossConfig:
             raise ValueError("at least one similarity weight (Dice / LNCC, template / pair) must be > 0")
         if int(self.max_pairs) < 0:
             raise ValueError("max_pairs must be >= 0")
+        if self.fold_form not in FOLD_FORMS:
+            raise ValueError("fold_form must be one of {}, got {!r}".format(FOLD_FORMS, self.fold_form))
+        if self.fold_form == "barrier":
+            if not float(self.fold_tau) > 0:
+                raise ValueError("the barrier fold penalty needs fold_tau > 0, got {}".format(self.fold_tau))
+            if not 0 < float(self.fold_delta) < float(self.fold_tau):
+                raise ValueError("the barrier fold penalty needs 0 < fold_delta < fold_tau, got {} / {}".format(
+                    self.fold_delta, self.fold_tau))
 
     def to_dict(self):
         return asdict(self)
@@ -219,7 +248,7 @@ def compute_losses(w, s, d, patch_shape, h, cfg, generator=None):
     """All losses of one step (design 6.4). Returns a dict of scalar tensors:
     ``total`` (weighted sum, with gradient), the unweighted terms ``loss_<term>`` and the
     detached logging values ``dice_tmpl``, ``dice_pair``, ``ncc_tmpl``, ``ncc_pair`` (means) and
-    ``fold_frac``. LNCC and smoothness terms with weight 0 are not computed (their keys are
+    ``fold_frac``, ``neardet_frac``. LNCC and smoothness terms with weight 0 are not computed (their keys are
     absent); the Dice values and the Jacobian (for ``fold_frac``) are always computed, without a
     graph when their weight is 0."""
     n = w.shape[0]
@@ -258,9 +287,12 @@ def compute_losses(w, s, d, patch_shape, h, cfg, generator=None):
 
     def fold():
         det = jacobian_det_patches(d, patch_shape, h)
+        if cfg.fold_form == "barrier":
+            return fold_barrier(det, cfg.fold_tau, cfg.fold_delta), det
         return fold_penalty(det, cfg.fold_tau), det
 
     det = term("fold", cfg.lambda_fold, fold)
     out["fold_frac"] = (det <= 0).to(d.dtype).mean().detach()
+    out["neardet_frac"] = (det <= cfg.fold_tau).to(d.dtype).mean().detach()
     out["total"] = total
     return out

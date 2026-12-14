@@ -1,12 +1,14 @@
+import math
+
 import numpy as np
 import pytest
 import torch
 from scipy import ndimage
 
 from inrgroup.coords import Grid
-from inrgroup.losses import (LossConfig, compute_losses, fold_penalty, jacobian_det_patches, pair_dice, pair_index,
-                             pair_lncc, patch_lncc, smoothness_patches, soft_dice_points, template_dice_loo,
-                             template_lncc_loo)
+from inrgroup.losses import (LossConfig, compute_losses, fold_barrier, fold_penalty, jacobian_det_patches, pair_dice,
+                             pair_index, pair_lncc, patch_lncc, smoothness_patches, soft_dice_points,
+                             template_dice_loo, template_lncc_loo)
 from inrgroup.sampling import PatchSampler
 
 GRID = Grid((16, 18, 14), 1.0)
@@ -227,3 +229,143 @@ def test_compute_losses_terms_and_gradients(device, rng):
     assert "loss_ncc_tmpl" not in out and "loss_ncc_pair" not in out and "loss_smooth" not in out
     assert not out["loss_dice_pair"].requires_grad and "dice_pair" in out and "fold_frac" in out
     assert torch.allclose(out["total"], out["loss_dice_tmpl"])
+
+
+# ------------------------------------------------------------------ barrier fold penalty (design 5.3)
+TAU, DELTA = 0.3, 0.02
+
+
+def _barrier_ref(z, tau=TAU, delta=DELTA):
+    if z >= tau:
+        return 0.0
+    if z >= delta:
+        return math.log(tau / z)
+    return math.log(tau / delta) + (delta - z) / delta
+
+
+@pytest.mark.parametrize("z", [-1.0, 0.0, 0.01, 0.02, 0.1, 0.3, 1.0])
+def test_fold_barrier_values(device, z):
+    det = torch.full((2, 3), z, dtype=torch.float64, device=device)
+    assert fold_barrier(det, TAU, DELTA).item() == pytest.approx(_barrier_ref(z), abs=1e-12)
+    assert _barrier_ref(0.0) == pytest.approx(math.log(15.0) + 1.0)
+
+
+def test_fold_barrier_continuity(device):
+    for z0 in (DELTA, TAU):
+        lo = fold_barrier(torch.tensor([z0 - 1e-9], dtype=torch.float64, device=device), TAU, DELTA).item()
+        hi = fold_barrier(torch.tensor([z0 + 1e-9], dtype=torch.float64, device=device), TAU, DELTA).item()
+        assert abs(lo - hi) < 1e-6
+
+
+def test_fold_barrier_gradients(device):
+    z = [-0.5, 0.0, 0.01, 0.05, 0.2, 0.299, 0.5, 2.0]
+    slope = [-1 / DELTA, -1 / DELTA, -1 / DELTA, -1 / 0.05, -1 / 0.2, -1 / 0.299, 0.0, 0.0]
+    det = torch.tensor(z, dtype=torch.float64, device=device, requires_grad=True)
+    fold_barrier(det, TAU, DELTA).backward()
+    g = det.grad.cpu().numpy() * len(z)                       # the mean's 1 / n
+    assert np.all(np.isfinite(g))
+    assert np.allclose(g, slope, rtol=1e-10, atol=1e-12)
+    # float32, deep folds: finite gradients
+    det = torch.tensor([-3.0, 0.0, -1e-8], device=device, requires_grad=True)
+    fold_barrier(det, TAU, DELTA).backward()
+    assert bool(torch.isfinite(det.grad).all())
+
+
+def test_fold_config_validation():
+    cfg = LossConfig()
+    assert cfg.fold_form == "hinge" and cfg.fold_delta == 0.02
+    old = cfg.to_dict()
+    del old["fold_form"], old["fold_delta"]
+    assert LossConfig.from_dict(old) == LossConfig()
+    cfg = LossConfig(fold_form="barrier", fold_tau=0.3)
+    assert LossConfig.from_dict(cfg.to_dict()) == cfg
+    for bad in (dict(fold_form="bogus"), dict(fold_form="barrier", fold_tau=0.3, fold_delta=0.3),
+                dict(fold_form="barrier", fold_tau=0.3, fold_delta=0.0),
+                dict(fold_form="barrier", fold_tau=0.0, fold_delta=-0.1),
+                dict(fold_form="barrier", fold_tau=0.02)):
+        with pytest.raises(ValueError):
+            LossConfig(**bad)
+    LossConfig(fold_tau=0.0, fold_delta=0.5)                  # hinge ignores fold_delta
+
+
+def test_compute_losses_barrier_and_neardet(device):
+    d, shape = _affine_patch_field(device, [[0.1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])
+    n, k = d.shape[0], d.shape[1]
+    w = torch.rand(n, k, device=device)
+    s = torch.full((n, k, 3), 1 / 3, device=device)
+    out = compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=3, fold_form="barrier", fold_tau=0.3))
+    assert out["loss_fold"].item() == pytest.approx(math.log(3.0), rel=1e-5)
+    assert out["neardet_frac"].item() == 1.0 and out["fold_frac"].item() == 0.0
+    out = compute_losses(w, s, d, shape, 1.0, LossConfig(ncc_window=3))
+    assert out["loss_fold"].item() == 0.0 and out["neardet_frac"].item() == 0.0     # det 0.1 > tau 0.05
+    assert not out["neardet_frac"].requires_grad
+
+
+def _compute_losses_413b34e(w, s, d, patch_shape, h, cfg, generator=None):
+    """Verbatim copy of compute_losses at 413b34e (inrgroup/losses.py l.218-266): golden reference."""
+    n = w.shape[0]
+    if n < 2:
+        raise ValueError("compute_losses needs a group of N >= 2")
+    pairs = pair_index(n, cfg.max_pairs, generator)
+    out = {}
+    total = w.new_zeros(())
+
+    def term(name, weight, fn):
+        nonlocal total
+        if float(weight) > 0:
+            loss, values = fn()
+            total = total + float(weight) * loss
+        else:
+            with torch.no_grad():
+                loss, values = fn()
+        out["loss_" + name] = loss
+        return values
+
+    out["dice_tmpl"] = term("dice_tmpl", cfg.lambda_dice_tmpl, lambda: template_dice_loo(s, cfg.dice_eps)).mean().detach()
+    out["dice_pair"] = term("dice_pair", cfg.lambda_dice_pair, lambda: pair_dice(s, pairs, cfg.dice_eps)).mean().detach()
+    if cfg.lambda_ncc_tmpl > 0 or cfg.lambda_ncc_pair > 0:
+        fg = s[..., 1:].sum(-1)
+    if cfg.lambda_ncc_tmpl > 0:
+        ncc = term("ncc_tmpl", cfg.lambda_ncc_tmpl,
+                   lambda: template_lncc_loo(w, fg.mean(0), patch_shape, cfg.ncc_window, cfg.ncc_eps))
+        out["ncc_tmpl"] = ncc.mean().detach()
+    if cfg.lambda_ncc_pair > 0:
+        ncc = term("ncc_pair", cfg.lambda_ncc_pair,
+                   lambda: pair_lncc(w, fg, pairs, patch_shape, cfg.ncc_window, cfg.ncc_eps))
+        out["ncc_pair"] = ncc.mean().detach()
+    if cfg.lambda_smooth > 0:
+        out["loss_smooth"] = smoothness_patches(d, patch_shape, h)
+        total = total + float(cfg.lambda_smooth) * out["loss_smooth"]
+
+    def fold():
+        det = jacobian_det_patches(d, patch_shape, h)
+        return fold_penalty(det, cfg.fold_tau), det
+
+    det = term("fold", cfg.lambda_fold, fold)
+    out["fold_frac"] = (det <= 0).to(d.dtype).mean().detach()
+    out["total"] = total
+    return out
+
+
+@pytest.mark.parametrize("kw", [{}, dict(lambda_fold=1000.0, lambda_smooth=8.0)])
+def test_hinge_golden_413b34e(device, rng, kw):
+    sampler = PatchSampler(GRID, 4, 7, seed=3)
+    x, shape = sampler.sample(0)
+    n, k = 5, x.shape[0]
+    w0 = torch.rand(n, k, generator=torch.Generator().manual_seed(1)).to(device)
+    s0 = torch.from_numpy(_soft_onehot(rng, (n, k), 5)).float().to(device)
+    d0 = 0.4 * torch.randn(n, k, 3, generator=torch.Generator().manual_seed(2)).to(device)   # some folds
+    cfg = LossConfig(ncc_window=5, **kw)
+    res = []
+    for fn in (compute_losses, _compute_losses_413b34e):
+        w, s, d = (t.clone().requires_grad_(True) for t in (w0, s0, d0))
+        out = fn(w, s, d, shape, 1.0, cfg, generator=torch.Generator().manual_seed(0))
+        out["total"].backward()
+        res.append((out, [t.grad for t in (w, s, d)]))
+    (new, g_new), (old, g_old) = res
+    assert old["fold_frac"].item() > 0 and old["loss_fold"].item() > 0
+    assert set(new) - set(old) == {"neardet_frac"}
+    for key in old:
+        assert torch.equal(new[key], old[key]), key
+    for a, b in zip(g_new, g_old):
+        assert torch.equal(a, b)

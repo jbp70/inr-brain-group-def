@@ -83,6 +83,34 @@ def test_train_cli_resume_and_mismatch(export, tmp_path):
     assert compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))["step"] == 10
 
 
+def test_train_cli_fold_form_and_new_keys(export, tmp_path):
+    """--fold-form barrier trains; bogus forms exit 2; new train / val keys are logged; a checkpoint
+    whose loss_config predates fold_form / fold_delta resumes without the LossConfig warning."""
+    res = _train(export, tmp_path / "bad", "--steps", "2", "--fold-form", "bogus")
+    assert res.returncode == 2 and "fold_form" in res.stderr
+    res = _train(export, tmp_path / "bad2", "--steps", "2", "--fold-form", "barrier", "--fold-delta", "0.05")
+    assert res.returncode == 2 and "fold_delta" in res.stderr
+
+    run = tmp_path / "barrier"
+    _ok(_train(export, run, "--steps", "2", "--val-every", "2", "--fold-form", "barrier", "--fold-tau", "0.3"))
+    tr = _records(run, "train")
+    assert all("neardet_frac" in r and "loss_fold" in r for r in tr)
+    val = _records(run, "val")
+    for m in ("lncc_tmpl_incl", "lncc_tmpl_sib", "neardet_pct", "neardet02_pct"):
+        assert "val/" + m in val[0] and "val/%s_identity" % m in val[0]
+    assert compat.torch_load(os.path.join(str(run), "ckpt", "last.pt"))["loss_config"]["fold_form"] == "barrier"
+
+    run = tmp_path / "old"
+    _ok(_train(export, run, "--steps", "2", "--val-every", "0"))
+    path = os.path.join(str(run), "ckpt", "last.pt")
+    ck = compat.torch_load(path)
+    del ck["loss_config"]["fold_form"], ck["loss_config"]["fold_delta"]
+    torch.save(ck, path)
+    res = _train(export, run, "--steps", "3", "--val-every", "0")
+    _ok(res)
+    assert "resumed" in res.stderr + res.stdout and "LossConfig differs" not in res.stderr + res.stdout
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 def test_train_cli_amp_resume(export, tmp_path):
     """--amp on CUDA: finite steps, the GradScaler state goes into ckpt/last.pt and the resumed
