@@ -28,7 +28,13 @@
 # SUBJECTS_FILE (optional subject list), ENC_CHUNK (subjects per encoder chunk, 8), STORE_DEVICE
 # (cuda | cpu: where the encoder features are kept, default cuda; cpu if the GPU runs out of memory),
 # POINT_CHUNK (131072), SUBJECT_CHUNK (32), EVAL_PAIRS (default none), OVERWRITE (1 = --overwrite),
-# EXTRA (more inrgroup.predict flags), REPO, SIF.
+# RECENTER (--recenter K: K rounds of post-hoc group re-centring; empty = off), SVF_INTEGRATION
+# (--svf-integration-grid coarse | fine, svf_coarse only; empty = coarse, as trained),
+# SVF_INTEGRATION_STEPS (--svf-integration-steps T; empty = the checkpoint's svf_steps),
+# EXTRA (more inrgroup.predict flags), REPO, SIF. Each of RECENTER / SVF_INTEGRATION /
+# SVF_INTEGRATION_STEPS adds its flag only when set. SVF_INTEGRATION=fine keeps the 1 mm fields of
+# all N subjects on the GPU (~8.3 GB at N 101); with a residual model use SUBJECT_CHUNK=16 or
+# STORE_DEVICE=cpu if it runs out of memory.
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
@@ -45,6 +51,9 @@ POINT_CHUNK=${POINT_CHUNK:-131072}
 SUBJECT_CHUNK=${SUBJECT_CHUNK:-32}
 EVAL_PAIRS=${EVAL_PAIRS:-none}
 OVERWRITE=${OVERWRITE:-0}
+RECENTER=${RECENTER:-}
+SVF_INTEGRATION=${SVF_INTEGRATION:-}
+SVF_INTEGRATION_STEPS=${SVF_INTEGRATION_STEPS:-}
 EXTRA=${EXTRA:-}
 JOB=${SLURM_JOB_ID:-manual}
 export PYTHONDONTWRITEBYTECODE=1 BGR_REPO
@@ -53,7 +62,7 @@ export TMPDIR=/scratch/$JOB
 [ -f "$BGR_REPO/evaluation/evaluate.py" ] || { echo "missing $BGR_REPO/evaluation/evaluate.py"; exit 2; }
 mkdir -p "$TMPDIR" "$OUT"
 echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1)  evaluator $(git -C "$BGR_REPO" log --oneline -1)"
-echo "checkpoint $CKPT  name $NAME  out $OUT"
+echo "checkpoint $CKPT  name $NAME  out $OUT  recenter ${RECENTER:-off}  svf integration ${SVF_INTEGRATION:-default} steps ${SVF_INTEGRATION_STEPS:-default}"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 run() {
     singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' \
@@ -71,6 +80,9 @@ ARGS=(-m inrgroup.predict --checkpoint "$CKPT" --processed-dir "$PROCESSED" ${SE
       --encoder-chunk "$ENC_CHUNK" --store-device "$STORE_DEVICE" --point-chunk "$POINT_CHUNK"
       --subject-chunk "$SUBJECT_CHUNK" --device cuda)
 [ "$OVERWRITE" = "1" ] && ARGS+=(--overwrite)
+[ -n "$RECENTER" ] && ARGS+=(--recenter "$RECENTER")
+[ -n "$SVF_INTEGRATION" ] && ARGS+=(--svf-integration-grid "$SVF_INTEGRATION")
+[ -n "$SVF_INTEGRATION_STEPS" ] && ARGS+=(--svf-integration-steps "$SVF_INTEGRATION_STEPS")
 # shellcheck disable=SC2206
 ARGS+=($EXTRA)
 run "${ARGS[@]}" || exit $?

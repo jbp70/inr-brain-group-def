@@ -125,7 +125,8 @@ T8 (generalisation) and V8 vs V32. `--patch-align` sets the estimator's lattice 
 python -m inrgroup.predict --checkpoint $RUNS/v0_fourier_n16/ckpt/best.pt \
     --processed-dir $PROCESSED --out $RUNS/predict/v0_fourier_n16 \
     [--subjects-file F] [--encoder-chunk 8] [--store-device cuda|cpu] [--point-chunk 131072] \
-    [--subject-chunk 32] [--inverse-iters 50] [--inverse-tol 1e-4] [--device cuda] [--overwrite]
+    [--subject-chunk 32] [--inverse-iters 50] [--inverse-tol 1e-4] [--device cuda] [--overwrite] \
+    [--recenter 0] [--svf-integration-grid coarse|fine] [--svf-integration-steps T]
 ```
 
 All subjects are registered as one group. Their images must share shape and affine, the shape
@@ -136,6 +137,19 @@ template voxel centers on the GPU, and the inverse fields come from the deformat
 exp(-v_i) on the coarse grid composed with the fixed-point inverse of the residual, which keeps
 the dense residual in host RAM as well). A rerun with an existing `predict.json` exits 0 without work unless `--overwrite`.
 
+`--recenter K` (default 0 = off) removes the remaining group mean of the forward fields
+(`svf_coarse` centres the velocities, not the integrated maps) after prediction, with one common
+diffeomorphism psi = exp(-w) for every subject: fwd_i' = T_i o psi and inv_i' = psi^-1 o T_i^-1,
+both formed from the original pair, so the subject-to-subject maps are kept. w starts at the
+group mean m_0 and K rounds update it by the remaining mean (psi and psi^-1 by scaling and
+squaring, 7 steps, on the 1 mm grid; `inrgroup/recenter.py`). Moved images, labels and the atlas
+use fwd_i'. The per-subject `residual_*` values then describe the written pair and
+`pre_recenter_residual_*` the original one. `--svf-integration-grid fine` (svf_coarse only)
+upsamples the centred velocity to the template grid and integrates it there (forward and inverse),
+which lowers the inverse error of the trilinearly upsampled 2 mm fields; `--svf-integration-steps`
+overrides the checkpoint's `svf_steps`. The defaults reproduce the trained setting; on other
+deformation models the svf flags are ignored with a warning.
+
 Output layout (the MultiMorph layout of the sibling evaluator):
 
 | File | Content |
@@ -145,7 +159,7 @@ Output layout (the MultiMorph layout of the sibling evaluator):
 | `<subject_dir>_moved.nii.gz` | image i pulled into template space (trilinear, 0 outside the grid) |
 | `<subject_dir>_moved_seg.nii.gz` | labels i pulled into template space (nearest neighbour, int32) |
 | `atlas.nii.gz`, `atlas_seg.nii.gz` | mean of the moved images; majority vote of the moved labels (ties to the smaller label) |
-| `predict.json` | written last (done marker): convention, deformation, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, git sha |
+| `predict.json` | written last (done marker): convention, deformation, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, `recenter` (`{"rounds": 0}` when off; else status, centrality per round and of the written fields on the evaluator's atlas mask, timing), `svf_integration` (grid, steps, checkpoint steps, factor; null for other models), git sha |
 
 ### Evaluation (sibling evaluator)
 

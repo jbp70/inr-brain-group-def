@@ -61,6 +61,43 @@ def test_sbatch_headers(name):
     assert "</dev/null" in text
 
 
+def _fake_tools(tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, body in (("singularity", "printf '%s\\n' \"$*\" >> \"$LOG\"\nexit 0\n"), ("nvidia-smi", "exit 0\n")):
+        p = bin_dir / name
+        p.write_text("#!/usr/bin/env bash\n" + body)
+        p.chmod(0o755)
+    return str(bin_dir)
+
+
+def test_predict_mindboggle_env_overrides(tmp_path):
+    """RECENTER / SVF_INTEGRATION / SVF_INTEGRATION_STEPS add their flags to the predict call only
+    when set; the rest of the call is unchanged (singularity and nvidia-smi faked)."""
+    bin_dir = _fake_tools(tmp_path)
+    (tmp_path / "ck.pt").write_bytes(b"")
+    (tmp_path / "bgr" / "evaluation").mkdir(parents=True)
+    (tmp_path / "bgr" / "evaluation" / "evaluate.py").write_text("")
+    skip = {"RECENTER", "SVF_INTEGRATION", "SVF_INTEGRATION_STEPS", "EXTRA", "SLURM_JOB_ID", "OUT", "REPO"}
+    base = {k: v for k, v in os.environ.items() if k not in skip}
+    base.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), CKPT=str(tmp_path / "ck.pt"),
+                BGR_REPO=str(tmp_path / "bgr"), OUT=str(tmp_path / "out"), REPO=REPO, NAME="t")
+    flags = ["--recenter 2", "--svf-integration-grid fine", "--svf-integration-steps 8"]
+    lines = []
+    for k, extra in enumerate(({}, {"RECENTER": "2", "SVF_INTEGRATION": "fine", "SVF_INTEGRATION_STEPS": "8"})):
+        log = tmp_path / ("calls%d.log" % k)
+        env = dict(base, LOG=str(log), **extra)
+        res = subprocess.run(["bash", os.path.join(REPO, "slurm", "predict_mindboggle.sh")], env=env,
+                             capture_output=True, text=True, timeout=120)
+        assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
+        calls = log.read_text().splitlines()
+        assert len(calls) == 3 and "inrgroup.predict" in calls[0], calls
+        lines.append(calls[0])
+    assert not any(f.split()[0] in lines[0] for f in flags)
+    assert all(f in lines[1] for f in flags)
+    assert lines[1].replace(" " + " ".join(flags), "") == lines[0]
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:
