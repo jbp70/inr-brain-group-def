@@ -14,7 +14,10 @@ Implemented:
   integrated by scaling and squaring to psi_i = exp(v_i); an optional centred INR residual r_i
   acts first, in template space: T_i(x) = psi_i(x + r_i(x)). ``exact_center`` False (the
   velocities and residuals are centred, not the composed maps). The regularisers see r (lattice
-  smoothness and folds) and the coarse displacement u_i = psi_i - id.
+  smoothness and folds) and the coarse displacement u_i = psi_i - id. At inference
+  `SVFCoarse.set_integration` can integrate on the template grid instead ("fine": the centred
+  velocity upsampled to 1 mm) and / or with another number of squaring steps; the default is the
+  trained setting.
 
 Planned (not implemented):
 * ``svf_points`` (c): the decoder predicts a velocity v_i(y) at arbitrary points; `maps`
@@ -124,7 +127,13 @@ class SVFCoarse(DeformationModel):
     no integration). The residual is decoded at the template point x, conditioned on subject i's
     features at the coarsely aligned position psi_i(x) (positions detached) and on their group mean
     m(x) = (1/N) sum_j f_j(psi_j(x)). Integration is checkpointed per squaring in training with
-    grad (exact recomputation)."""
+    grad (exact recomputation).
+
+    Inference-only integration settings (`set_integration`; attributes, not part of the config or
+    the state_dict): ``integration_grid`` "coarse" (default, the velocity grid) or "fine" (the
+    centred velocity v_i - vbar is upsampled to the template grid with the `sample_features` rule
+    and integrated there; u then lives on the template grid, factor 1), and
+    ``integration_steps`` (None: the checkpoint's ``steps``)."""
     name = "svf_coarse"
     exact_center = False
     has_coarse = True
@@ -142,6 +151,45 @@ class SVFCoarse(DeformationModel):
             raise ValueError("bad svf_coarse factor {} / steps {}".format(factor, steps))
         self.coarse_grid_shape = coarse_shape(grid.shape, self.factor)
         self.coarse_spacing = tuple(self.factor * s for s in grid.spacing)
+        self.integration_grid = "coarse"
+        self.integration_steps = None
+
+    # ------------------------------------------------------------------ inference integration
+    def set_integration(self, grid="coarse", steps=None):
+        """Inference integration settings: ``grid`` "coarse" (the velocity grid, as trained) or
+        "fine" (the template grid), ``steps`` squaring steps (None: the checkpoint's ``steps``).
+        Cached integrations of other settings stay in ``feats.cache`` under their own keys."""
+        if grid not in ("coarse", "fine"):
+            raise ValueError("integration grid must be 'coarse' or 'fine', got {!r}".format(grid))
+        if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or steps < 0):
+            raise ValueError("integration steps must be None or an int >= 0, got {!r}".format(steps))
+        self.integration_grid = grid
+        self.integration_steps = steps
+
+    def _int_steps(self):
+        return self.steps if self.integration_steps is None else int(self.integration_steps)
+
+    def _int_factor(self):
+        return self.factor if self.integration_grid == "coarse" else 1
+
+    def _int_spacing(self):
+        return self.coarse_spacing if self.integration_grid == "coarse" else tuple(self.grid.spacing)
+
+    def _default_integration(self):
+        return self.integration_grid == "coarse" and self.integration_steps is None
+
+    def integration_info(self):
+        """The inference integration settings (predict.json ``svf_integration``)."""
+        return {"grid": self.integration_grid, "steps": self._int_steps(), "checkpoint_steps": self.steps,
+                "factor": self.factor}
+
+    def _upsample(self, v):
+        """Velocity-grid field [B, 3, X', Y', Z'] -> template grid [B, 3, X, Y, Z] at the voxel
+        centres (`sample_features` alignment: coarse voxel q at fine index factor * q, border
+        values beyond)."""
+        b = int(v.shape[0])
+        x = voxel_center_points(self.grid, device=v.device, dtype=v.dtype)
+        return sample_features([v], (self.factor,), x, self.grid).transpose(1, 2).reshape((b, 3) + self.grid.shape)
 
     # ------------------------------------------------------------------ coarse field
     def _velocity(self, feats):
@@ -165,9 +213,16 @@ class SVFCoarse(DeformationModel):
     def coarse(self, feats, device, subject_chunk=None):
         """Centred, integrated coarse displacements u [N, 3, X', Y', Z'] (mm, float32 or float64)
         on ``device``, integrated in subject chunks of ``subject_chunk`` (all N if None) and cached
-        in ``feats.cache`` under ("u", device, grad mode): one integration per group and grad mode."""
+        in ``feats.cache`` under ("u", device, grad mode): one integration per group and grad mode.
+
+        With non-default `set_integration` settings the key is ("u", grid, steps, device, grad
+        mode); "fine" returns u on the template grid [N, 3, X, Y, Z] (preallocated, filled per
+        subject chunk)."""
         device = torch.device(device)
-        key = ("u", device, torch.is_grad_enabled())
+        if self._default_integration():
+            key = ("u", device, torch.is_grad_enabled())
+        else:
+            key = ("u", self.integration_grid, self._int_steps(), device, torch.is_grad_enabled())
         if key in feats.cache:
             return feats.cache[key]
         v = self._velocity(feats)
@@ -178,9 +233,16 @@ class SVFCoarse(DeformationModel):
             raise ValueError("subject_chunk must be >= 1, got {}".format(subject_chunk))
         ckpt = self.training and torch.is_grad_enabled()
         vb = vbar.to(device)
-        us = [SVF.integrate_svf(v[s:s + step].to(device) - vb, self.coarse_spacing, self.steps, checkpoint=ckpt)
-              for s in range(0, n, step)]
-        u = us[0] if len(us) == 1 else torch.cat(us, dim=0)
+        if self.integration_grid == "coarse":
+            us = [SVF.integrate_svf(v[s:s + step].to(device) - vb, self.coarse_spacing, self._int_steps(),
+                                    checkpoint=ckpt) for s in range(0, n, step)]
+            u = us[0] if len(us) == 1 else torch.cat(us, dim=0)
+        else:
+            dt = torch.float64 if v.dtype == torch.float64 else torch.float32
+            u = torch.empty((n, 3) + self.grid.shape, dtype=dt, device=device)
+            for s in range(0, n, step):
+                u[s:s + step] = SVF.integrate_svf(self._upsample(v[s:s + step].to(device) - vb), self.grid.spacing,
+                                                  self._int_steps(), checkpoint=ckpt)
         feats.cache[key] = u
         return u
 
@@ -192,10 +254,10 @@ class SVFCoarse(DeformationModel):
         dev = x_mm.device
         u = self.coarse(feats, dev, subject_chunk)
         x = x_mm.to(u.dtype)
-        fac = (self.factor,)
+        fac = (self._int_factor(),)
         if not self.residual:
             maps = x + sample_features([u], fac, x, self.grid)
-            return DeformationParts(maps, None, u, self.coarse_spacing)
+            return DeformationParts(maps, None, u, self._int_spacing())
         n = int(u.shape[0])
         step = n if subject_chunk is None else int(subject_chunk)
         bounds = [(s, min(s + step, n)) for s in range(0, n, step)]
@@ -218,7 +280,7 @@ class SVFCoarse(DeformationModel):
         r = r - (r.sum(0, keepdim=True, dtype=_acc_dtype(r)) / n).to(r.dtype)
         y = x + r
         maps = y + sample_features_points([u], fac, y, self.grid)
-        return DeformationParts(maps, r, u, self.coarse_spacing)
+        return DeformationParts(maps, r, u, self._int_spacing())
 
     def maps(self, feats, x_mm, subject_chunk=None):
         return self.forward_parts(feats, x_mm, subject_chunk).maps
@@ -227,7 +289,8 @@ class SVFCoarse(DeformationModel):
     def invert(self, feats, i, fwd_mm, reg_mm, grid, iters=50, tol=1e-4, mask=None):
         """T_i^-1 = (id + r_i)^-1 o exp(-v_i) on ``grid`` (the template grid), under no_grad.
 
-        exp(-v_i) is integrated for subject i only (not cached) and sampled at the voxel centres;
+        exp(-v_i) is integrated for subject i only (not cached) with the `set_integration` settings
+        and sampled at the voxel centres (with "fine": integrated on the template grid itself);
         the residual ``reg_mm`` [X, Y, Z, 3] is inverted by the fixed point and composed. Without a
         residual (``reg_mm`` None) the inverse is exp(-v_i); with ``steps`` 0 the factorisation
         does not exist and the full ``fwd_mm`` is inverted by the fixed point. Stats: the
@@ -238,16 +301,20 @@ class SVFCoarse(DeformationModel):
         if grid.shape != self.grid.shape:
             raise ValueError("invert works on the template grid {}, got {}".format(self.grid.shape, grid.shape))
         with torch.no_grad():
-            if self.steps == 0:
+            if self._int_steps() == 0:
                 inv, stats = FL.invert_fixed_point(fwd_mm, grid, iters, tol, mask)
                 stats["residual_inverse_iters"] = stats["iters"]
                 return inv, stats
             dev = fwd_mm.device
             vbar = self._vbar(feats)
             v = self._velocity(feats)[i:i + 1].to(dev) - vbar.to(dev)
-            w = SVF.integrate_svf(-v, self.coarse_spacing, self.steps)
-            x = voxel_center_points(self.grid, device=dev, dtype=w.dtype)
-            w_mm = sample_features([w], (self.factor,), x, self.grid)[0].reshape(grid.shape + (3,)).float()
+            if self.integration_grid == "coarse":
+                w = SVF.integrate_svf(-v, self.coarse_spacing, self._int_steps())
+                x = voxel_center_points(self.grid, device=dev, dtype=w.dtype)
+                w_mm = sample_features([w], (self.factor,), x, self.grid)[0].reshape(grid.shape + (3,)).float()
+            else:  # exp(-up(v_i - vbar)) on the template grid, read at the voxel centres directly
+                w = SVF.integrate_svf(-self._upsample(v), self.grid.spacing, self._int_steps())
+                w_mm = w[0].permute(1, 2, 3, 0).float()
             s = torch.tensor(grid.spacing, dtype=torch.float32, device=dev)
             if reg_mm is None:
                 inv_vox = w_mm / s

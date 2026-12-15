@@ -472,3 +472,161 @@ def test_svf_invert_no_residual_and_steps_zero(device):
     ref, ref_stats = FL.invert_fixed_point(fwd[1], model.grid, 30, 1e-4)
     assert torch.equal(inv, ref)
     assert stats == dict(ref_stats, residual_inverse_iters=ref_stats["iters"])
+
+
+# ------------------------------------------------------------------ svf_coarse inference integration
+_INNER = (slice(3, -3),) * 3
+_STATS_KEYS = {"residual_mean_mm", "residual_max_mm", "nonconverged_frac", "iters", "max_step", "converged",
+               "residual_inverse_iters"}
+
+
+def _svf_group(device, residual, amp_vox=0.5, n=3, steps=7, dec_std=0.2, dtype=torch.float32):
+    model = _svf_model(device, residual, steps=steps).eval().to(dtype)
+    _perturb_svf(model, dec_std=dec_std)
+    with torch.no_grad():
+        feats = _smooth_feats(model, model.encode(_images(n, device).to(dtype)), amp_vox=amp_vox)
+    return model, feats
+
+
+def _inverses(model, feats, fwd, reg):
+    return [model.deformation.invert(feats, i, fwd[i], None if reg is None else reg[i], model.grid, 50, 1e-5)
+            for i in range(feats.n_subjects)]
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_explicit_default_integration_is_identical(device, residual):
+    model, feats = _svf_group(device, residual)
+    fwd, reg = _dense_reg(model, feats)
+    ref_inv = _inverses(model, feats, fwd, reg)
+    assert model.deformation.integration_info() == {"grid": "coarse", "steps": 7, "checkpoint_steps": 7,
+                                                    "factor": 2}
+    for setting in (("coarse", None), ("coarse", model.deformation.steps)):
+        model.deformation.set_integration(*setting)
+        feats.cache.clear()
+        fwd2, reg2 = _dense_reg(model, feats)
+        assert torch.equal(fwd2, fwd)
+        assert (reg2 is None and reg is None) or torch.equal(reg2, reg)
+        for (inv, st), (inv_r, st_r) in zip(_inverses(model, feats, fwd2, reg2), ref_inv):
+            assert torch.equal(inv, inv_r) and st == st_r
+
+
+def test_svf_set_integration_rejects_bad_settings():
+    d = SVFCoarse(None, Grid(ODD), residual=False)
+    for bad in (("medium", None), ("Fine", None), ("fine", -1), ("coarse", 1.5), ("fine", True), ("fine", "7")):
+        with pytest.raises(ValueError):
+            d.set_integration(*bad)
+    assert (d.integration_grid, d.integration_steps) == ("coarse", None)
+    d.set_integration("fine", 0)
+    assert d.integration_info() == {"grid": "fine", "steps": 0, "checkpoint_steps": 7, "factor": 2}
+
+
+def test_svf_fine_zero_velocity_is_identity(device):
+    model = _svf_model(device, residual=False).eval()
+    model.deformation.set_integration("fine")
+    with torch.no_grad():
+        feats = model.encode(_images(2, device))
+    feats = _with_velocity(feats, torch.zeros_like(feats.velocity))
+    fwd, reg = _dense_reg(model, feats)
+    assert reg is None and torch.equal(fwd, torch.zeros_like(fwd))
+    u = model.deformation.coarse(feats, device)
+    assert tuple(u.shape) == (2, 3) + ODD
+    inv, st = model.deformation.invert(feats, 1, fwd[1], None, model.grid)
+    assert torch.equal(inv, torch.zeros_like(inv)) and st["residual_max_mm"] == 0.0
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_fine_steps_zero_equals_coarse(device, residual):
+    model, feats = _svf_group(device, residual, amp_vox=1.0, steps=0, dtype=torch.float64)
+    fwd_c, reg_c = _dense_reg(model, feats)
+    model.deformation.set_integration("fine")
+    fwd_f, reg_f = _dense_reg(model, feats)
+    assert fwd_c.abs().max().item() > 1.0
+    assert torch.max(torch.abs(fwd_f - fwd_c)).item() <= 1e-10
+    if residual:
+        assert torch.max(torch.abs(reg_f - reg_c)).item() <= 1e-10
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_fine_chunked_and_streamed_equal_whole_group(device, residual):
+    model = _svf_model(device, residual).eval().double()
+    _perturb_svf(model)
+    model.deformation.set_integration("fine")
+    images = _images(5, device).double()
+    x = _points(800, device).double()
+    with torch.no_grad():
+        whole = model.encode(images)
+        streamed = model.encode(images, chunk=1, store_device="cpu")
+        ref = model.maps_parts(whole, x)
+        whole.cache.clear()
+        out = model.maps_parts(whole, x, subject_chunk=2)
+    assert tuple(ref.coarse_disp.shape) == (5, 3) + ODD and ref.coarse_spacing == (1.0, 1.0, 1.0)
+    assert (ref.maps - x).abs().max().item() > 1e-2
+    assert torch.max(torch.abs(out.maps - ref.maps)).item() <= 1e-10
+    assert torch.max(torch.abs(out.coarse_disp - ref.coarse_disp)).item() <= 1e-10
+    if residual:
+        assert torch.max(torch.abs(out.reg_disp - ref.reg_disp)).item() <= 1e-10
+    dref = FL.dense_maps(model, whole, point_chunk=4000)
+    dout = FL.dense_maps(model, streamed, point_chunk=3000, subject_chunk=2, out_device="cpu")
+    assert dout.device.type == "cpu" and dref.abs().max().item() > 1e-2
+    assert torch.max(torch.abs(dout - dref.cpu())).item() <= 1e-10
+
+
+def test_svf_fine_lowers_inverse_error(device):
+    """Fine-grid integration (exp(+-up(v)) at 1 mm) vs the trained 2 mm path (exp(+-v) at 2 mm, each
+    upsampled): the pair fwd / inv is far more consistent, the forward field nearly unchanged."""
+    model, feats = _svf_group(device, residual=False, amp_vox=1.0)
+    s = torch.tensor(model.grid.spacing, device=device)
+    res = {}
+    for grid in ("coarse", "fine"):
+        model.deformation.set_integration(grid)
+        fwd, reg = _dense_reg(model, feats)
+        errs = []
+        for i, (inv, _) in enumerate(_inverses(model, feats, fwd, reg)):
+            for a, b in ((inv, fwd[i]), (fwd[i], inv)):
+                errs.append(torch.linalg.vector_norm(FL.compose_grid(a / s, b / s), dim=-1)[_INNER].flatten())
+        e = torch.cat(errs)
+        res[grid] = (fwd, e.mean().item(), e.max().item())
+    (fc, mc, xc), (ff, mf, xf) = res["coarse"], res["fine"]
+    dfwd = torch.max(torch.abs(ff - fc)).item()
+    print("\ninverse error (voxels, interior): coarse mean %.4g / max %.4g, fine mean %.4g / max %.4g "
+          "(ratio %.3f); max |fwd_fine - fwd_coarse| %.4g of max |fwd| %.4g"
+          % (mc, xc, mf, xf, mf / mc, dfwd, fc.abs().max().item()))
+    assert fc.abs().max().item() > 1.0
+    assert mf <= 0.6 * mc and xf < xc
+    assert dfwd <= 0.1 * fc.abs().max().item()
+
+
+def test_svf_fine_invert_with_residual(device):
+    model, feats = _svf_group(device, residual=True)
+    model.deformation.set_integration("fine")
+    fwd, reg = _dense_reg(model, feats)
+    assert fwd.abs().max().item() > 1.0 and 1e-2 < reg.abs().max().item() < 0.5
+    s = torch.tensor(model.grid.spacing, device=device)
+    for i, (inv, st) in enumerate(_inverses(model, feats, fwd, reg)):
+        err = torch.linalg.vector_norm(FL.compose_grid(inv / s, fwd[i] / s), dim=-1)[_INNER].max().item()
+        assert err < 0.05, (i, err)
+        assert set(st) == _STATS_KEYS and st["converged"] and st["residual_inverse_iters"] >= 1
+
+
+def test_svf_integration_cache_per_setting(device, monkeypatch):
+    model, feats = _svf_group(device, residual=True)
+    count = []
+    orig = svf.integrate_svf
+    monkeypatch.setattr(svf, "integrate_svf", lambda *a, **k: count.append(1) or orig(*a, **k))
+    x = _points(300, device)
+    with torch.no_grad():
+        model.maps(feats, x)
+        assert len(count) == 1
+        model.deformation.set_integration("fine")
+        model.maps(feats, x)
+        assert len(count) == 2
+        model.maps(feats, x[:100])
+        assert len(count) == 2                 # same setting, cached
+        model.deformation.set_integration("fine", 8)
+        model.maps(feats, x)
+        assert len(count) == 3
+        model.deformation.set_integration()
+        model.maps(feats, x)
+        assert len(count) == 3                 # back to the default: its entry is still cached
+    dev = x.device
+    assert ("u", "fine", 7, dev, False) in feats.cache and ("u", dev, False) in feats.cache
