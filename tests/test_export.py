@@ -9,9 +9,9 @@ import numpy as np
 import pytest
 import torch
 
-from inrgroup.coords import Grid, voxel_center_points
+from inrgroup.coords import Grid, coarse_shape, voxel_center_points
 from inrgroup.dataio import find_subjects
-from inrgroup.deformation import DeformationModel
+from inrgroup.deformation import DeformationModel, SVFCoarse
 from inrgroup.encoder import GroupFeatures
 from inrgroup.evaluator import CONVENTION_FLAGS, field_templates, find_bgr_repo, run_evaluator
 from inrgroup.model import ModelConfig, build_model
@@ -81,11 +81,11 @@ def _expected_files(subjects):
     return names
 
 
-def _eval_run(bgr, processed, out, res_dir, method, cwd):
+def _eval_run(bgr, processed, out, res_dir, method, cwd, pairs="all"):
     fwd, inv, _ = field_templates(out)
     argv = ["run", "--processed-dir", processed, "--method", method, "--fwd", fwd, "--inv", inv,
             "--atlas", os.path.join(out, "atlas.nii.gz"), "--atlas-seg", os.path.join(out, "atlas_seg.nii.gz")]
-    argv += CONVENTION_FLAGS + ["--pairs", "all", "--out", res_dir]
+    argv += CONVENTION_FLAGS + ["--pairs", pairs, "--out", res_dir]
     res = run_evaluator(argv, bgr, cwd=cwd, timeout=EVAL_TIMEOUT)
     _ok(res, "evaluator run")
     with open(os.path.join(res_dir, "summary.json")) as f:
@@ -258,3 +258,193 @@ def test_predict_cli_end_to_end(processed, tmp_path):
     assert res.returncode == 2, res.stderr[-2000:]
     assert "grid_shape" in res.stderr
     assert not os.path.exists(os.path.join(str(tmp_path / "bad"), "predict.json"))
+
+
+# ------------------------------------------------------------------ re-centring and fine integration
+COARSE = coarse_shape(SHAPE, 2)
+
+
+def _group_velocity(amp_mm=3.0, wavelength_mm=32.0, seed=11):
+    """Smooth, uncentred velocities [N, 3, X', Y', Z'] (mm) on the 2 mm grid of SHAPE: per component
+    three plane waves in random directions with wavelengths ~``wavelength_mm`` (+-20 %), max |v| =
+    ``amp_mm`` (min det J of the fields ~0.5, no folds). `_smooth_velocity` ties its wavelengths to
+    the (small) grid; these are shorter, so the 2 mm upsampling error is visible against the 1 mm
+    composition floor of the evaluator."""
+    rng = np.random.default_rng(seed)
+    p = np.indices(COARSE).astype(np.float64) * 2.0
+    out = np.zeros((N, 3) + COARSE)
+    for i in range(N):
+        for c in range(3):
+            f = np.zeros(COARSE)
+            for _ in range(3):
+                d = rng.normal(size=3)
+                k = d / np.linalg.norm(d) * 2 * np.pi / (wavelength_mm * rng.uniform(0.8, 1.2))
+                f += np.sin((k[:, None, None, None] * p).sum(0) + rng.uniform(0, 2 * np.pi))
+            out[i, c] = f / np.abs(f).max() * amp_mm
+    return torch.from_numpy(out).float()
+
+
+def _svf_group_nores():
+    deformation = SVFCoarse(None, GRID, 2, 7, residual=False).eval()
+    return deformation, GroupFeatures([], [], (), velocity=_group_velocity(), velocity_factor=2)
+
+
+def _svf_group_residual(images, residual_mm=0.2):
+    cfg = ModelConfig(grid_shape=SHAPE, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8,
+                      hidden=16, layers=2, deformation="svf_coarse", svf_factor=2, svf_steps=7, svf_residual=True)
+    torch.manual_seed(0)
+    model = build_model(cfg).eval()
+    out = model.deformation.decoder.out
+    with torch.no_grad():
+        out.weight.copy_(torch.randn(out.weight.shape, generator=torch.Generator().manual_seed(1)))
+        enc = model.encode(torch.as_tensor(images)[:, None])
+        feats = GroupFeatures(enc.grids, enc.means, enc.factors, velocity=_group_velocity(), velocity_factor=2)
+        x = torch.randn(2000, 3) * 8.0
+        rmax = float(model.maps_parts(feats, x).reg_disp.abs().max())
+        out.weight.mul_(residual_mm / max(rmax, 1e-8))
+    feats.cache.clear()
+    return model.deformation, feats
+
+
+def _convention_best(bgr, processed, out, tmp_path, name):
+    fwd_t, inv_t, moved_t = field_templates(out)
+    conv_json = str(tmp_path / ("convention_%s.json" % name))
+    res = run_evaluator(["check-convention", "--processed-dir", processed, "--fwd", fwd_t, "--inv", inv_t,
+                         "--moved", moved_t, "--n-subjects", "2", "--out", conv_json], bgr, cwd=str(tmp_path),
+                        timeout=EVAL_TIMEOUT)
+    assert res.returncode in (0, 2), res.stdout[-3000:] + res.stderr[-3000:]
+    with open(conv_json) as f:
+        rank = json.load(f)["ranking"]
+    best = {k: rank[0][k] for k in ("components", "signs", "units", "swap_roles")}
+    assert best == {"components": "xyz", "signs": "+++", "units": "mm", "swap_roles": False}, rank[:3]
+    assert rank[0]["ncc"] > 0.9999 and rank[0]["ncc"] > rank[1]["ncc"], rank[:3]
+
+
+def _template_eval(bgr, processed, out, tmp_path, name):
+    s = _eval_run(bgr, processed, out, str(tmp_path / ("eval_" + name)), name, str(tmp_path), pairs="none")
+    return {"centrality": s["group"]["centrality_mean_mm"], "centrality_max": s["group"]["centrality_max_mm"],
+            "inv_fwd": s["subject_metrics"]["inv_err_fwd_mm"]["mean"],
+            "inv_inv": s["subject_metrics"]["inv_err_inv_mm"]["mean"]}
+
+
+def _niftis(out):
+    return {f: np.asanyarray(nib.load(os.path.join(out, f)).dataobj) for f in sorted(os.listdir(out))
+            if f.endswith(".nii.gz")}
+
+
+def test_export_svf_recenter_and_fine_accepted_by_evaluator(processed, tmp_path, device):
+    """No residual: re-centring takes the evaluator's centrality to ~0 without hurting the inverse
+    consistency, and fine-grid integration lowers the inverse error; all outputs pass the
+    evaluator's convention check and run."""
+    bgr = _bgr()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    runs = {}
+    for name, rounds, grid in (("default", 0, "coarse"), ("rc2", 2, "coarse"), ("rc2_fine", 2, "fine")):
+        deformation, feats = _svf_group_nores()
+        deformation.set_integration(grid)
+        out = str(tmp_path / name)
+        opt = ExportOptions(point_chunk=9000, subject_chunk=3, device=str(device), recenter=rounds)
+        rec = export_group(deformation, feats, subjects, images, labels, affine, GRID, out, opt)
+        assert set(os.listdir(out)) == _expected_files(subjects) and rec["nonfinite"] == {"fwd": 0, "inv": 0}
+        assert rec["options"]["recenter"] == rounds
+        assert rec["svf_integration"] == {"grid": grid, "steps": 7, "checkpoint_steps": 7, "factor": 2}
+        _convention_best(bgr, processed, out, tmp_path, name)
+        runs[name] = (rec, _template_eval(bgr, processed, out, tmp_path, name))
+    (r0, e0), (r2, e2), (rf, ef) = runs["default"], runs["rc2"], runs["rc2_fine"]
+    for name, (rec, ev) in runs.items():
+        rc = rec["recenter"]
+        print("\n%s: evaluator centrality mean %.4g / max %.4g mm, inv_err fwd %.4g / inv %.4g mm; recenter %s"
+              % (name, ev["centrality"], ev["centrality_max"], ev["inv_fwd"], ev["inv_inv"],
+                 {k: rc[k] for k in ("rounds", "centrality_by_round", "centrality_written") if k in rc}))
+    assert r0["recenter"] == {"rounds": 0}
+    assert e0["centrality"] > 0.02
+    for rec, ev in ((r2, e2), (rf, ef)):
+        rc = rec["recenter"]
+        assert rc["status"] == "ok" and rc["rounds"] == 2 and len(rc["centrality_by_round"]) == 3
+        assert ev["centrality"] <= 2e-3 and ev["centrality"] <= 0.05 * e0["centrality"]
+        assert abs(rc["centrality_written"]["max_all_mm"] - rc["centrality_by_round"][-1]["max_all_mm"]) <= 1e-4
+        assert abs(rc["centrality_written"]["mean_mm"] - ev["centrality"]) <= 1e-4
+        assert set(rc["timing_s"]) == {"plan_s", "apply_s"} and rc["integration_steps"] == 7
+        per = rec["inverse"]["per_subject"]
+        assert all("pre_recenter_residual_mean_mm" in p and "pre_recenter_residual_max_mm" in p for p in per)
+    assert e2["inv_fwd"] <= e0["inv_fwd"] + 0.01 and e2["inv_inv"] <= e0["inv_inv"] + 0.01
+    # Round 0 is the default run's centrality, on the (slightly different) mask of the written images.
+    assert r2["recenter"]["centrality_by_round"][0]["mean_mm"] == pytest.approx(e0["centrality"], rel=0.05)
+    assert ef["inv_inv"] <= 0.6 * e2["inv_inv"]
+
+
+def test_export_svf_residual_recenter_fine(processed, tmp_path):
+    bgr = _bgr()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    deformation, feats = _svf_group_residual(images)
+    deformation.set_integration("fine")
+    out = str(tmp_path / "res")
+    opt = ExportOptions(point_chunk=9000, subject_chunk=3, device="cpu", recenter=2)
+    rec = export_group(deformation, feats, subjects, images, labels, affine, GRID, out, opt)
+    assert set(os.listdir(out)) == _expected_files(subjects) and rec["recenter"]["status"] == "ok"
+    per = rec["inverse"]["per_subject"]
+    assert all(p["residual_inverse_iters"] >= 1 and "pre_recenter_residual_mean_mm" in p for p in per)
+    ev = _template_eval(bgr, processed, out, tmp_path, "res")
+    print("\nresidual + fine + recenter 2: evaluator centrality %.4g mm, inv_err fwd %.4g / inv %.4g mm"
+          % (ev["centrality"], ev["inv_fwd"], ev["inv_inv"]))
+    assert ev["centrality"] <= 2e-3
+
+
+def test_predict_cli_recenter_flags(processed, tmp_path):
+    ck = str(tmp_path / "svf.pt")
+    _small_svf_checkpoint(ck, SHAPE)
+    base = ["--checkpoint", ck, "--processed-dir", processed, "--device", "cpu", "--store-device", "cpu",
+            "--encoder-chunk", "3", "--point-chunk", "20000", "--subject-chunk", "3"]
+    subjects = find_subjects(processed)
+    out = str(tmp_path / "rc_fine")
+    res = _predict(base + ["--out", out, "--recenter", "2", "--svf-integration-grid", "fine",
+                           "--svf-integration-steps", "8"])
+    _ok(res, "predict --recenter 2 fine")
+    assert set(os.listdir(out)) == _expected_files(subjects)
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    assert done["recenter"]["status"] == "ok" and done["options"]["recenter"] == 2
+    assert done["svf_integration"] == {"grid": "fine", "steps": 8, "checkpoint_steps": 7, "factor": 2}
+    # Default vs the explicit default flags: identical files.
+    outs = {}
+    for name, extra in (("dflt", []), ("explicit", ["--recenter", "0", "--svf-integration-grid", "coarse"])):
+        outs[name] = str(tmp_path / name)
+        _ok(_predict(base + ["--out", outs[name]] + extra), "predict " + name)
+    a, b = _niftis(outs["dflt"]), _niftis(outs["explicit"])
+    assert set(a) == set(b) and len(a) == 4 * N + 2
+    assert all(np.array_equal(a[k], b[k]) for k in a)
+    for name in outs:
+        with open(os.path.join(outs[name], "predict.json")) as f:
+            done = json.load(f)
+        assert done["recenter"] == {"rounds": 0} and done["options"]["recenter"] == 0
+        assert done["svf_integration"] == {"grid": "coarse", "steps": 7, "checkpoint_steps": 7, "factor": 2}
+    # Negative values exit 2 before any work.
+    for bad in (["--recenter", "-1"], ["--svf-integration-steps", "-1"]):
+        res = _predict(base + ["--out", str(tmp_path / "bad")] + bad)
+        assert res.returncode == 2, res.stderr[-2000:]
+        assert not os.path.exists(str(tmp_path / "bad"))
+
+
+def test_predict_cli_recenter_centered_disp(processed, tmp_path):
+    bgr = _bgr()
+    ck = str(tmp_path / "cd.pt")
+    _small_checkpoint(ck, SHAPE)
+    base = ["--checkpoint", ck, "--processed-dir", processed, "--device", "cpu", "--store-device", "cpu",
+            "--encoder-chunk", "3", "--point-chunk", "20000", "--subject-chunk", "3"]
+    outs = {}
+    for name, extra in (("dflt", []), ("fine", ["--svf-integration-grid", "fine"]), ("rc1", ["--recenter", "1"])):
+        outs[name] = str(tmp_path / name)
+        res = _predict(base + ["--out", outs[name]] + extra)
+        _ok(res, "predict " + name)
+        if name == "fine":
+            assert "ignored" in res.stderr and "WARNING" in res.stderr, res.stderr[-2000:]
+    a, b = _niftis(outs["dflt"]), _niftis(outs["fine"])
+    assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
+    with open(os.path.join(outs["fine"], "predict.json")) as f:
+        assert json.load(f)["svf_integration"] is None
+    with open(os.path.join(outs["rc1"], "predict.json")) as f:
+        assert json.load(f)["recenter"]["status"] == "ok"
+    ev = _template_eval(bgr, processed, outs["rc1"], tmp_path, "cd_rc1")
+    assert ev["centrality"] < 1e-3

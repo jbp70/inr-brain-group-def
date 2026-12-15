@@ -7,13 +7,19 @@
 2. feats = model.encode(images, chunk=--encoder-chunk, store_device=--store-device) (exact
    streaming over the whole group);
 3. fwd = fields.dense_maps(..., with_parts=True) over chunks of template voxel centers, kept in
-   host RAM (plus the dense residual r for svf_coarse);
+   host RAM (plus the dense residual r for svf_coarse); for svf_coarse,
+   --svf-integration-grid / --svf-integration-steps choose where and with how many squarings the
+   velocities are integrated (default: the coarse grid and the checkpoint's steps, as trained);
+   with --recenter K > 0 the group mean m_0 of fwd and K re-centring rounds give one common
+   psi = exp(-w) (`recenter`);
 4. per subject on the device: inverse (DeformationModel.invert: the fixed point of the full field
-   for centered_disp, (id + r)^-1 o exp(-v_i) for svf_coarse), moved image (trilinear) and
-   moved labels (nearest, int32) by the evaluator's warp rules; atlas = mean of the moved images
+   for centered_disp, (id + r)^-1 o exp(-v_i) for svf_coarse); with --recenter the written pair is
+   fwd' = T_i o psi, inv' = psi^-1 o T_i^-1; moved image (trilinear) and moved labels (nearest,
+   int32) of the written fwd by the evaluator's warp rules; atlas = mean of the moved images
    (float64 sum), atlas_seg = majority vote of the moved labels (ties to the smaller label);
 5. files <out>/<subject_dir>_{fwd,inv,moved,moved_seg}.nii.gz, atlas.nii.gz, atlas_seg.nii.gz
-   (subject affine, atomic writes) and predict.json last (the done marker). A rerun with an
+   (subject affine, atomic writes) and predict.json last (the done marker; ``recenter`` and
+   ``svf_integration`` record the settings and the centrality before / after). A rerun with an
    existing predict.json exits 0 without work unless --overwrite.
 
 Fields are [X, Y, Z, 3] float32 displacements in mm, convention
@@ -34,6 +40,7 @@ import torch
 
 from . import compat
 from . import fields as FL
+from . import recenter as RC
 from .coords import Grid
 from .dataio import find_subjects
 from .model import ModelConfig, build_model
@@ -56,6 +63,7 @@ class ExportOptions:
     inverse_tol: float = 1e-4
     device: str = "cuda"
     vote_slab: int = 8          # x-slices per majority-vote slab on the device
+    recenter: int = 0           # post-hoc group re-centring rounds (0 = off)
 
 
 class GridError(ValueError):
@@ -142,6 +150,29 @@ def _nonfinite(t):
     return int((~torch.isfinite(t)).sum())
 
 
+def _plan_recenter(deformation, fwd, grid, device, rounds):
+    """(plan or None, partial ``recenter`` record) for ``rounds`` >= 1 re-centring rounds of the
+    dense forward fields fwd [N, X, Y, Z, 3] (host); None (and status skipped_nonfinite) if the
+    group mean is not finite."""
+    t = time.time()
+    m0 = RC.group_mean(fwd, device)
+    if not bool(torch.isfinite(m0).all()):
+        log.warning("re-centring skipped: the group mean of the forward fields is not finite")
+        return None, {"rounds": rounds, "status": "skipped_nonfinite"}
+    if getattr(deformation, "exact_center", False):
+        log.info("deformation %s is centred exactly: re-centring only resamples the fields",
+                 getattr(deformation, "name", None))
+    plan = RC.plan_recentering(m0.float(), grid, rounds)
+    del m0
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    cen = [RC.centrality(m) for m in plan.means]
+    log.info("re-centring %d rounds: centrality (all voxels) mean %.4g / max %.4g mm before, predicted %.4g / %.4g mm "
+             "after (%.1f s)", rounds, cen[0]["mean_mm"], cen[0]["max_mm"], cen[-1]["mean_mm"], cen[-1]["max_mm"],
+             time.time() - t)
+    return plan, {"rounds": rounds, "plan_s": time.time() - t}
+
+
 def export_group(deformation, feats, subjects, images, labels, affine, grid, out, options=None, meta=None):
     """Dense fields, inverses, moved images / labels and the group atlas of one group, written to
     ``out`` in the MultiMorph layout; predict.json (``meta`` + export record) is written last.
@@ -176,7 +207,13 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     timing["dense_maps_s"] = time.time() - t0
     log.info("dense maps of %d subjects on %s: %.1f s", n, grid.shape, timing["dense_maps_s"])
 
-    t_inv = t_warp = t_write = 0.0
+    rc, rc_rec = None, {"rounds": 0}
+    if int(opt.recenter) > 0:
+        rc, rc_rec = _plan_recenter(deformation, fwd, grid, device, int(opt.recenter))
+        if rc is not None:
+            written_sum = torch.zeros(grid.shape + (3,), dtype=torch.float64, device=device)
+            count = torch.zeros(grid.shape, dtype=torch.int32, device=device)
+    t_inv = t_warp = t_write = t_rc = 0.0
     atlas_sum = torch.zeros(grid.shape, dtype=torch.float64, device=device)
     moved_seg_all = torch.empty(labels.shape, dtype=torch.int32)
     per_subject = []
@@ -192,10 +229,23 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t_inv += time.time() - t
+        if rc is not None:  # written pair fwd' = T_i o psi, inv' = psi^-1 o T_i^-1 (from the original pair)
+            t = time.time()
+            f = RC.compose_mm(rc.p_mm, f, grid)
+            inv = RC.compose_mm(inv, rc.q_mm, grid)
+            st = dict(st, pre_recenter_residual_mean_mm=st["residual_mean_mm"],
+                      pre_recenter_residual_max_mm=st["residual_max_mm"])
+            st.update(RC.pair_residual_stats(f, inv, grid, mask=img > 0))
+            written_sum += f.double()
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            t_rc += time.time() - t
         t = time.time()
         moved = FL.warp_linear(img[None], f[None], grid)[0]
         moved_seg = FL.warp_nearest(lab[None], f[None], grid)[0]
         atlas_sum += moved.double()
+        if rc is not None:
+            count += (moved > 0).int()
         moved_seg_all[i] = moved_seg.cpu()
         t_warp += time.time() - t
         nf = {"fwd": _nonfinite(f), "inv": _nonfinite(inv)}
@@ -203,7 +253,7 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         nonfinite["inv"] += nf["inv"]
         t = time.time()
         stem = os.path.join(out, s["dir"])
-        write_nifti(stem + "_fwd.nii.gz", fwd[i].numpy(), affine)
+        write_nifti(stem + "_fwd.nii.gz", fwd[i].numpy() if rc is None else f.cpu().numpy(), affine)
         write_nifti(stem + "_inv.nii.gz", inv.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved.nii.gz", moved.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved_seg.nii.gz", moved_seg_all[i].numpy(), affine)
@@ -214,6 +264,17 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                  st["max_step"], st["residual_mean_mm"], st["residual_max_mm"])
         del f, img, lab, inv, moved, moved_seg
     timing.update(inverse_s=t_inv, warp_s=t_warp)
+    if rc is not None:
+        amask = 2 * count >= n      # the evaluator's atlas mask: >= 50 % of the moved images > 0
+        by_round = [RC.centrality(m, amask) for m in rc.means]
+        written = RC.centrality(written_sum / n, amask)
+        rc_rec = {"rounds": rc_rec["rounds"], "status": "ok", "method": RC.METHOD,
+                  "integration_steps": RC.RECENTER_STEPS, "centrality_by_round": by_round,
+                  "centrality_written": written, "atlas_mask_voxels": int(amask.sum()),
+                  "max_abs_w_mm": rc.max_abs_w_mm, "timing_s": {"plan_s": rc_rec["plan_s"], "apply_s": t_rc}}
+        log.info("re-centred fields: centrality (atlas mask) mean %.4g / max %.4g mm (before %.4g / %.4g mm)",
+                 written["mean_mm"], written["max_mm"], by_round[0]["mean_mm"], by_round[0]["max_mm"])
+        del written_sum, count, amask, rc
     t = time.time()
     atlas = (atlas_sum / n).float().cpu().numpy()
     del atlas_sum
@@ -241,6 +302,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                   spacing=list(grid.spacing), options=asdict(opt), device=str(device),
                   timing_s=dict(record.get("timing_s", {}), **timing), gpu_peak=mem,
                   inverse={"per_subject": per_subject, "summary": summary}, nonfinite=nonfinite,
+                  recenter=rc_rec,
+                  svf_integration=deformation.integration_info() if hasattr(deformation, "integration_info") else None,
                   git_sha=git_sha(), torch=torch.__version__)
     _write_json(record, done)
     return record
@@ -263,11 +326,23 @@ def build_parser():
     a("--inverse-tol", type=float, default=1e-4, help="fixed-point stop: max update in voxels")
     a("--device", default="cuda")
     a("--overwrite", action="store_true", help="recompute even if <out>/predict.json exists")
+    a("--recenter", type=int, default=0,
+      help="rounds of post-hoc group re-centring: fwd' = T_i o psi, inv' = psi^-1 o T_i^-1 (0 = off)")
+    a("--svf-integration-grid", choices=("coarse", "fine"), default="coarse",
+      help="svf_coarse: integrate the velocities on the velocity grid (coarse, as trained) or upsampled to the "
+           "template grid (fine)")
+    a("--svf-integration-steps", type=int, default=None,
+      help="svf_coarse: scaling-and-squaring steps at inference (default: the checkpoint's svf_steps)")
     return p
 
 
 def run(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.recenter < 0:
+        parser.error("--recenter must be >= 0, got %d" % args.recenter)
+    if args.svf_integration_steps is not None and args.svf_integration_steps < 0:
+        parser.error("--svf-integration-steps must be >= 0, got %d" % args.svf_integration_steps)
     out = os.path.abspath(args.out)
     if os.path.isfile(os.path.join(out, DONE_NAME)) and not args.overwrite:
         log.info("%s exists: nothing to do (use --overwrite to recompute)", os.path.join(out, DONE_NAME))
@@ -291,6 +366,13 @@ def run(argv=None):
     model.load_state_dict(ck["model"])
     step = ck.get("step")
     del ck
+    if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None:
+        if hasattr(model.deformation, "set_integration"):
+            model.deformation.set_integration(args.svf_integration_grid, args.svf_integration_steps)
+            log.info("svf integration at inference: %s", model.deformation.integration_info())
+        else:
+            log.warning("--svf-integration-grid / --svf-integration-steps ignored: deformation %s has no svf "
+                        "integration", cfg.deformation)
     try:
         subjects = find_subjects(args.processed_dir, args.label_name, args.subjects_file)
         images, labels, affine = load_group(subjects, cfg.grid_shape, cfg.spacing)
@@ -320,7 +402,8 @@ def run(argv=None):
     log.info("encoded %d subjects: %.1f s", len(subjects), timing["encode_s"])
 
     opt = ExportOptions(point_chunk=args.point_chunk, subject_chunk=args.subject_chunk,
-                        inverse_iters=args.inverse_iters, inverse_tol=args.inverse_tol, device=str(device))
+                        inverse_iters=args.inverse_iters, inverse_tol=args.inverse_tol, device=str(device),
+                        recenter=args.recenter)
     meta = {"checkpoint": os.path.abspath(args.checkpoint), "checkpoint_step": step,
             "model_config": cfg.to_dict(), "processed_dir": os.path.abspath(args.processed_dir),
             "label_name": args.label_name, "subjects_file": args.subjects_file, "encoder_chunk": args.encoder_chunk,
