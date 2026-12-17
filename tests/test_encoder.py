@@ -6,7 +6,7 @@ import torch
 import torch.nn as nn
 
 from inrgroup.coords import coarse_shape
-from inrgroup.encoder import GroupFeatures, GroupUNet
+from inrgroup.encoder import FULLRES_WIDTH, GroupFeatures, GroupUNet
 from inrgroup.model import ModelConfig, build_model
 
 ODD = (21, 26, 19)
@@ -267,3 +267,80 @@ def test_group_features_velocity_to_and_cache(device):
     assert old.to(dtype=torch.float64).velocity is None
     with pytest.raises(ValueError):
         GroupFeatures([], [], ()).n_subjects
+
+
+# ------------------------------------------------------------------ 1 mm velocity head (factor 1)
+EVEN = (24, 28, 24)
+
+
+def _vel_head_keys(prefix=""):
+    return [prefix + k for k in ("vel_head.norm.weight", "vel_head.norm.bias", "vel_head.conv.weight",
+                                 "vel_head.conv.bias")]
+
+
+@pytest.mark.parametrize("shape", [EVEN, ODD], ids=["even", "odd"])
+@pytest.mark.parametrize("scales", [(2, 4, 8), ()])
+def test_velocity_factor_1_shape_and_zero_init(device, shape, scales):
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=1, **dict(SMALL, feature_scales=scales)).to(device)
+    assert enc.vel_level == 0 and enc.min_level == 0 and enc.velocity_factor == 1
+    assert enc.full_stem.in_channels == 1 and enc.full_stem.out_channels == FULLRES_WIDTH
+    assert enc.full_stem.stride == (1, 1, 1) and torch.equal(enc.full_stem.bias, torch.zeros_like(enc.full_stem.bias))
+    assert enc.vel_head.conv.in_channels == SMALL["enc_widths"][0] + FULLRES_WIDTH
+    assert enc.vel_head.conv.out_channels == 3 and not enc.vel_head.group
+    assert all(not isinstance(d, nn.Identity) for d in enc.dec)
+    for train in (False, True):   # eval and the (uncheckpointed) training forward
+        enc.train(train)
+        feats = enc(_images(3, shape).to(device))
+        assert tuple(feats.velocity.shape) == (3, 3) + tuple(shape) and feats.velocity_factor == 1
+        assert torch.equal(feats.velocity, torch.zeros_like(feats.velocity))
+    if scales:
+        _check_shapes(feats, 3, shape, scales, SMALL["feature_dim"])
+
+
+def test_velocity_factor_1_parameters_and_keys():
+    # Default widths (enc_widths[0] = 16): full_stem Conv3d(1, 8, 3) = 224, vel_head Block(24, 3, 3) =
+    # norm 48 + conv 1,947 -> 2,219 parameters.
+    f1 = GroupUNet(velocity_factor=1, feature_scales=())
+    f2 = GroupUNet(velocity_factor=2, feature_scales=())
+    head = sum(p.numel() for n, p in f1.named_parameters() if n.startswith(("full_stem.", "vel_head.")))
+    assert head == 2219
+    shared = [k for k in f2.state_dict() if not k.startswith("vel_head.")]
+    assert list(f1.state_dict().keys()) == shared + ["full_stem.weight", "full_stem.bias"] + _vel_head_keys()
+    # Factors >= 2 build exactly the pre-factor-1 modules: no full_stem, today's keys.
+    for factor in (2, 4):
+        enc = GroupUNet(velocity_factor=factor, **SMALL)
+        assert not hasattr(enc, "full_stem")
+        assert list(enc.state_dict().keys()) == SMALL_KEYS_413B34E + _vel_head_keys()
+    # fullres_chunk is a runtime knob: same keys, validated.
+    assert list(GroupUNet(velocity_factor=1, fullres_chunk=1, **SMALL).state_dict()) == \
+        list(GroupUNet(velocity_factor=1, **SMALL).state_dict())
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            GroupUNet(velocity_factor=1, fullres_chunk=bad, **SMALL)
+
+
+@pytest.mark.parametrize("scales", [(2, 4, 8), ()])
+def test_velocity_factor_1_chunked_equals_unchunked(device, scales):
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=1, **dict(SMALL, feature_scales=scales)).to(device).eval()
+    _perturb_vel_head(enc)
+    images = _images(5, ODD).to(device)
+    # Batch-independent native conv on CPU, cuDNN as is (see test_streaming_equals_unchunked).
+    with torch.no_grad(), _mkldnn(device.type != "cpu"):
+        ref = enc(images)
+        out = {c: enc(images, chunk=c) for c in (1, 2)}
+        stored = enc(images.cpu(), chunk=2, store_device="cpu")
+    assert ref.velocity.abs().max().item() > 1e-3
+    grid_tol = 1e-5 if device.type == "cpu" else 5e-5   # feature grids: the existing streaming bound
+    for c, f in out.items():
+        assert _max_vel_diff(f, ref) <= 1e-5, c
+        if scales:
+            assert _max_diff(f, ref) <= grid_tol
+    assert stored.velocity.device.type == "cpu" and _max_vel_diff(stored, ref) <= 1e-5
+    assert tuple(stored.velocity.shape) == (5, 3) + ODD
+    enc = enc.double()   # float64 with the default backends: exact up to rounding
+    with torch.no_grad():
+        ref = enc(images.double())
+        for c in (1, 2):
+            assert _max_vel_diff(enc(images.double(), chunk=c), ref) <= 1e-10, c

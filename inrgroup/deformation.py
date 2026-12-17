@@ -33,6 +33,7 @@ from typing import Optional, Tuple
 import torch
 import torch.nn as nn
 
+from . import compat
 from . import fields as FL
 from . import svf as SVF
 from .coords import Grid, coarse_shape, mm_to_norm, sample_features, sample_features_points, voxel_center_points
@@ -130,6 +131,11 @@ class SVFCoarse(DeformationModel):
     m(x) = (1/N) sum_j f_j(psi_j(x)). Integration is checkpointed per squaring in training with
     grad (exact recomputation).
 
+    ``factor`` 1 is the 1 mm velocity head (the velocity grid is the template grid); in training
+    with grad its integration additionally runs per subject chunk of ``fullres_chunk``, each chunk
+    one outer checkpoint around the per-squaring checkpoints. ``fullres_chunk`` is a runtime
+    attribute (not part of the config or the state_dict) and unused for factors >= 2.
+
     Inference-only integration settings (`set_integration`; attributes, not part of the config or
     the state_dict): ``integration_grid`` "coarse" (default, the velocity grid) or "fine" (the
     centred velocity v_i - vbar is upsampled to the template grid with the `sample_features` rule
@@ -141,10 +147,13 @@ class SVFCoarse(DeformationModel):
     exact_center = False
     has_coarse = True
 
-    def __init__(self, decoder, grid, factor=2, steps=7, residual=True):
+    def __init__(self, decoder, grid, factor=2, steps=7, residual=True, fullres_chunk=4):
         super().__init__()
         if residual and decoder is None:
             raise ValueError("svf_coarse with a residual needs a point decoder")
+        if int(fullres_chunk) < 1:
+            raise ValueError("fullres_chunk must be >= 1, got {}".format(fullres_chunk))
+        self.fullres_chunk = int(fullres_chunk)
         self.decoder = decoder if residual else None
         self.grid = grid
         self.factor = int(factor)
@@ -228,6 +237,10 @@ class SVFCoarse(DeformationModel):
             feats.cache[key] = SVF.velocity_mean(v)
         return feats.cache[key]
 
+    def _integrate_ckpt(self, v):
+        """Per-squaring checkpointed integration of one subject chunk (factor 1 training)."""
+        return SVF.integrate_svf(v, self.coarse_spacing, self._int_steps(), checkpoint=True)
+
     def coarse(self, feats, device, subject_chunk=None):
         """Centred, integrated coarse displacements u [N, 3, X', Y', Z'] (mm, float32 or float64)
         on ``device``, integrated in subject chunks of ``subject_chunk`` (all N if None) and cached
@@ -253,7 +266,14 @@ class SVFCoarse(DeformationModel):
             raise ValueError("subject_chunk must be >= 1, got {}".format(subject_chunk))
         ckpt = self.training and torch.is_grad_enabled()
         vb = vbar.to(device)
-        if self.integration_grid == "coarse":
+        if self.factor == 1 and self.integration_grid == "coarse" and ckpt:
+            # 1 mm velocity in training: one outer checkpoint per subject chunk of fullres_chunk
+            # around the per-squaring checkpointed integration (cascade design 6.2).
+            c = self.fullres_chunk
+            us = [compat.checkpoint(self._integrate_ckpt, self._scaled(v[s:s + c].to(device) - vb))
+                  for s in range(0, n, c)]
+            u = us[0] if len(us) == 1 else torch.cat(us, dim=0)
+        elif self.integration_grid == "coarse":
             us = [SVF.integrate_svf(self._scaled(v[s:s + step].to(device) - vb), self.coarse_spacing,
                                     self._int_steps(), checkpoint=ckpt) for s in range(0, n, step)]
             u = us[0] if len(us) == 1 else torch.cat(us, dim=0)

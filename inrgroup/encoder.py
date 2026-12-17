@@ -17,6 +17,12 @@ norm -> act -> conv block on the decoder output of the level with that factor gi
 stationary velocity (mm) per subject, `GroupFeatures.velocity`. With a velocity head the feature
 heads may be omitted (``feature_scales=()``), and decoder stages below the lowest level that is
 read are not built. ``velocity_factor`` 0 builds exactly the original modules.
+
+1 mm velocity head (``velocity_factor`` 1, cascade design 6.1): the stem has stride 2, so a 1 mm
+image stem ``full_stem`` (Conv3d(in_ch, FULLRES_WIDTH, 3)) is added and the zero-initialised head
+reads concat(trilinear upsample of the 2 mm decoder output to the image size, full_stem(images)).
+In training with grad and ``ckpt`` the head runs per subject chunk of ``fullres_chunk``, each
+chunk one checkpoint; the streaming path runs it per encoder chunk.
 """
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
@@ -29,6 +35,7 @@ from . import compat
 
 GROUP_BLOCKS = ("decoder", "all", "none")
 NORMS = ("instance", "none")
+FULLRES_WIDTH = 8  # channels of the 1 mm image stem of the velocity_factor 1 head
 
 
 class Block(nn.Module):
@@ -119,12 +126,14 @@ class GroupUNet(nn.Module):
       feature_dim: channels per feature head.
       ckpt: gradient checkpointing per block (whole-group path, training with grad only).
       velocity_factor: 0 = no velocity head; otherwise the factor 2^(l+1) of the level whose
-        decoder output feeds the zero-initialised velocity head (3 channels, mm).
+        decoder output feeds the zero-initialised velocity head (3 channels, mm); 1 = the 1 mm head
+        on the upsampled 2 mm decoder output and a 1 mm image stem (module docstring).
+      fullres_chunk: subject chunk of the checkpointed 1 mm head (velocity_factor 1 only).
     """
 
     def __init__(self, in_ch=1, enc_widths=(16, 32, 64, 96, 128), group_blocks="decoder",
                  norm="instance", feature_scales=(2, 4, 8), feature_dim=32, ckpt=False, slope=0.2,
-                 velocity_factor=0):
+                 velocity_factor=0, fullres_chunk=4):
         super().__init__()
         if group_blocks not in GROUP_BLOCKS:
             raise ValueError("group_blocks must be one of {}, got {!r}".format(GROUP_BLOCKS, group_blocks))
@@ -134,8 +143,11 @@ class GroupUNet(nn.Module):
             raise ValueError("enc_widths must not be empty")
         level_of = {2 ** (l + 1): l for l in range(n_levels)}
         vf = int(velocity_factor)
-        if vf != 0 and vf not in level_of:
-            raise ValueError("velocity_factor {} must be 0 or in {}".format(vf, sorted(level_of)))
+        if vf not in (0, 1) and vf not in level_of:
+            raise ValueError("velocity_factor {} must be 0, 1 or in {}".format(vf, sorted(level_of)))
+        if int(fullres_chunk) < 1:
+            raise ValueError("fullres_chunk must be >= 1, got {}".format(fullres_chunk))
+        self.fullres_chunk = int(fullres_chunk)
         bad = [s for s in feature_scales if int(s) not in level_of]
         if bad or (not feature_scales and vf == 0):
             raise ValueError("feature_scales {} must be in {} and non-empty unless a velocity head is "
@@ -145,7 +157,8 @@ class GroupUNet(nn.Module):
         self.head_levels = tuple(level_of[s] for s in self.feature_scales)
         self.ckpt = bool(ckpt)
         self.velocity_factor = vf
-        self.vel_level = level_of[vf] if vf else None
+        # The 1 mm head (vf 1) reads the 2 mm decoder output outs[0].
+        self.vel_level = (0 if vf == 1 else level_of[vf]) if vf else None
         # Lowest level whose decoder output is read; stages below it are unused. Only pruned with a
         # velocity head, so velocity_factor 0 keeps the original modules (and checkpoint keys).
         self.min_level = min(self.head_levels + (self.vel_level,)) if vf else 0
@@ -167,7 +180,14 @@ class GroupUNet(nn.Module):
         self.dec = nn.ModuleList([block(w[l + 1] + w[l], w[l], group=g_dec) if l >= self.min_level
                                   else nn.Identity() for l in range(n_levels - 1)])
         self.heads = nn.ModuleList([block(w[l], feature_dim, kernel=1) for l in self.head_levels])
-        if vf:
+        if vf == 1:
+            self.full_stem = nn.Conv3d(in_ch, FULLRES_WIDTH, 3, padding=1)
+            nn.init.kaiming_normal_(self.full_stem.weight, a=slope, nonlinearity="leaky_relu")
+            nn.init.zeros_(self.full_stem.bias)
+            self.vel_head = block(w[0] + FULLRES_WIDTH, 3, kernel=3)
+            nn.init.zeros_(self.vel_head.conv.weight)  # identity deformation at initialisation
+            nn.init.zeros_(self.vel_head.conv.bias)
+        elif vf:
             self.vel_head = block(w[self.vel_level], 3, kernel=3)
             nn.init.zeros_(self.vel_head.conv.weight)  # identity deformation at initialisation
             nn.init.zeros_(self.vel_head.conv.bias)
@@ -184,6 +204,21 @@ class GroupUNet(nn.Module):
         if self.ckpt and self.training and torch.is_grad_enabled():
             return compat.checkpoint(fn, *args)
         return fn(*args)
+
+    def _vel_fullres(self, out0, images):
+        """1 mm velocity head: concat(upsampled 2 mm decoder output, full_stem(images)) -> vel_head."""
+        up = F.interpolate(out0, size=images.shape[2:], mode="trilinear", align_corners=False)
+        return self.vel_head(torch.cat([up, self.full_stem(images)], dim=1))
+
+    def _vel_fullres_group(self, out0, images):
+        """The 1 mm head over the whole group; per subject chunk of ``fullres_chunk``, each chunk
+        one checkpoint, in training with grad and ``ckpt``."""
+        if not (self.ckpt and self.training and torch.is_grad_enabled()):
+            return self._vel_fullres(out0, images)
+        n = int(images.shape[0])
+        c = self.fullres_chunk
+        return torch.cat([compat.checkpoint(self._vel_fullres, out0[s:s + c], images[s:s + c])
+                          for s in range(0, n, c)], dim=0)
 
     def forward(self, images, chunk=None, store_device=None):
         """images [N, in_ch, X, Y, Z] -> GroupFeatures.
@@ -208,7 +243,10 @@ class GroupUNet(nn.Module):
             h = self._call(lambda a, b, blk=self.dec[l]: blk(self._up_cat(a, b)), h, skips[l])
             outs[l] = h
         grids = [self._call(head, outs[l]) for head, l in zip(self.heads, self.head_levels)]
-        vel = self._call(self.vel_head, outs[self.vel_level]) if self.velocity_factor else None
+        if self.velocity_factor == 1:
+            vel = self._vel_fullres_group(outs[0], images)
+        else:
+            vel = self._call(self.vel_head, outs[self.vel_level]) if self.velocity_factor else None
         return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
                              velocity=vel, velocity_factor=self.velocity_factor)
 
@@ -253,7 +291,10 @@ class GroupUNet(nn.Module):
         grids = [torch.cat(run(head, from_list(outs[l])), dim=0)
                  for head, l in zip(self.heads, self.head_levels)]
         vel = None
-        if self.velocity_factor:
+        if self.velocity_factor == 1:
+            vel = torch.cat([self._vel_fullres(outs[0][i].to(dev), images[s:e].to(dev)).to(store)
+                             for i, (s, e) in enumerate(bounds)], dim=0)
+        elif self.velocity_factor:
             vel = torch.cat(run(self.vel_head, from_list(outs[self.vel_level])), dim=0)
         return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
                              velocity=vel, velocity_factor=self.velocity_factor)

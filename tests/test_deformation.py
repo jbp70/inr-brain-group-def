@@ -728,3 +728,97 @@ def test_svf_integration_cache_per_setting(device, monkeypatch):
         assert len(count) == 3                 # back to the default: its entry is still cached
     dev = x.device
     assert ("u", "fine", 7, dev, False) in feats.cache and ("u", dev, False) in feats.cache
+
+
+# ------------------------------------------------------------------ svf_coarse factor 1 (1 mm velocity head)
+def test_svf_factor_1_config_and_build():
+    cfg = _cfg(deformation="svf_coarse", svf_factor=1, svf_residual=False)
+    cfg.validate()
+    assert ModelConfig.from_dict(json.loads(json.dumps(cfg.to_dict()))) == cfg
+    for bad in (3, True, 1.0):
+        with pytest.raises(ValueError, match="svf_factor"):
+            _cfg(deformation="svf_coarse", svf_factor=bad).validate()
+    model = build_model(cfg, fullres_chunk=2)
+    d = model.deformation
+    assert d.factor == 1 and d.coarse_grid_shape == ODD and d.coarse_spacing == (1.0, 1.0, 1.0)
+    assert d.fullres_chunk == 2 and model.encoder.fullres_chunk == 2 and model.encoder.velocity_factor == 1
+    keys = list(model.state_dict())
+    assert "encoder.full_stem.weight" in keys and not any("fullres" in k for k in keys)
+    assert keys == list(build_model(cfg).state_dict())
+    assert build_model(cfg).deformation.fullres_chunk == 4
+    for bad in (0, -2, 1.5, True):
+        with pytest.raises(ValueError, match="fullres_chunk"):
+            build_model(cfg, fullres_chunk=bad)
+    with pytest.raises(ValueError, match="fullres_chunk"):
+        SVFCoarse(None, Grid(ODD), factor=1, residual=False, fullres_chunk=0)
+    # Factor 2 (and centered_disp) build no 1 mm stem.
+    for kw in (dict(deformation="svf_coarse"), dict(deformation="svf_coarse", svf_residual=False), dict()):
+        assert not any(k.startswith("encoder.full_stem.") for k in build_model(_cfg(**kw)).state_dict())
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_factor_1_zero_init_identity(device, residual):
+    model = build_model(_cfg(deformation="svf_coarse", svf_factor=1, svf_residual=residual),
+                        ckpt_encoder=True, fullres_chunk=2).to(device).train()
+    images, x = _images(3, device), _points(500, device)
+    feats = model.encode(images)            # checkpointed head, chunked integration
+    assert tuple(feats.velocity.shape) == (3, 3) + ODD
+    parts = model.maps_parts(feats, x)
+    assert torch.equal(parts.maps, x.unsqueeze(0).expand(3, -1, -1))
+    assert torch.equal(parts.coarse_disp, torch.zeros_like(parts.coarse_disp))
+    assert tuple(parts.coarse_disp.shape) == (3, 3) + ODD and parts.coarse_spacing == (1.0, 1.0, 1.0)
+    model.eval()
+    with torch.no_grad():
+        fwd = FL.dense_maps(model, model.encode(images))
+    assert torch.equal(fwd, torch.zeros_like(fwd))
+
+
+def test_svf_factor_1_training_chunked_integration(device, monkeypatch):
+    """In training with grad, factor 1 integrates per subject chunk of fullres_chunk inside an
+    outer checkpoint; the values equal the whole-group no-grad integration."""
+    torch.manual_seed(0)
+    model = build_model(_cfg(deformation="svf_coarse", svf_factor=1, svf_residual=False),
+                        fullres_chunk=2).to(device).double()
+    _perturb_svf(model)
+    images = _images(5, device).double()
+    model.eval()
+    with torch.no_grad():
+        ref = model.deformation.coarse(model.encode(images), device)
+    calls = []
+    real = deformation.compat.checkpoint
+
+    def counting(fn, *args):
+        calls.append(getattr(fn, "__name__", ""))
+        return real(fn, *args)
+
+    monkeypatch.setattr(deformation.compat, "checkpoint", counting)
+    model.train()
+    u = model.deformation.coarse(model.encode(images), device)
+    assert calls.count("_integrate_ckpt") == 3 and u.requires_grad
+    assert ref.abs().max().item() > 1e-2
+    assert torch.max(torch.abs(u.detach() - ref)).item() <= 1e-10
+
+
+@pytest.mark.parametrize("residual", [True, False])
+def test_svf_factor_1_fine_equals_coarse(device, residual):
+    """At factor 1 the velocity grid is the template grid, so 'fine' integration (upsampling by
+    sample_features at the voxel centres) equals 'coarse' up to rounding, forward and inverse.
+    float64: in float32 the difference is 1-2 ulp of the mm values (measured <= 1.9e-6 mm fwd,
+    2.4e-7 mm inv), so the 1e-6 bound is checked without float32 rounding."""
+    model = _svf_model(device, residual, factor=1).eval().double()
+    _perturb_svf(model, dec_std=0.2)
+    with torch.no_grad():
+        feats = _smooth_feats(model, model.encode(_images(3, device).double()), amp_vox=1.0)
+    fwd_c, reg_c = _dense_reg(model, feats)
+    inv_c = _inverses(model, feats, fwd_c, reg_c)
+    model.deformation.set_integration("fine")
+    feats.cache.clear()
+    fwd_f, reg_f = _dense_reg(model, feats)
+    inv_f = _inverses(model, feats, fwd_f, reg_f)
+    assert fwd_c.abs().max().item() > 0.5
+    d_fwd = torch.max(torch.abs(fwd_f - fwd_c)).item()
+    d_inv = max(torch.max(torch.abs(a[0] - b[0])).item() for a, b in zip(inv_f, inv_c))
+    print("\nfactor 1 fine vs coarse %s residual=%s: fwd %.2e, inv %.2e mm" % (device.type, residual, d_fwd, d_inv))
+    assert d_fwd <= 1e-6 and d_inv <= 1e-6
+    if residual:
+        assert torch.max(torch.abs(reg_f - reg_c)).item() <= 1e-6

@@ -230,11 +230,11 @@ def test_amp_train_step_svf_coarse_all_parameters(residual):
     assert model.encoder.vel_head.conv.weight.grad.abs().sum() > 0
 
 
-def _svf_trainer(residual, device, ckpt_encoder):
+def _svf_trainer(residual, device, ckpt_encoder, factor=2, **kw):
     """A float64 svf_coarse Trainer with identical weights for every checkpointing option."""
     compat.seed_all(0)
-    model = build_model(ModelConfig(grid_shape=SHAPE, deformation="svf_coarse", svf_residual=residual, **MODEL),
-                        ckpt_encoder=ckpt_encoder)
+    model = build_model(ModelConfig(grid_shape=SHAPE, deformation="svf_coarse", svf_residual=residual,
+                                    svf_factor=factor, **MODEL), ckpt_encoder=ckpt_encoder, **kw)
     g = torch.Generator().manual_seed(1)
     with torch.no_grad():
         mods = [model.encoder.vel_head.conv] + ([model.deformation.decoder.out] if residual else [])
@@ -288,6 +288,53 @@ def test_svf_checkpointing_keeps_train_step_gradients(device, residual, monkeypa
     for key in ("total", "loss_smooth_coarse"):
         assert abs(out[key] - out_ref[key]) <= 1e-11 * max(1.0, abs(out_ref[key])), key
     assert worst <= GRAD_TOL[torch.float64], worst
+
+
+@pytest.mark.parametrize("residual", [True, False], ids=["res", "nores"])
+def test_svf_factor_1_chunk_checkpointing_keeps_train_step_gradients(device, residual, monkeypatch):
+    """Factor 1 (1 mm velocity head): with --ckpt-encoder and fullres_chunk 1 the head and the
+    integration run per subject, each one checkpoint (the integration around the per-squaring
+    checkpoints). A float64 Trainer.train_step must give the same loss and gradients of every
+    parameter as the unchunked, uncheckpointed step (encoder without checkpointing, fullres_chunk
+    = N, every compat.checkpoint replaced by a direct call)."""
+    images, labels = _group(torch.float64)
+    plain = _svf_trainer(residual, device, ckpt_encoder=False, factor=1, fullres_chunk=N)
+    ck = _svf_trainer(residual, device, ckpt_encoder=True, factor=1, fullres_chunk=1)
+    assert "encoder.full_stem.weight" in plain.model.state_dict()
+    for k, v in plain.model.state_dict().items():   # before any optimizer step
+        assert torch.equal(v, ck.model.state_dict()[k]), k
+    real = compat.checkpoint
+    monkeypatch.setattr(compat, "checkpoint", lambda fn, *args: fn(*args))
+    out_ref = plain.train_step(images, labels, 0)
+    ref = {k: p.grad.detach().clone() for k, p in plain.model.named_parameters()}
+    calls = []
+
+    def counting(fn, *args):
+        calls.append(getattr(fn, "__name__", repr(fn)))
+        return real(fn, *args)
+
+    monkeypatch.setattr(compat, "checkpoint", counting)
+    out = ck.train_step(images, labels, 0)
+    got = {k: p.grad.detach().clone() for k, p in ck.model.named_parameters()}
+    assert calls.count("_vel_fullres") == N and calls.count("_integrate_ckpt") == N, calls
+    assert "_square" in calls and "smoothness_grid" in calls, calls
+    assert out_ref["nonfinite"] == 0 and out["nonfinite"] == 0
+    assert set(got) == set(ref)
+    scale = max(torch.max(torch.abs(g)).item() for g in ref.values())
+    assert scale > 0
+    for k in ("encoder.vel_head.conv.weight", "encoder.full_stem.weight", "encoder.stem.weight"):
+        assert torch.max(torch.abs(ref[k])).item() > 0, k
+    # Relative per parameter, over the parameters with a non-negligible gradient (conv biases in
+    # front of an instance norm have a gradient of zero up to rounding, ~1e-16).
+    worst = max((torch.max(torch.abs(got[k] - ref[k])) / torch.max(torch.abs(ref[k]))).item()
+                for k in ref if torch.max(torch.abs(ref[k])).item() > 1e-8 * scale)
+    worst_global = max(torch.max(torch.abs(got[k] - ref[k])).item() for k in ref) / scale
+    print("\nsvf f1 chunk ckpt grads %s residual=%s: total %.6g, max rel diff per param %.2e, global %.2e" % (
+        device.type, residual, out_ref["total"], worst, worst_global))
+    for key in ("total", "loss_smooth_coarse"):
+        assert abs(out[key] - out_ref[key]) <= 1e-11 * max(1.0, abs(out_ref[key])), key
+    assert worst <= 1e-10 and worst_global <= 1e-10, (worst, worst_global)
+
 
 
 def _inf_grad_hook(model):
