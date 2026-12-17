@@ -9,17 +9,23 @@
 3. fwd = fields.dense_maps(..., with_parts=True) over chunks of template voxel centers, kept in
    host RAM (plus the dense residual r for svf_coarse); for svf_coarse,
    --svf-integration-grid / --svf-integration-steps choose where and with how many squarings the
-   velocities are integrated (default: the coarse grid and the checkpoint's steps, as trained);
-   with --recenter K > 0 the group mean m_0 of fwd and K re-centring rounds give one common
-   psi = exp(-w) (`recenter`);
+   velocities are integrated (default: the coarse grid and the checkpoint's steps, as trained)
+   and --svf-velocity-scale alpha multiplies the centred velocity before integration (svf_coarse
+   without a residual only; default 1 = as trained);
+   with --two-pass the group is registered once (`first_pass`: fwd1, inv1, trilinear moved
+   images), the moved images are encoded again and the second pass is composed with the first
+   (`TWO_PASS_CONVENTION`: fwd = T1_i o T2_i, inv = T2_i^-1 o T1_i^-1);
+   with --recenter K > 0 the group mean m_0 of fwd (the composed fwd with --two-pass) and K
+   re-centring rounds give one common psi = exp(-w) (`recenter`);
 4. per subject on the device: inverse (DeformationModel.invert: the fixed point of the full field
    for centered_disp, (id + r)^-1 o exp(-v_i) for svf_coarse); with --recenter the written pair is
    fwd' = T_i o psi, inv' = psi^-1 o T_i^-1; moved image (trilinear) and moved labels (nearest,
    int32) of the written fwd by the evaluator's warp rules; atlas = mean of the moved images
    (float64 sum), atlas_seg = majority vote of the moved labels (ties to the smaller label);
 5. files <out>/<subject_dir>_{fwd,inv,moved,moved_seg}.nii.gz, atlas.nii.gz, atlas_seg.nii.gz
-   (subject affine, atomic writes) and predict.json last (the done marker; ``recenter`` and
-   ``svf_integration`` record the settings and the centrality before / after). A rerun with an
+   (subject affine, atomic writes) and predict.json last (the done marker; ``recenter``,
+   ``svf_integration``, ``svf_velocity_scale`` and ``two_pass`` record the settings and the
+   centrality before / after). A rerun with an
    existing predict.json exits 0 without work unless --overwrite.
 
 Fields are [X, Y, Z, 3] float32 displacements in mm, convention
@@ -52,6 +58,13 @@ CONVENTION = "--components xyz --signs +++ --units mm"
 DONE_NAME = "predict.json"
 EXIT_BAD_INPUT = 2
 GRID_ATOL = 1e-3
+TWO_PASS_CONVENTION = (
+    "pass 2 registers the pass-1 moved images (trilinear, pass-1 template space) with the same model; "
+    "fwd_i = T1_i o T2_i, u(x) = u2(x) + u1(x + u2(x)); inv_i = T2_i^-1 o T1_i^-1, e(y) = e1(y) + e2(y + e1(y)) "
+    "(e1, e2 the per-pass inverses of the deformation model); compositions trilinear with border clamping on the "
+    "template grid; --recenter acts once on the composed fields (pass 1 is not re-centred); the svf integration "
+    "settings apply to both passes; moved images / labels and the atlas come from one warp of the original "
+    "image / labels through the composed fwd")
 
 
 @dataclass
@@ -173,20 +186,111 @@ def _plan_recenter(deformation, fwd, grid, device, rounds):
     return plan, {"rounds": rounds, "plan_s": time.time() - t}
 
 
-def export_group(deformation, feats, subjects, images, labels, affine, grid, out, options=None, meta=None):
+def _inverse_summary(per_subject):
+    """Summary of per-subject inverse stats (residual_*, nonconverged_frac, iters, converged)."""
+    def _agg(key, fn):
+        v = [p[key] for p in per_subject if p[key] is not None and math.isfinite(p[key])]
+        return fn(v) if v else float("nan")
+
+    return {"residual_mean_mm": _agg("residual_mean_mm", lambda v: float(np.mean(v))),
+            "residual_max_mm": _agg("residual_max_mm", max),
+            "nonconverged_frac_max": _agg("nonconverged_frac", max),
+            "nonconverged_frac_mean": _agg("nonconverged_frac", lambda v: float(np.mean(v))),
+            "iters_max": max(p["iters"] for p in per_subject),
+            "n_not_converged": int(sum(not p["converged"] for p in per_subject))}
+
+
+def _export_device(opt):
+    device = torch.device(opt.device)
+    if device.type == "cuda" and not torch.cuda.is_available():
+        log.warning("CUDA is not available: export runs on cpu")
+        device = torch.device("cpu")
+    return device
+
+
+@dataclass
+class FirstPass:
+    """Pass 1 of --two-pass (`first_pass`), host tensors: ``fwd`` / ``inv`` [N, X, Y, Z, 3]
+    float32 mm (fwd1_i on the template grid, inv1_i on subject i's grid), ``moved`` [N, X, Y, Z]
+    float32 (image i pulled through fwd1_i, trilinear: the pass-2 input) and ``record`` (the
+    ``two_pass`` record: pass-1 inverse stats, non-finite counts, timing, GPU peak).
+    `export_group(..., prior=...)` overwrites ``fwd`` with the composed fields."""
+    fwd: torch.Tensor
+    inv: torch.Tensor
+    moved: torch.Tensor
+    record: dict
+
+
+def first_pass(deformation, feats, images, grid, options=None):
+    """Pass 1 of a two-pass prediction: dense fields, per-subject inverses (the deformation's
+    ``invert``, mask image > 0) and trilinear moved images of one group, kept in host RAM; no
+    re-centring, nothing written. Returns a `FirstPass`."""
+    opt = options or ExportOptions()
+    grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
+    device = _export_device(opt)
+    images = torch.as_tensor(np.asarray(images, np.float32))
+    n = int(feats.n_subjects)
+    if tuple(images.shape) != (n,) + grid.shape:
+        raise ValueError("images %s do not match %d subjects on %s" % (tuple(images.shape), n, grid.shape))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    timing = {}
+    t0 = time.time()
+    fwd, reg = FL.dense_maps(types.SimpleNamespace(deformation=deformation), feats, grid,
+                             point_chunk=opt.point_chunk, subject_chunk=opt.subject_chunk, device=device,
+                             out_device="cpu", with_parts=True)
+    timing["dense_maps_s"] = time.time() - t0
+    inv_all = torch.empty_like(fwd)
+    moved_all = torch.empty(images.shape, dtype=torch.float32)
+    per = []
+    nonfinite = {"fwd": 0, "inv": 0, "moved": 0}
+    t_inv = t_warp = 0.0
+    for i in range(n):
+        t = time.time()
+        f = fwd[i].to(device)
+        img = images[i].to(device)
+        reg_i = None if reg is None else reg[i].to(device)
+        inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol, mask=img > 0)
+        inv_all[i] = inv.float().cpu()
+        del reg_i
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_inv += time.time() - t
+        t = time.time()
+        moved = FL.warp_linear(img[None], f[None], grid)[0]
+        moved_all[i] = moved.cpu()
+        t_warp += time.time() - t
+        nonfinite["fwd"] += _nonfinite(f)
+        nonfinite["inv"] += _nonfinite(inv)
+        nonfinite["moved"] += _nonfinite(moved)
+        per.append(dict(st, index=i))
+        log.info("pass 1, subject %d: inverse %d iters, residual mean %.4f / max %.4f mm", i, st["iters"],
+                 st["residual_mean_mm"], st["residual_max_mm"])
+        del f, img, inv, moved
+    del reg
+    timing.update(inverse_s=t_inv, warp_s=t_warp)
+    record = {"inverse": {"per_subject": per, "summary": _inverse_summary(per)}, "nonfinite": nonfinite,
+              "timing_s": timing, "gpu_peak": compat.gpu_memory_stats(device)}
+    log.info("pass 1 of %d subjects: dense maps %.1f s, inverse %.1f s, warp %.1f s", n, timing["dense_maps_s"],
+             t_inv, t_warp)
+    return FirstPass(fwd, inv_all, moved_all, record)
+
+
+def export_group(deformation, feats, subjects, images, labels, affine, grid, out, options=None, meta=None,
+                 prior=None):
     """Dense fields, inverses, moved images / labels and the group atlas of one group, written to
     ``out`` in the MultiMorph layout; predict.json (``meta`` + export record) is written last.
 
     ``deformation``: a `deformation.DeformationModel` (``displacements`` / ``forward_parts`` and
     ``invert``) evaluated with ``feats`` (its `encoder.GroupFeatures`); ``subjects``: dicts with 'dir' (and 'subject');
     ``images`` float32 / ``labels`` int [N, X, Y, Z] (numpy or CPU tensors) on ``grid``;
-    ``affine``: the subjects' affine. Returns the predict.json record."""
+    ``affine``: the subjects' affine. ``prior``: a `FirstPass` of the same subjects; then
+    ``feats`` encode its moved images (pass 2) and the written pair is the composition
+    (`TWO_PASS_CONVENTION`; ``prior.fwd`` is overwritten with the composed forward fields).
+    Returns the predict.json record."""
     opt = options or ExportOptions()
     grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
-    device = torch.device(opt.device)
-    if device.type == "cuda" and not torch.cuda.is_available():
-        log.warning("CUDA is not available: export runs on cpu")
-        device = torch.device("cpu")
+    device = _export_device(opt)
     n = len(subjects)
     images = torch.as_tensor(np.asarray(images, np.float32))
     labels = torch.as_tensor(np.asarray(labels).astype(np.int32, copy=False))
@@ -207,9 +311,25 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     timing["dense_maps_s"] = time.time() - t0
     log.info("dense maps of %d subjects on %s: %.1f s", n, grid.shape, timing["dense_maps_s"])
 
+    comp = fwd
+    compose_s = None
+    if prior is not None:  # T_i = T1_i o T2_i: u = u2 + u1 o (id + u2), stored in prior.fwd
+        if tuple(prior.fwd.shape) != tuple(fwd.shape) or tuple(prior.inv.shape) != tuple(fwd.shape) \
+                or tuple(prior.moved.shape) != tuple(images.shape):
+            raise ValueError("first pass %s / %s / %s does not match the group %s" % (
+                tuple(prior.fwd.shape), tuple(prior.inv.shape), tuple(prior.moved.shape), tuple(fwd.shape)))
+        t = time.time()
+        for i in range(n):
+            prior.fwd[i] = RC.compose_mm(fwd[i].to(device), prior.fwd[i].to(device), grid).cpu()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        compose_s = time.time() - t
+        comp = prior.fwd
+        log.info("two-pass: composed %d forward fields (%.1f s)", n, compose_s)
+
     rc, rc_rec = None, {"rounds": 0}
     if int(opt.recenter) > 0:
-        rc, rc_rec = _plan_recenter(deformation, fwd, grid, device, int(opt.recenter))
+        rc, rc_rec = _plan_recenter(deformation, comp, grid, device, int(opt.recenter))
         if rc is not None:
             written_sum = torch.zeros(grid.shape + (3,), dtype=torch.float64, device=device)
             count = torch.zeros(grid.shape, dtype=torch.int32, device=device)
@@ -224,7 +344,17 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         img = images[i].to(device)
         lab = labels[i].to(device)
         reg_i = None if reg is None else reg[i].to(device)
-        inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol, mask=img > 0)
+        if prior is None:
+            inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol, mask=img > 0)
+        else:  # e2 on the pass-1 template grid (mask: pass-1 moved image > 0), then e = e1 + e2 o (id + e1)
+            inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol,
+                                         mask=prior.moved[i].to(device) > 0)
+            p1 = prior.record["inverse"]["per_subject"][i]
+            f = comp[i].to(device)
+            inv = RC.compose_mm(prior.inv[i].to(device), inv, grid)
+            st = dict(st, **{"pass%d_%s" % (k, key): src[key] for k, src in ((1, p1), (2, st))
+                             for key in ("residual_mean_mm", "residual_max_mm", "nonconverged_frac")})
+            st.update(RC.pair_residual_stats(f, inv, grid, mask=img > 0))
         del reg_i
         if device.type == "cuda":
             torch.cuda.synchronize(device)
@@ -253,7 +383,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         nonfinite["inv"] += nf["inv"]
         t = time.time()
         stem = os.path.join(out, s["dir"])
-        write_nifti(stem + "_fwd.nii.gz", fwd[i].numpy() if rc is None else f.cpu().numpy(), affine)
+        write_nifti(stem + "_fwd.nii.gz", fwd[i].numpy() if (rc is None and prior is None) else f.cpu().numpy(),
+                    affine)
         write_nifti(stem + "_inv.nii.gz", inv.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved.nii.gz", moved.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved_seg.nii.gz", moved_seg_all[i].numpy(), affine)
@@ -285,17 +416,11 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     write_nifti(os.path.join(out, "atlas_seg.nii.gz"), atlas_seg.astype(np.int32), affine)
     timing["write_s"] = t_write + time.time() - t
 
-    def _agg(key, fn):
-        v = [p[key] for p in per_subject if p[key] is not None and math.isfinite(p[key])]
-        return fn(v) if v else float("nan")
-
-    summary = {"residual_mean_mm": _agg("residual_mean_mm", lambda v: float(np.mean(v))),
-               "residual_max_mm": _agg("residual_max_mm", max),
-               "nonconverged_frac_max": _agg("nonconverged_frac", max),
-               "nonconverged_frac_mean": _agg("nonconverged_frac", lambda v: float(np.mean(v))),
-               "iters_max": max(p["iters"] for p in per_subject),
-               "n_not_converged": int(sum(not p["converged"] for p in per_subject))}
+    summary = _inverse_summary(per_subject)
     mem = compat.gpu_memory_stats(device)
+    two_pass = None
+    if prior is not None:
+        two_pass = dict(prior.record, convention=TWO_PASS_CONVENTION, compose_s=compose_s)
     record = dict(meta or {})
     record.update(convention=CONVENTION, deformation=getattr(deformation, "name", None), n=n, subjects=[p["subject"] for p in per_subject],
                   subject_dirs=[s["dir"] for s in subjects], grid_shape=list(grid.shape),
@@ -304,6 +429,7 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                   inverse={"per_subject": per_subject, "summary": summary}, nonfinite=nonfinite,
                   recenter=rc_rec,
                   svf_integration=deformation.integration_info() if hasattr(deformation, "integration_info") else None,
+                  svf_velocity_scale=getattr(deformation, "velocity_scale", None), two_pass=two_pass,
                   git_sha=git_sha(), torch=torch.__version__)
     _write_json(record, done)
     return record
@@ -333,7 +459,25 @@ def build_parser():
            "template grid (fine)")
     a("--svf-integration-steps", type=int, default=None,
       help="svf_coarse: scaling-and-squaring steps at inference (default: the checkpoint's svf_steps)")
+    a("--svf-velocity-scale", type=float, default=1.0,
+      help="svf_coarse without a residual: integrate alpha x the centred velocity (default 1 = as trained)")
+    a("--two-pass", action="store_true",
+      help="register the group, rerun the model on the pass-1 moved images and compose: fwd = T1 o T2, "
+           "inv = T2^-1 o T1^-1 (re-centring, if any, on the composed fields)")
     return p
+
+
+def _encode(model, images, encoder_chunk, device, store):
+    """GroupFeatures of images float32 numpy [N, X, Y, Z] (no grad; encoder chunks of
+    ``encoder_chunk`` subjects, 0 / None = the whole group on ``device``)."""
+    with torch.no_grad():
+        x = torch.from_numpy(images)[:, None]
+        chunk = encoder_chunk if encoder_chunk and encoder_chunk > 0 else None
+        if chunk is None:
+            x = x.to(device)
+        feats = model.encode(x, chunk=chunk, store_device=store)
+        del x
+    return feats
 
 
 def run(argv=None):
@@ -343,6 +487,8 @@ def run(argv=None):
         parser.error("--recenter must be >= 0, got %d" % args.recenter)
     if args.svf_integration_steps is not None and args.svf_integration_steps < 0:
         parser.error("--svf-integration-steps must be >= 0, got %d" % args.svf_integration_steps)
+    if not math.isfinite(args.svf_velocity_scale) or args.svf_velocity_scale <= 0:
+        parser.error("--svf-velocity-scale must be a finite number > 0, got %r" % args.svf_velocity_scale)
     out = os.path.abspath(args.out)
     if os.path.isfile(os.path.join(out, DONE_NAME)) and not args.overwrite:
         log.info("%s exists: nothing to do (use --overwrite to recompute)", os.path.join(out, DONE_NAME))
@@ -366,10 +512,21 @@ def run(argv=None):
     model.load_state_dict(ck["model"])
     step = ck.get("step")
     del ck
-    if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None:
+    scale = float(args.svf_velocity_scale)
+    if scale != 1.0 and not hasattr(model.deformation, "set_integration"):
+        print("error: --svf-velocity-scale needs an svf_coarse deformation (got %s)" % cfg.deformation,
+              file=sys.stderr)
+        return EXIT_BAD_INPUT
+    if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None or scale != 1.0:
         if hasattr(model.deformation, "set_integration"):
-            model.deformation.set_integration(args.svf_integration_grid, args.svf_integration_steps)
-            log.info("svf integration at inference: %s", model.deformation.integration_info())
+            try:
+                model.deformation.set_integration(args.svf_integration_grid, args.svf_integration_steps,
+                                                  velocity_scale=scale)
+            except ValueError as e:
+                print("error: %s" % e, file=sys.stderr)
+                return EXIT_BAD_INPUT
+            log.info("svf integration at inference: %s, velocity scale %g", model.deformation.integration_info(),
+                     model.deformation.velocity_scale)
         else:
             log.warning("--svf-integration-grid / --svf-integration-steps ignored: deformation %s has no svf "
                         "integration", cfg.deformation)
@@ -388,13 +545,7 @@ def run(argv=None):
     t = time.time()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    with torch.no_grad():
-        x = torch.from_numpy(images)[:, None]
-        chunk = args.encoder_chunk if args.encoder_chunk and args.encoder_chunk > 0 else None
-        if chunk is None:
-            x = x.to(device)
-        feats = model.encode(x, chunk=chunk, store_device=store)
-        del x
+    feats = _encode(model, images, args.encoder_chunk, device, store)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     timing["encode_s"] = time.time() - t
@@ -408,7 +559,20 @@ def run(argv=None):
             "model_config": cfg.to_dict(), "processed_dir": os.path.abspath(args.processed_dir),
             "label_name": args.label_name, "subjects_file": args.subjects_file, "encoder_chunk": args.encoder_chunk,
             "store_device": str(store), "gpu_peak_encode": enc_mem, "timing_s": timing}
-    rec = export_group(model.deformation, feats, subjects, images, labels, affine, model.grid, out, opt, meta)
+    fp = None
+    if args.two_pass:
+        fp = first_pass(model.deformation, feats, images, model.grid, opt)
+        del feats
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        t = time.time()
+        feats = _encode(model, fp.moved.numpy(), args.encoder_chunk, device, store)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        fp.record["timing_s"]["pass2_encode_s"] = time.time() - t
+        log.info("two-pass: encoded the pass-1 moved images: %.1f s", fp.record["timing_s"]["pass2_encode_s"])
+    rec = export_group(model.deformation, feats, subjects, images, labels, affine, model.grid, out, opt, meta,
+                       prior=fp)
     log.info("wrote %s (%d subjects); inverse residual mean %.4f mm, max %.4f mm", out, rec["n"],
              rec["inverse"]["summary"]["residual_mean_mm"], rec["inverse"]["summary"]["residual_max_mm"])
     return 0

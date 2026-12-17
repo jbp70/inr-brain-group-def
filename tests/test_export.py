@@ -3,19 +3,23 @@ import json
 import os
 import subprocess
 import sys
+import types
 
 import nibabel as nib
 import numpy as np
 import pytest
 import torch
 
-from inrgroup.coords import Grid, coarse_shape, voxel_center_points
+from inrgroup import fields as FL
+from inrgroup import recenter as RC
+from inrgroup import svf
+from inrgroup.coords import Grid, coarse_shape, sample_features, voxel_center_points
 from inrgroup.dataio import find_subjects
 from inrgroup.deformation import DeformationModel, SVFCoarse
 from inrgroup.encoder import GroupFeatures
 from inrgroup.evaluator import CONVENTION_FLAGS, field_templates, find_bgr_repo, run_evaluator
 from inrgroup.model import ModelConfig, build_model
-from inrgroup.predict import ExportOptions, export_group, load_group
+from inrgroup.predict import ExportOptions, export_group, first_pass, load_group
 from inrgroup.synthetic import write_processed
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -448,3 +452,263 @@ def test_predict_cli_recenter_centered_disp(processed, tmp_path):
         assert json.load(f)["recenter"]["status"] == "ok"
     ev = _template_eval(bgr, processed, outs["rc1"], tmp_path, "cd_rc1")
     assert ev["centrality"] < 1e-3
+
+
+# ------------------------------------------------------------------ T1a velocity scaling
+def _scaled_dense(deformation, feats, alpha, grid_kind):
+    """Reference dense fwd [N, X, Y, Z, 3] (mm, cpu) of exp(alpha (v - vbar)) by direct integration:
+    on the 2 mm grid sampled at the voxel centres, or upsampled to 1 mm and integrated there."""
+    v = feats.velocity.cpu()
+    c = (v - svf.velocity_mean(v)) * alpha
+    if grid_kind == "coarse":
+        u = svf.integrate_svf(c, deformation.coarse_spacing, deformation.steps)
+        f = sample_features([u], (deformation.factor,), voxel_center_points(GRID), GRID)
+    else:
+        u = svf.integrate_svf(deformation._upsample(c), GRID.spacing, deformation.steps)
+        f = u.permute(0, 2, 3, 4, 1)
+    return f.reshape((N,) + SHAPE + (3,)).float()
+
+
+def _written_fwd(out, subjects):
+    return np.stack([np.asanyarray(nib.load(os.path.join(out, s["dir"] + "_fwd.nii.gz")).dataobj) for s in subjects])
+
+
+def _written_inv(out, subjects):
+    return np.stack([np.asanyarray(nib.load(os.path.join(out, s["dir"] + "_inv.nii.gz")).dataobj) for s in subjects])
+
+
+def test_export_svf_velocity_scale(processed, tmp_path, device):
+    """alpha 1.3 on an svf group without residual: the written fwd is exp(1.3 (v - vbar)), the
+    inverse stays consistent, re-centring still works and the evaluator accepts the output."""
+    bgr = _bgr()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    for grid_kind in ("coarse", "fine"):
+        runs = {}
+        for name, alpha, rounds in (("a1", 1.0, 0), ("a13", 1.3, 0), ("a13_rc2", 1.3, 2)):
+            deformation, feats = _svf_group_nores()
+            deformation.set_integration(grid_kind, None, alpha)
+            out = str(tmp_path / ("%s_%s" % (grid_kind, name)))
+            opt = ExportOptions(point_chunk=9000, subject_chunk=3, device=str(device), recenter=rounds)
+            rec = export_group(deformation, feats, subjects, images, labels, affine, GRID, out, opt)
+            assert set(os.listdir(out)) == _expected_files(subjects) and rec["nonfinite"] == {"fwd": 0, "inv": 0}
+            assert rec["svf_velocity_scale"] == alpha and rec["two_pass"] is None
+            assert rec["svf_integration"] == {"grid": grid_kind, "steps": 7, "checkpoint_steps": 7, "factor": 2}
+            runs[name] = (rec, out)
+        d, f = _svf_group_nores()
+        ref = _scaled_dense(d, f, 1.3, grid_kind).numpy()
+        w = _written_fwd(runs["a13"][1], subjects)
+        err = float(np.abs(w - ref).max())
+        w1 = _written_fwd(runs["a1"][1], subjects)
+        res = {k: runs[k][0]["inverse"]["summary"]["residual_mean_mm"] for k in runs}
+        evs = {}
+        for k in ("a13", "a13_rc2"):
+            _convention_best(bgr, processed, runs[k][1], tmp_path, "%s_%s" % (grid_kind, k))
+            evs[k] = _template_eval(bgr, processed, runs[k][1], tmp_path, "%s_%s" % (grid_kind, k))
+        print("\nalpha 1.3 %s: max |fwd - ref| %.3g mm, max |fwd| %.3g (alpha 1: %.3g); pair residual mean "
+              "a1 %.4g / a13 %.4g / a13_rc2 %.4g mm; evaluator rc0 %s, rc2 %s"
+              % (grid_kind, err, np.abs(w).max(), np.abs(w1).max(), res["a1"], res["a13"], res["a13_rc2"],
+                 evs["a13"], evs["a13_rc2"]))
+        assert err <= 1e-5
+        assert np.abs(w).max() > 1.2 * np.abs(w1).max()
+        assert res["a13"] <= res["a1"] + 0.01 and res["a13_rc2"] <= res["a1"] + 0.01
+        assert evs["a13_rc2"]["centrality"] <= 2e-3
+        assert runs["a13_rc2"][0]["recenter"]["status"] == "ok"
+
+
+def _small_svf_nores_checkpoint(path, grid_shape, coarse_mm=0.5):
+    """svf_coarse checkpoint without residual, coarse displacement ~coarse_mm on a random group."""
+    cfg = ModelConfig(grid_shape=grid_shape, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8,
+                      hidden=16, layers=2, deformation="svf_coarse", svf_factor=2, svf_steps=7, svf_residual=False)
+    torch.manual_seed(0)
+    model = build_model(cfg).eval()
+    vel = model.encoder.vel_head.conv
+    with torch.no_grad():
+        vel.weight.copy_(torch.randn(vel.weight.shape, generator=torch.Generator().manual_seed(3)))
+        images = torch.rand((3, 1) + tuple(grid_shape), generator=torch.Generator().manual_seed(2))
+        feats = model.encode(images)
+        vel.weight.mul_(coarse_mm / max(float(feats.velocity.abs().max()), 1e-8))
+    torch.save({"model": model.state_dict(), "model_config": cfg.to_dict(), "step": 4}, path)
+
+
+@pytest.fixture(scope="module")
+def cli_runs(processed, tmp_path_factory):
+    """Checkpoints and a default predict run of the no-residual svf checkpoint (shared by the T1 CLI tests)."""
+    d = tmp_path_factory.mktemp("t1_cli")
+    cks = {"nores": str(d / "nores.pt"), "res": str(d / "res.pt"), "cd": str(d / "cd.pt")}
+    _small_svf_nores_checkpoint(cks["nores"], SHAPE)
+    _small_svf_checkpoint(cks["res"], SHAPE)
+    _small_checkpoint(cks["cd"], SHAPE)
+    out = str(d / "nores_default")
+    _ok(_predict(_cli_base(cks["nores"], processed) + ["--out", out]), "predict nores default")
+    return {"ckpt": cks, "default": out, "dir": d}
+
+
+def _cli_base(ck, processed):
+    return ["--checkpoint", ck, "--processed-dir", processed, "--device", "cpu", "--store-device", "cpu",
+            "--encoder-chunk", "3", "--point-chunk", "20000", "--subject-chunk", "3"]
+
+
+def test_predict_cli_velocity_scale(processed, cli_runs, tmp_path):
+    cks = cli_runs["ckpt"]
+    with open(os.path.join(cli_runs["default"], "predict.json")) as f:
+        done = json.load(f)
+    assert done["svf_velocity_scale"] == 1.0 and done["two_pass"] is None
+    # Explicit alpha 1 = the default, bit for bit.
+    out = str(tmp_path / "a1")
+    _ok(_predict(_cli_base(cks["nores"], processed) + ["--out", out, "--svf-velocity-scale", "1"]), "predict a1")
+    a, b = _niftis(cli_runs["default"]), _niftis(out)
+    assert set(a) == set(b) and len(a) == 4 * N + 2 and all(np.array_equal(a[k], b[k]) for k in a)
+    out = str(tmp_path / "a13")
+    _ok(_predict(_cli_base(cks["nores"], processed) + ["--out", out, "--svf-velocity-scale", "1.3",
+                                                         "--recenter", "2", "--svf-integration-grid", "fine"]),
+        "predict a13")
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    assert done["svf_velocity_scale"] == 1.3 and done["recenter"]["status"] == "ok"
+    assert done["svf_integration"]["grid"] == "fine"
+    # Rejected settings exit 2 before any output.
+    for ck, extra, needle in ((cks["res"], ["--svf-velocity-scale", "1.3"], "residual"),
+                              (cks["cd"], ["--svf-velocity-scale", "1.3"], "svf_coarse"),
+                              (cks["nores"], ["--svf-velocity-scale", "0"], "velocity-scale"),
+                              (cks["nores"], ["--svf-velocity-scale", "-1"], "velocity-scale"),
+                              (cks["nores"], ["--svf-velocity-scale", "nan"], "velocity-scale")):
+        bad = str(tmp_path / "bad")
+        res = _predict(_cli_base(ck, processed) + ["--out", bad] + extra)
+        assert res.returncode == 2, (extra, res.stderr[-2000:])
+        assert needle in res.stderr, res.stderr[-2000:]
+        assert not os.path.exists(bad)
+
+
+# ------------------------------------------------------------------ T1b two-pass
+SINE_AMP_B = 0.8
+WAVELENGTH_B = 20.0
+SIGN_B = (1.0, 1.0, -1.0, -1.0)
+
+
+def analytic_disp_b(x):
+    """Second stub field [N, K, 3] mm: sines of amplitude 0.8 mm, wavelength 20 mm, zero-sum signs."""
+    k = 2.0 * np.pi / WAVELENGTH_B
+    w = torch.stack([torch.sin(k * x[:, 2]), torch.sin(k * x[:, 0]), torch.sin(k * x[:, 1])], -1) * SINE_AMP_B
+    c = torch.tensor(SIGN_B, dtype=x.dtype, device=x.device)
+    return c[:, None, None] * w[None]
+
+
+class StubMapsB(DeformationModel):
+    name = "stub_b"
+    exact_center = True
+
+    def maps(self, feats, x_mm, subject_chunk=None):
+        return x_mm + analytic_disp_b(x_mm)
+
+
+def _per_subject(fn, y):
+    """fn evaluated at per-subject points y [N, K, 3] (subject i's row of fn(y_i))."""
+    return torch.stack([fn(y[i])[i] for i in range(y.shape[0])])
+
+
+def test_export_two_pass_stub_composition(processed, tmp_path, device):
+    bgr = _bgr()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    opt = ExportOptions(point_chunk=7000, subject_chunk=3, device=str(device))
+    fp = first_pass(StubMaps(), _stub_feats(), images, GRID, opt)
+    assert set(fp.record) == {"inverse", "nonfinite", "timing_s", "gpu_peak"}
+    out = str(tmp_path / "two_pass")
+    rec = export_group(StubMapsB(), _stub_feats(), subjects, images, labels, affine, GRID, out, opt, prior=fp)
+    assert set(os.listdir(out)) == _expected_files(subjects) and rec["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert set(rec["two_pass"]) == {"inverse", "nonfinite", "timing_s", "gpu_peak", "convention", "compose_s"}
+    assert rec["svf_velocity_scale"] is None and rec["recenter"] == {"rounds": 0}
+    fwd_w = torch.from_numpy(_written_fwd(out, subjects)).to(device)
+    inv_w = torch.from_numpy(_written_inv(out, subjects)).to(device)
+    stub = types.SimpleNamespace
+    dA = FL.dense_maps(stub(deformation=StubMaps()), _stub_feats(), GRID, 7000, 3, device=device)
+    dB = FL.dense_maps(stub(deformation=StubMapsB()), _stub_feats(), GRID, 7000, 3, device=device)
+    e_ref = []
+    for i in range(N):
+        ref = RC.compose_mm(dB[i], dA[i], GRID)
+        assert torch.max(torch.abs(fwd_w[i] - ref)).item() <= 1e-5
+        invA = FL.invert_fixed_point(dA[i], GRID, opt.inverse_iters, opt.inverse_tol)[0]
+        invB = FL.invert_fixed_point(dB[i], GRID, opt.inverse_iters, opt.inverse_tol)[0]
+        e_ref.append(torch.max(torch.abs(inv_w[i] - RC.compose_mm(invA, invB, GRID))).item())
+    assert max(e_ref) <= 1e-5, e_ref
+    # Analytic order check in the interior: u = dB(x) + dA(x + dB(x)), not dA(x) + dB(x + dA(x)).
+    x = voxel_center_points(GRID, dtype=torch.float64)
+    b = analytic_disp_b(x)
+    a = analytic_disp(x)
+    ana = b + _per_subject(analytic_disp, x[None] + b)
+    swapped = a + _per_subject(analytic_disp_b, x[None] + a)
+    shape = (N,) + SHAPE + (3,)
+    inner = (slice(None), slice(4, -4), slice(4, -4), slice(4, -4))
+    w = fwd_w.cpu().double()
+    err = (w - ana.reshape(shape))[inner].abs().max().item()
+    gap = (w - swapped.reshape(shape))[inner].abs().max().item()
+    per = rec["inverse"]["per_subject"]
+    ev = _template_eval(bgr, processed, out, tmp_path, "two_pass_stub")
+    print("\ntwo-pass stub: max |fwd - compose ref| ok, max |inv - ref| %.3g; analytic err %.4g mm, swapped gap %.3g mm; "
+          "pair residual mean %s vs pass1 + pass2 %s; evaluator %s"
+          % (max(e_ref), err, gap, [round(p["residual_mean_mm"], 5) for p in per],
+             [round(p["pass1_residual_mean_mm"] + p["pass2_residual_mean_mm"], 5) for p in per], ev))
+    assert err <= 0.02 and gap > 0.1
+    for p in per:
+        assert p["residual_mean_mm"] <= p["pass1_residual_mean_mm"] + p["pass2_residual_mean_mm"] + 0.02
+        assert {"pass1_residual_max_mm", "pass2_residual_max_mm", "pass1_nonconverged_frac",
+                "pass2_nonconverged_frac"} <= set(p)
+    assert ev["inv_inv"] < 0.05
+
+
+def test_export_two_pass_svf_recenter(processed, tmp_path, device):
+    """svf two-pass (different velocities per pass), re-centring on the composed fields: the
+    convention check passes and the centrality goes to ~0."""
+    bgr = _bgr()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    for grid_kind in ("coarse", "fine"):
+        evs, recs = {}, {}
+        for rounds in (0, 2):
+            deformation = SVFCoarse(None, GRID, 2, 7, residual=False).eval()
+            deformation.set_integration(grid_kind)
+            opt = ExportOptions(point_chunk=9000, subject_chunk=3, device=str(device), recenter=rounds)
+            f1 = GroupFeatures([], [], (), velocity=_group_velocity(seed=11), velocity_factor=2)
+            f2 = GroupFeatures([], [], (), velocity=_group_velocity(seed=12), velocity_factor=2)
+            fp = first_pass(deformation, f1, images, GRID, opt)
+            out = str(tmp_path / ("%s_rc%d" % (grid_kind, rounds)))
+            rec = export_group(deformation, f2, subjects, images, labels, affine, GRID, out, opt, prior=fp)
+            assert set(os.listdir(out)) == _expected_files(subjects) and rec["nonfinite"] == {"fwd": 0, "inv": 0}
+            _convention_best(bgr, processed, out, tmp_path, "%s_rc%d" % (grid_kind, rounds))
+            evs[rounds] = _template_eval(bgr, processed, out, tmp_path, "tp_%s_rc%d" % (grid_kind, rounds))
+            recs[rounds] = rec
+        print("\ntwo-pass svf %s: evaluator rc0 %s / rc2 %s; pair residual mean rc0 %.4g / rc2 %.4g mm"
+              % (grid_kind, evs[0], evs[2], recs[0]["inverse"]["summary"]["residual_mean_mm"],
+                 recs[2]["inverse"]["summary"]["residual_mean_mm"]))
+        assert recs[2]["recenter"]["status"] == "ok"
+        assert evs[2]["centrality"] <= 2e-3 and evs[2]["centrality"] <= 0.05 * evs[0]["centrality"]
+        assert all("pre_recenter_residual_mean_mm" in p for p in recs[2]["inverse"]["per_subject"])
+
+
+def test_predict_cli_two_pass(processed, cli_runs, tmp_path):
+    bgr = _bgr()
+    cks = cli_runs["ckpt"]
+    subjects = find_subjects(processed)
+    for name in ("nores", "cd"):
+        out = str(tmp_path / ("tp_" + name))
+        _ok(_predict(_cli_base(cks[name], processed) + ["--out", out, "--two-pass"]), "predict two-pass " + name)
+        assert set(os.listdir(out)) == _expected_files(subjects)
+        with open(os.path.join(out, "predict.json")) as f:
+            done = json.load(f)
+        tp = done["two_pass"]
+        assert set(tp) == {"inverse", "nonfinite", "timing_s", "gpu_peak", "convention", "compose_s"}
+        assert set(tp["timing_s"]) == {"dense_maps_s", "inverse_s", "warp_s", "pass2_encode_s"}
+        assert done["nonfinite"] == {"fwd": 0, "inv": 0}
+        summary = _eval_run(bgr, processed, out, str(tmp_path / ("eval_tp_" + name)), "tp_" + name, str(tmp_path),
+                            pairs="none")
+        assert summary["subject_metrics"]["inv_err_inv_mm"]["mean"] < 0.05
+        if name == "nores":  # the composed field is larger than one pass
+            one = _written_fwd(cli_runs["default"], subjects)
+            two = _written_fwd(out, subjects)
+            assert np.abs(two).max() > 1.2 * np.abs(one).max()
+    # Without --two-pass the output equals the shared default run (rerun).
+    out = str(tmp_path / "rerun_default")
+    _ok(_predict(_cli_base(cks["nores"], processed) + ["--out", out]), "predict rerun")
+    a, b = _niftis(cli_runs["default"]), _niftis(out)
+    assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
