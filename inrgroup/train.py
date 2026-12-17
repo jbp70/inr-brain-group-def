@@ -75,8 +75,12 @@ class Trainer:
     and scripts/probe_memory.py)."""
 
     def __init__(self, model, loss_cfg, sampler, device, lr=1e-4, weight_decay=0.0, warmup=500, steps=20000,
-                 clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999), coarse_mask=None):
+                 clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999), coarse_mask=None,
+                 cascade=None):
         self.model = model
+        # cascade.CascadeRuntime or None. Its frozen stage is a separate model, so the optimizer
+        # below (over model.parameters()) never sees it.
+        self.cascade = cascade
         self.loss_cfg = loss_cfg
         self.sampler = sampler
         self.device = torch.device(device)
@@ -108,22 +112,33 @@ class Trainer:
             images = torch.flip(images, [2 + a for a in dims])
             labels = torch.flip(labels, [1 + a for a in dims])
         self.optimizer.zero_grad(set_to_none=True)
-        feats = model.encode(images, amp=self.amp)
-        x, patch_shape = self.sampler.sample(step, flips, device=self.device)
-        parts, coarse_mask = None, None
-        if model.deformation.has_coarse:     # the parts feed the parts-aware regularisers (design 5.4)
-            parts = model.maps_parts(feats, x)
-            phi = parts.maps
+        if self.cascade is not None:         # cascade: the composed map of all stages at the points
+            x, patch_shape = self.sampler.sample(step, flips, device=self.device)
+            phi, parts, extra, cstats = self.cascade.train_forward(images, x, self.amp)
+            coarse_mask = None
             if self.coarse_mask is not None:  # the flipped group sees the mirrored template
                 coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
-        else:                                # centered_disp: the original graph, unchanged
-            phi = model.maps(feats, x)
+        else:
+            feats = model.encode(images, amp=self.amp)
+            x, patch_shape = self.sampler.sample(step, flips, device=self.device)
+            parts, coarse_mask = None, None
+            if model.deformation.has_coarse:     # the parts feed the parts-aware regularisers (design 5.4)
+                parts = model.maps_parts(feats, x)
+                phi = parts.maps
+                if self.coarse_mask is not None:  # the flipped group sees the mirrored template
+                    coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
+            else:                                # centered_disp: the original graph, unchanged
+                phi = model.maps(feats, x)
         d = phi - x
         w = sample_volume(images, phi, grid)[..., 0]
         s = sample_labels_onehot(labels, phi, grid, self.n_classes)
         gen = torch.Generator().manual_seed(_seed_for(self.seed, step, 2))
         losses = compute_losses(w, s, d, patch_shape, self.sampler.patch_spacing, self.loss_cfg, gen,
                                 reg=parts, coarse_mask=coarse_mask)
+        if self.cascade is not None:         # coarse smoothness of the earlier tracked passes (V2)
+            for key, term in extra.items():
+                losses["total"] = losses["total"] + float(self.loss_cfg.lambda_smooth_coarse) * term
+                losses[key] = term
         total = losses["total"]
         finite = bool(torch.isfinite(total).item())
         grad_norm = float("nan")
@@ -144,6 +159,8 @@ class Trainer:
         out = {k: float(v.detach()) for k, v in losses.items()}
         out.update(grad_norm=grad_norm, lr=lr, nonfinite=0 if finite else 1, k_points=int(x.shape[0]),
                    flips="".join("xyz"[a] for a in dims))
+        if self.cascade is not None:
+            out.update(cstats)
         return out
 
     def state_dict(self):
