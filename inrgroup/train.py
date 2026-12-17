@@ -17,6 +17,14 @@ per validation), ckpt/last.pt (every --ckpt-every steps and at the end of the in
 atomic) and ckpt/best.pt (best val/pair_dice). Re-running the same command resumes from
 ckpt/last.pt; a different ModelConfig exits 2 (the checkpoint's config is completed with the
 defaults of fields added later, so older checkpoints resume).
+
+Cascades (cascade design 4, 5, 9, 11.1; `inrgroup.cascade`): --cascade frozen trains a stage 2 on
+groups pre-warped by a frozen stage 1 (--stage1-checkpoint, embedded in every checkpoint as
+``frozen_stage``); --cascade recursive runs one shared svf_coarse model --passes times
+(--recursive-grad full | detach). Cascade checkpoints add ``cascade`` (CascadeConfig); resume
+needs the same mode / passes / grad mode (else exit 2). --init-from CKPT initialises a fresh run
+from any checkpoint's weights (strict for the same ModelConfig, else by name and shape).
+--val-subject-pairs / --val-parcels SET add validation keys; --val-at-start validates at step 0.
 """
 import argparse
 import json
@@ -32,6 +40,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from . import cascade as CC
 from . import compat
 from .coords import Grid, coarse_shape, sample_volume
 from .deformation import DEFORMATION_MODELS
@@ -39,14 +48,16 @@ from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatch
                      case_files, default_workers, load_fg_mask, make_loader, read_manifest)
 from .losses import LossConfig, compute_losses
 from .model import ModelConfig, build_model
+from .parcels import LUT_NAME, read_label_table
 from .sampling import PatchSampler, sample_labels_onehot
-from .validate import build_val_groups, validate
+from .validate import attach_parcels, build_val_groups, validate
 
 log = logging.getLogger("inrgroup.train")
 
 MAX_CONSECUTIVE_NONFINITE = 20
 EXIT_CONFIG_MISMATCH = 2
 EXIT_NONFINITE = 3
+INIT_TRUNK_PREFIXES = ("encoder.enc.", "encoder.down.", "encoder.stem.")   # --init-from: WARNING if fresh
 
 
 def _seed_for(seed, step, stream):
@@ -229,10 +240,31 @@ def build_parser():
     a("--n-freqs", type=int, default=mc.n_freqs)
     a("--omega0", type=float, default=mc.omega0)
     a("--deformation", default=mc.deformation, help="centered_disp (default) or svf_coarse")
-    a("--svf-factor", type=int, default=mc.svf_factor, help="svf_coarse: velocity grid factor (a CNN level)")
+    a("--svf-factor", type=int, default=mc.svf_factor,
+      help="svf_coarse: velocity grid factor (a CNN level, or 1 = the 1 mm velocity head)")
     a("--svf-steps", type=int, default=mc.svf_steps, help="svf_coarse: scaling-and-squaring steps (0-12)")
     a("--svf-residual", type=int, choices=(0, 1), default=int(mc.svf_residual),
       help="svf_coarse: 1 = centred INR residual on top of the coarse SVF, 0 = coarse SVF only")
+    a("--fullres-chunk", type=int, default=4,
+      help="svf_factor 1: subjects per checkpointed chunk of the 1 mm velocity head / integration (and of the "
+           "recursive pre-warp)")
+    # Cascades (cascade design 11.1)
+    a("--cascade", default="none", choices=CC.MODES,
+      help="frozen: train a stage 2 on groups pre-warped by --stage1-checkpoint; recursive: one shared model, "
+           "--passes passes")
+    a("--stage1-checkpoint", default=None, metavar="PATH",
+      help="--cascade frozen: the stage-1 svf_coarse checkpoint (required on a fresh run, embedded afterwards)")
+    a("--passes", type=int, default=None, help="--cascade recursive: passes K in [2, %d] (default 2)" % CC.MAX_PASSES)
+    a("--recursive-grad", default=None, choices=CC.GRAD_MODES,
+      help="--cascade recursive: gradients through every pass (full, default) or only the last (detach)")
+    a("--init-from", default=None, metavar="PATH",
+      help="fresh run: initialise the weights from this checkpoint (strict for the same ModelConfig, else every "
+           "name-and-shape match)")
+    # Validation options
+    a("--val-subject-pairs", action="store_true", help="add the subject-space pair keys (spair_*, inv_residual_mm)")
+    a("--val-at-start", action="store_true", help="fresh run: validate once at step 0 (best.pt not updated)")
+    a("--val-parcels", default="none", metavar="SET",
+      help="parcel Dice keys with labels_<SET>.npy and <export_root>/%s (none = off)" % LUT_NAME)
     # LossConfig: every field as --<name with dashes>
     for f in dc_fields(LossConfig):
         a("--" + f.name.replace("_", "-"), type=type(getattr(lc, f.name)), default=getattr(lc, f.name))
@@ -251,6 +283,73 @@ def model_config_from_args(args):
 
 def loss_config_from_args(args):
     return LossConfig(**{f.name: getattr(args, f.name) for f in dc_fields(LossConfig)})
+
+
+def check_cascade_args(args, cfg):
+    """Command-level cascade / new-flag checks (design 11.1); raises ValueError."""
+    mode = args.cascade
+    if isinstance(args.fullres_chunk, bool) or args.fullres_chunk < 1:
+        raise ValueError("--fullres-chunk must be >= 1, got %r" % args.fullres_chunk)
+    if args.stage1_checkpoint is not None and mode != "frozen":
+        raise ValueError("--stage1-checkpoint is only for --cascade frozen (got --cascade %s)" % mode)
+    if mode != "recursive" and (args.passes is not None or args.recursive_grad is not None):
+        raise ValueError("--passes / --recursive-grad are only for --cascade recursive (got --cascade %s)" % mode)
+    if args.passes is not None and not 2 <= args.passes <= CC.MAX_PASSES:
+        raise ValueError("--passes must be in [2, %d], got %d" % (CC.MAX_PASSES, args.passes))
+    if mode == "frozen":
+        if cfg.deformation != "svf_coarse":
+            raise ValueError("--cascade frozen needs a svf_coarse stage 2 (--deformation svf_coarse), got %s"
+                             % cfg.deformation)
+        if int(cfg.svf_steps) < 1:
+            raise ValueError("--cascade frozen needs --svf-steps >= 1 (svf_steps 0 has no exp and no factorised "
+                             "inverse), got %d" % cfg.svf_steps)
+    elif mode == "recursive":
+        CC.check_recursive(cfg)
+
+
+def cascade_settings_from_args(args):
+    """The command's CascadeConfig run settings (mode, passes, recursive_grad; no stage-1 fields)."""
+    if args.cascade == "frozen":
+        return CC.CascadeConfig(mode="frozen", passes=2)
+    if args.cascade == "recursive":
+        return CC.CascadeConfig(mode="recursive", passes=2 if args.passes is None else int(args.passes),
+                                recursive_grad=args.recursive_grad or "full")
+    return CC.CascadeConfig()
+
+
+def init_from_plan(ck, cfg, ref_shapes):
+    """--init-from (design 9.3): (mode 'strict' | 'partial', copied names, fresh names) for the
+    checkpoint dict ``ck`` and a model of ``cfg`` with state_dict shapes ``ref_shapes`` {name:
+    shape}. Strict if the checkpoint's ModelConfig equals ``cfg`` (its state_dict must then match
+    completely), else every name-and-shape match is copied. ValueError for a checkpoint without
+    a state_dict, a strict mismatch or zero matches."""
+    if not isinstance(ck, dict) or not isinstance(ck.get("model"), dict):
+        raise ValueError("needs a 'model' state_dict")
+    src = ck["model"]
+    try:
+        same = ModelConfig.from_dict(ck["model_config"]).to_dict() == cfg.to_dict()
+    except (KeyError, TypeError, ValueError):
+        same = False
+    copied = [k for k, shape in ref_shapes.items()
+              if torch.is_tensor(src.get(k)) and tuple(src[k].shape) == tuple(shape)]
+    have = set(copied)
+    fresh = [k for k in ref_shapes if k not in have]
+    if same:
+        if fresh or set(src) != set(ref_shapes):
+            raise ValueError("same ModelConfig as this command but the state_dict does not match it (missing or "
+                             "reshaped: %s; unexpected: %s)" % (fresh[:5], sorted(set(src) - set(ref_shapes))[:5]))
+        return "strict", copied, fresh
+    if not copied:
+        raise ValueError("no parameter or buffer matches this command's model by name and shape")
+    return "partial", copied, fresh
+
+
+def apply_init_from(model, src, mode, copied):
+    """Load the --init-from weights ``src`` (a state_dict) into ``model`` (`init_from_plan`)."""
+    if mode == "strict":
+        model.load_state_dict(src, strict=True)
+    else:
+        model.load_state_dict({k: src[k] for k in copied}, strict=False)
 
 
 def git_sha():
@@ -328,6 +427,7 @@ def run(argv=None):
         if loss_cfg.lambda_smooth_coarse > 0 and not DEFORMATION_MODELS[cfg.deformation].has_coarse:
             raise ValueError("--lambda-smooth-coarse > 0 needs a deformation with a coarse field (svf_coarse), "
                              "got --deformation %s" % cfg.deformation)
+        check_cascade_args(args, cfg)
     except ValueError as e:
         print("error: %s" % e, file=sys.stderr)
         return EXIT_CONFIG_MISMATCH
@@ -347,9 +447,46 @@ def run(argv=None):
                     loss_cfg.fold_tau)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
-    os.makedirs(ckpt_dir, exist_ok=True)
     last_path, best_path = os.path.join(ckpt_dir, "last.pt"), os.path.join(ckpt_dir, "best.pt")
     metrics_path = os.path.join(run_dir, "metrics.jsonl")
+
+    # Startup checks of the new options (design 11.1): exit 2 before anything is written.
+    fresh = not os.path.isfile(last_path)
+    frozen, parcel_table, parcel_files, init_src, init_info = None, None, None, None, None
+    try:
+        if args.cascade == "frozen" and fresh:
+            if args.stage1_checkpoint is None:
+                raise ValueError("--cascade frozen needs --stage1-checkpoint on a fresh run")
+            frozen = CC.FrozenStage.from_checkpoint(os.path.abspath(args.stage1_checkpoint), device)
+            CC.check_frozen_pair(frozen.model.cfg, cfg)
+        if args.val_parcels != "none":
+            try:
+                parcel_table = read_label_table(os.path.join(args.export_root, LUT_NAME), args.val_parcels)
+                parcel_files = case_files(read_manifest(os.path.join(args.export_root, MANIFEST_NAME)),
+                                          args.export_root, "val", args.val_parcels, shape=cfg.grid_shape)
+            except (OSError, ValueError) as e:
+                raise ValueError("--val-parcels %s: %s" % (args.val_parcels, e))
+        if args.init_from is not None and fresh:
+            try:
+                init_ck = compat.torch_load(args.init_from)
+            except Exception as e:  # missing, unreadable or not a torch file
+                raise ValueError("--init-from %s: cannot load: %s" % (args.init_from, e))
+            with torch.random.fork_rng(devices=[]):     # shapes of this command's model (CPU, RNG untouched)
+                ref = build_model(cfg, fullres_chunk=args.fullres_chunk)
+                ref_shapes = {k: tuple(v.shape) for k, v in ref.state_dict().items()}
+                del ref
+            try:
+                mode, copied, fresh_names = init_from_plan(init_ck, cfg, ref_shapes)
+            except ValueError as e:
+                raise ValueError("--init-from %s: %s" % (args.init_from, e))
+            init_src = init_ck["model"]
+            init_info = {"path": os.path.abspath(args.init_from), "mode": mode, "copied": len(copied),
+                         "fresh": len(fresh_names), "fresh_names": fresh_names, "copied_names": copied}
+            del init_ck
+    except ValueError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return EXIT_CONFIG_MISMATCH
+    os.makedirs(ckpt_dir, exist_ok=True)
 
     ck = None
     if os.path.isfile(last_path):
@@ -371,6 +508,24 @@ def run(argv=None):
             pass
         if old_loss != loss_cfg.to_dict():
             log.warning("LossConfig differs from the checkpoint's; using this command's")
+        if args.cascade != "none" or ck.get("cascade") is not None:     # design 9.4
+            def _settings(c):
+                return json.dumps({"mode": c.mode, "passes": c.passes, "recursive_grad": c.recursive_grad},
+                                  sort_keys=True)
+            try:
+                old_cascade = (CC.CascadeConfig() if ck.get("cascade") is None
+                               else CC.CascadeConfig.from_dict(ck["cascade"]))
+            except (TypeError, ValueError) as e:
+                print("error: %s: invalid cascade record: %s" % (last_path, e), file=sys.stderr)
+                return EXIT_CONFIG_MISMATCH
+            cmd_cascade = cascade_settings_from_args(args)
+            if not old_cascade.same_run_settings(cmd_cascade):
+                print("error: cascade settings of %s differ from this command:\n  checkpoint: %s\n  command:    %s\n"
+                      "use a new --run-dir or the checkpoint's settings" % (
+                          last_path, _settings(old_cascade), _settings(cmd_cascade)), file=sys.stderr)
+                return EXIT_CONFIG_MISMATCH
+        if args.init_from is not None:
+            log.info("--init-from %s ignored on resume (the weights come from %s)", args.init_from, last_path)
 
     rows = read_manifest(os.path.join(args.export_root, MANIFEST_NAME))
     train_files = case_files(rows, args.export_root, "train", args.label_set, shape=cfg.grid_shape)
@@ -386,7 +541,69 @@ def run(argv=None):
         fg_mask = load_fg_mask(args.fg_mask)
 
     compat.seed_all(args.seed)
-    model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder).to(device)
+    model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder,
+                        fullres_chunk=args.fullres_chunk).to(device)
+    if init_info is not None:           # after seed_all + build_model: the fresh tensors keep the seeded init
+        apply_init_from(model, init_src, init_info["mode"], init_info["copied_names"])
+        del init_src
+        log.info("--init-from %s (%s): %d tensors copied, %d fresh%s", init_info["path"], init_info["mode"],
+                 init_info["copied"], init_info["fresh"],
+                 (": " + ", ".join(init_info["fresh_names"])) if init_info["fresh_names"] else "")
+        if init_info["mode"] == "partial":
+            log.info("--init-from copied: %s", ", ".join(init_info["copied_names"]))
+            trunk = [k for k in init_info["fresh_names"] if k.startswith(INIT_TRUNK_PREFIXES)]
+            if trunk:
+                log.warning("--init-from: encoder trunk tensors keep their fresh initialisation: %s", ", ".join(trunk))
+        init_info = {k: init_info[k] for k in ("path", "mode", "copied", "fresh")}
+
+    runtime, cascade_cfg, ck_extra = None, None, {}
+    if args.cascade != "none":
+        try:
+            if ck is None:
+                if args.cascade == "frozen":
+                    cascade_cfg = CC.CascadeConfig(mode="frozen", passes=2, stage1_source=frozen.source,
+                                                   stage1_step=frozen.step, stage1_fingerprint=frozen.fingerprint)
+                    cascade_cfg.validate()
+                    runtime = CC.CascadeRuntime("frozen", model, frozen=frozen, fullres_chunk=args.fullres_chunk,
+                                                lambda_smooth_coarse=loss_cfg.lambda_smooth_coarse)
+                else:
+                    cascade_cfg = cascade_settings_from_args(args)
+                    cascade_cfg.validate()
+                    runtime = CC.CascadeRuntime("recursive", model, passes=cascade_cfg.passes,
+                                                recursive_grad=cascade_cfg.recursive_grad,
+                                                fullres_chunk=args.fullres_chunk,
+                                                lambda_smooth_coarse=loss_cfg.lambda_smooth_coarse)
+            else:   # resume: the checkpoint's record and (V1) its embedded stage 1, fingerprint-checked
+                cascade_cfg = CC.CascadeConfig.from_dict(ck["cascade"])
+                runtime = CC.load_runtime(ck, model, device, fullres_chunk=args.fullres_chunk,
+                                          lambda_smooth_coarse=loss_cfg.lambda_smooth_coarse)
+                frozen = runtime.frozen
+        except ValueError as e:
+            print("error: %s: %s" % (last_path if ck is not None else "cascade", e), file=sys.stderr)
+            return EXIT_CONFIG_MISMATCH
+        if ck is not None and frozen is not None and args.stage1_checkpoint is not None:
+            try:
+                src_fp = CC.fingerprint(compat.torch_load(args.stage1_checkpoint)["model"])
+            except Exception as e:  # missing, unreadable or without a state_dict
+                log.warning("--stage1-checkpoint %s cannot be read (%s): using the stage 1 embedded in %s",
+                            args.stage1_checkpoint, e, last_path)
+            else:
+                if src_fp != frozen.fingerprint:
+                    log.warning("--stage1-checkpoint %s differs from the stage 1 embedded in %s (fingerprint %s vs "
+                                "%s): continuing with the embedded copy", args.stage1_checkpoint, last_path,
+                                src_fp[:12], frozen.fingerprint[:12])
+        ck_extra["cascade"] = cascade_cfg.to_dict()
+        stage_cfgs = [cfg] if frozen is None else [frozen.model.cfg, cfg]
+        diffeo = CC.diffeomorphic_by_construction(stage_cfgs)
+        if frozen is not None:
+            ck_extra["frozen_stage"] = frozen.embedded()   # fixed weights: one CPU copy for every save
+            log.info("cascade frozen: 2 passes; stage 1 %s (step %s, fingerprint %s), config %s",
+                     cascade_cfg.stage1_source, cascade_cfg.stage1_step, cascade_cfg.stage1_fingerprint,
+                     json.dumps(frozen.model.cfg.to_dict(), sort_keys=True))
+        else:
+            log.info("cascade recursive: %d passes, gradients %s", cascade_cfg.passes, cascade_cfg.recursive_grad)
+        log.info("cascade diffeomorphic_by_construction %s%s", diffeo,
+                 "" if diffeo else " (a stage has the INR residual: its inverse is a fixed-point inversion)")
     sampler = PatchSampler(model.grid, args.patches, args.patch_size, args.patch_spacing, fg_mask,
                            args.fg_fraction, args.seed, align=getattr(args, "patch_align", "off"))
     coarse_mask = None
@@ -398,8 +615,9 @@ def run(argv=None):
         del fg
     trainer = Trainer(model, loss_cfg, sampler, device, lr=args.lr, weight_decay=args.weight_decay,
                       warmup=args.warmup, steps=args.steps, clip=args.clip, amp=args.amp, seed=args.seed,
-                      flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask)
+                      flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask, cascade=runtime)
     step, best = 0, -float("inf")
+    resumed = ck is not None
     if ck is not None:
         trainer.load_state_dict(ck)
         step = int(ck["step"])
@@ -409,42 +627,66 @@ def run(argv=None):
         log.info("resumed from %s at step %d", last_path, step)
     del ck
 
-    _atomic_json({"args": vars(args), "model_config": cfg.to_dict(), "loss_config": loss_cfg.to_dict(),
-                  "git_sha": git_sha(), "torch": torch.__version__, "device": str(device),
-                  "n_parameters": model.n_parameters(), "n_train": len(train_files), "n_val": len(val_files),
-                  "resumed_at_step": step, "k_points": args.patches * args.patch_size ** 3},
-                 os.path.join(run_dir, "config.json"))
+    config = {"args": vars(args), "model_config": cfg.to_dict(), "loss_config": loss_cfg.to_dict(),
+              "git_sha": git_sha(), "torch": torch.__version__, "device": str(device),
+              "n_parameters": model.n_parameters(), "n_train": len(train_files), "n_val": len(val_files),
+              "resumed_at_step": step, "k_points": args.patches * args.patch_size ** 3}
+    if runtime is not None:
+        config.update(cascade=cascade_cfg.to_dict(), diffeomorphic_by_construction=diffeo)
+    if init_info is not None:
+        config["init_from"] = init_info
+    elif resumed:       # keep the record of the first start
+        try:
+            with open(os.path.join(run_dir, "config.json")) as f:
+                old_init = json.load(f).get("init_from")
+        except (OSError, ValueError):
+            old_init = None
+        if old_init is not None:
+            config["init_from"] = old_init
+    _atomic_json(config, os.path.join(run_dir, "config.json"))
 
     val_groups = build_val_groups(val_files, args.val_n, args.val_groups)
     if not val_groups:
         log.warning("no validation groups (need >= 2 val cases)")
+    if parcel_table is not None and val_groups:
+        try:
+            attach_parcels(val_groups, parcel_files)
+        except ValueError as e:
+            print("error: --val-parcels %s: %s" % (args.val_parcels, e), file=sys.stderr)
+            return EXIT_CONFIG_MISMATCH
 
     def save_last():
         _atomic_save(dict(trainer.state_dict(), step=step, best=best, model_config=cfg.to_dict(),
-                          loss_config=loss_cfg.to_dict(), args=vars(args), rng=_rng_state()), last_path)
+                          loss_config=loss_cfg.to_dict(), args=vars(args), rng=_rng_state(), **ck_extra), last_path)
 
     def write(rec):
         with open(metrics_path, "a") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
 
-    def run_validation():
+    def run_validation(update_best=True):
         nonlocal best
         if not val_groups:
             return
         t0 = time.time()
         res = validate(model, val_groups, model.grid, device, ncc_window=loss_cfg.ncc_window,
-                       n_classes=args.n_classes, point_chunk=args.val_point_chunk)
+                       n_classes=args.n_classes, point_chunk=args.val_point_chunk, cascade=runtime,
+                       subject_pairs=args.val_subject_pairs, parcels=parcel_table)
         rec = dict(res, type="val", step=step, val_s=time.time() - t0)
         write(rec)
         log.info("val step %d: %s", step, " ".join("%s=%.4f" % (k[4:], v) for k, v in sorted(res.items())))
-        if math.isfinite(res["val/pair_dice"]) and res["val/pair_dice"] > best:
+        if update_best and math.isfinite(res["val/pair_dice"]) and res["val/pair_dice"] > best:
             best = res["val/pair_dice"]
             _atomic_save(dict(trainer.state_dict(), step=step, best=best, model_config=cfg.to_dict(),
-                              loss_config=loss_cfg.to_dict(), args=vars(args)), best_path)
+                              loss_config=loss_cfg.to_dict(), args=vars(args), **ck_extra), best_path)
 
     if step >= args.steps:
         log.info("already at step %d >= --steps %d", step, args.steps)
         return 0
+    if args.val_at_start:
+        if resumed:
+            log.info("--val-at-start ignored on resume (step %d)", step)
+        else:
+            run_validation(update_best=False)
 
     workers = default_workers() if args.workers is None else args.workers
     batches = GroupBatchSampler(len(train_files), args.group_size, args.seed, start_step=step)

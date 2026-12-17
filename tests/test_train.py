@@ -1,4 +1,5 @@
 import json
+import math
 import os
 import subprocess
 import sys
@@ -232,3 +233,268 @@ def test_train_resume_is_exact(export, tmp_path):
     for k in sa:
         assert torch.allclose(sa[k], sb[k], rtol=1e-5, atol=1e-6), k
     assert [r["step"] for r in _records(a, "val")] == [8]   # validation at the end
+
+
+# ------------------------------------------------------------------ cascades (cascade design 9, 11.1, 12)
+NORES = SVF + ["--svf-residual", "0", "--lambda-smooth", "0", "--lambda-fold", "0", "--lambda-smooth-coarse", "1"]
+VAL = ["--val-every", "2", "--val-subject-pairs", "--val-parcels", "synthfine", "--val-at-start"]
+
+
+@pytest.fixture(scope="module")
+def fine_export(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("export_fine"))
+    write_npy_export(root, n_train=7, n_val=3, shape=SHAPE, seed=3, fine_labels=True)
+    return root
+
+
+@pytest.fixture(scope="module")
+def stage1(fine_export, tmp_path_factory):
+    """2-step svf stage-1 checkpoints: 'nores' (x2-like) and 'res' (with the INR residual)."""
+    root = tmp_path_factory.mktemp("stage1")
+    _ok(_train(fine_export, root / "nores", "--steps", "2", "--val-every", "0", *NORES))
+    _ok(_train(fine_export, root / "res", "--steps", "2", "--val-every", "0", *SVF, "--lambda-smooth-coarse", "1"))
+    return {k: os.path.join(str(root), k, "ckpt", "last.pt") for k in ("nores", "res")}
+
+
+def _ck(run, name="last.pt"):
+    return compat.torch_load(os.path.join(str(run), "ckpt", name))
+
+
+def _config(run):
+    with open(os.path.join(str(run), "config.json")) as f:
+        return json.load(f)
+
+
+def _cascade_args(name, stage1):
+    return {
+        "v1_f2_nores": ["--cascade", "frozen", "--stage1-checkpoint", stage1["nores"]] + NORES,
+        "v1_f2_res": ["--cascade", "frozen", "--stage1-checkpoint", stage1["res"]] + SVF + ["--lambda-smooth-coarse", "1"],
+        "v1_f1_nores": ["--cascade", "frozen", "--stage1-checkpoint", stage1["nores"]] + NORES
+        + ["--svf-factor", "1", "--fullres-chunk", "1"],
+        "v2_full": ["--cascade", "recursive"] + NORES,
+        "v2_detach": ["--cascade", "recursive", "--recursive-grad", "detach", "--passes", "3"] + NORES,
+    }[name]
+
+
+@pytest.mark.parametrize("name", ["v1_f2_nores", "v1_f2_res", "v1_f1_nores", "v2_full", "v2_detach"])
+def test_train_cli_cascade_variants(fine_export, stage1, tmp_path, name):
+    """T11: every variant trains 2 steps, validates at step 0 and 2 with every new key, writes the
+    cascade checkpoint keys; best.pt only from the step-2 validation."""
+    from inrgroup.validate import metric_names
+    run = tmp_path / name
+    res = _train(fine_export, run, "--steps", "2", *VAL, *_cascade_args(name, stage1))
+    _ok(res)
+    passes = 3 if name == "v2_detach" else 2
+    frozen = name.startswith("v1")
+    assert ("cascade frozen: 2 passes" if frozen else "cascade recursive: %d passes" % passes) in res.stderr
+    diffeo = name != "v1_f2_res"
+    assert "cascade diffeomorphic_by_construction %s" % diffeo in res.stderr
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["prewarp_nonfinite"] == 0
+        for k in range(1, passes + 1):
+            assert math.isfinite(r["pass%d_disp_mm" % k])
+        for k in range(1, passes):
+            # coarse smoothness of the earlier passes only where they are tracked (V2 full)
+            assert (("loss_smooth_coarse_pass%d" % k) in r) == (name == "v2_full")
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    for m in metric_names(subject_pairs=True, parcels=True):
+        for suffix in ("", "_identity", "_pass1"):
+            assert "val/%s%s" % (m, suffix) in val[0] and "val/%s%s" % (m, suffix) in val[1], m + suffix
+    assert all(math.isfinite(val[1]["val/" + m]) for m in ("spair_dice", "parcel_pair_dice", "pair_dice"))
+    ck, best = _ck(run), _ck(run, "best.pt")
+    assert best["step"] == 2 and best["best"] == val[1]["val/pair_dice"]
+    for c in (ck, best):
+        assert c["cascade"]["mode"] == ("frozen" if frozen else "recursive")
+        assert c["cascade"]["passes"] == passes
+        assert ("frozen_stage" in c) == frozen
+    cfg = _config(run)
+    assert cfg["cascade"] == ck["cascade"] and cfg["diffeomorphic_by_construction"] is diffeo
+    if frozen:
+        src = compat.torch_load(stage1["res" if name == "v1_f2_res" else "nores"])
+        from inrgroup.cascade import fingerprint
+        assert ck["cascade"]["stage1_fingerprint"] == ck["frozen_stage"]["fingerprint"] == fingerprint(src["model"])
+        assert ck["cascade"]["stage1_source"] == os.path.abspath(stage1["res" if name == "v1_f2_res" else "nores"])
+        assert ck["cascade"]["stage1_step"] == 2 and ck["frozen_stage"]["model_config"] == src["model_config"]
+        assert not any(k.startswith("frozen") for k in ck["model"])     # stage 1 is not part of the trained model
+    else:
+        assert ck["cascade"]["recursive_grad"] == ("detach" if name == "v2_detach" else "full")
+
+
+@pytest.mark.parametrize("name", ["v1_f2_nores", "v2_full"])
+def test_train_cascade_resume_is_exact(fine_export, stage1, tmp_path, name):
+    """AC 10: --max-steps-this-run 2 then the same command == one uninterrupted 4-step run."""
+    args = ["--steps", "4", "--val-every", "0", "--ckpt-every", "100"] + _cascade_args(name, stage1)
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total", "pass1_disp_mm", "pass2_disp_mm"):
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+    assert sa["cascade"] == sb["cascade"]
+
+
+def test_train_cli_cascade_resume_checks(fine_export, stage1, tmp_path):
+    """AC 4 / AC 10 CLI part: changed cascade settings exit 2; a tampered embedded stage 1 exits 2
+    ('corrupt'); a changed or unreadable --stage1-checkpoint warns and the embedded copy is used;
+    a cascade checkpoint is no stage 1."""
+    v1 = tmp_path / "v1"
+    v1_args = _cascade_args("v1_f2_nores", stage1)
+    _ok(_train(fine_export, v1, "--steps", "2", "--val-every", "0", *v1_args))
+    fp = _ck(v1)["frozen_stage"]["fingerprint"]
+    for extra in (["--cascade", "recursive"] + NORES, NORES):
+        res = _train(fine_export, v1, "--steps", "3", "--val-every", "0", *extra)
+        assert res.returncode == 2 and "cascade settings" in res.stderr, res.stderr[-2000:]
+        assert '"mode": "frozen"' in res.stderr
+    assert _ck(v1)["step"] == 2
+
+    v2 = tmp_path / "v2"
+    _ok(_train(fine_export, v2, "--steps", "2", "--val-every", "0", *_cascade_args("v2_full", stage1)))
+    for extra in (["--passes", "3"], ["--recursive-grad", "detach"]):
+        res = _train(fine_export, v2, "--steps", "3", "--val-every", "0", "--cascade", "recursive", *extra, *NORES)
+        assert res.returncode == 2 and "cascade settings" in res.stderr, res.stderr[-2000:]
+    res = _train(fine_export, v2, "--steps", "3", "--val-every", "0", "--cascade", "frozen",
+                 "--stage1-checkpoint", stage1["nores"], *NORES)
+    assert res.returncode == 2 and "cascade settings" in res.stderr
+    assert _ck(v2)["step"] == 2
+
+    # A cascade checkpoint as stage 1 of a fresh run.
+    res = _train(fine_export, tmp_path / "nested", "--steps", "1", "--cascade", "frozen", "--stage1-checkpoint",
+                 os.path.join(str(v1), "ckpt", "last.pt"), *NORES)
+    assert res.returncode == 2 and "nested" in res.stderr
+    assert not os.path.exists(os.path.join(str(tmp_path / "nested"), "ckpt"))
+
+    # Changed source: one WARNING, the run continues with the embedded copy.
+    other = list(v1_args)
+    other[other.index("--stage1-checkpoint") + 1] = stage1["res"]
+    res = _train(fine_export, v1, "--steps", "3", "--val-every", "0", *other)
+    _ok(res)
+    assert res.stderr.count("differs from the stage 1 embedded") == 1
+    assert _ck(v1)["step"] == 3 and _ck(v1)["frozen_stage"]["fingerprint"] == fp
+    other[other.index("--stage1-checkpoint") + 1] = str(tmp_path / "gone.pt")
+    res = _train(fine_export, v1, "--steps", "4", "--val-every", "0", *other)
+    _ok(res)
+    assert res.stderr.count("cannot be read") == 1 and _ck(v1)["step"] == 4
+    # The same source again: silent.
+    res = _train(fine_export, v1, "--steps", "5", "--val-every", "0", *v1_args)
+    _ok(res)
+    assert "embedded" not in res.stderr
+
+    # Tampered embedded stage 1 -> exit 2 'corrupt', checkpoint untouched.
+    path = os.path.join(str(v1), "ckpt", "last.pt")
+    ck = compat.torch_load(path)
+    key = sorted(ck["frozen_stage"]["model"])[0]
+    ck["frozen_stage"]["model"][key] = ck["frozen_stage"]["model"][key] + 1.0
+    torch.save(ck, path)
+    res = _train(fine_export, v1, "--steps", "6", "--val-every", "0", *v1_args)
+    assert res.returncode == 2 and "corrupt" in res.stderr, res.stderr[-2000:]
+    assert _ck(v1)["step"] == 5
+
+
+def test_train_cli_cascade_startup_errors(export, fine_export, stage1, tmp_path):
+    """Design 11.1: every startup error exits 2 before anything is written (no ckpt dir)."""
+    cd = tmp_path / "cd"
+    _ok(_train(fine_export, cd, "--steps", "1", "--val-every", "0"))
+    steps0 = str(tmp_path / "steps0.pt")
+    ck = compat.torch_load(stage1["nores"])
+    ck["model_config"]["svf_steps"] = 0
+    torch.save(ck, steps0)
+    zero = str(tmp_path / "zero.pt")
+    torch.save({"model": {"foo": torch.zeros(2)}}, zero)
+    frozen = ["--cascade", "frozen", "--stage1-checkpoint"]
+    cases = [
+        (["--cascade", "frozen"] + NORES, "--stage1-checkpoint"),
+        (frozen + [str(tmp_path / "missing.pt")] + NORES, "cannot load"),
+        (frozen + [os.path.join(str(cd), "ckpt", "last.pt")] + NORES, "svf_coarse"),
+        (frozen + [stage1["nores"], "--spacing", "1.5"] + NORES, "grid"),
+        (frozen + [steps0] + NORES, "svf_steps"),
+        (frozen + [stage1["nores"]], "svf_coarse"),                       # centered_disp stage 2
+        (frozen + [stage1["nores"]] + NORES + ["--svf-steps", "0"], "svf-steps"),
+        (["--cascade", "recursive"] + SVF, "residual"),
+        (["--cascade", "recursive"] + NORES + ["--svf-factor", "1"], "svf_factor"),
+        (["--cascade", "recursive"] + NORES + ["--svf-steps", "0"], "svf_steps"),
+        (["--cascade", "recursive", "--passes", "5"] + NORES, "--passes"),
+        (["--passes", "2"] + NORES, "--passes"),
+        (["--recursive-grad", "full"] + NORES, "--recursive-grad"),
+        (["--stage1-checkpoint", stage1["nores"]] + NORES, "--stage1-checkpoint"),
+        (["--fullres-chunk", "0"], "--fullres-chunk"),
+        (["--val-parcels", "nosuchset"], "nosuchset"),
+        (["--init-from", str(tmp_path / "missing.pt")], "cannot load"),
+        (["--init-from", zero], "no parameter"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra
+    # --val-parcels on an export without label_luts.json
+    run = tmp_path / "nolut"
+    res = _train(export, run, "--steps", "1", "--val-parcels", "synthfine")
+    assert res.returncode == 2 and "label_luts.json" in res.stderr and not os.path.exists(str(run))
+
+
+def test_train_cli_init_from(fine_export, stage1, tmp_path):
+    """T10: strict (same config: the weights equal the source), partial (factor 1 from a factor-2
+    source: the encoder trunk copied, vel_head / full_stem keep the seeded init), resume ignores it."""
+    src = compat.torch_load(stage1["nores"])
+    strict = tmp_path / "strict"
+    res = _train(fine_export, strict, "--steps", "2", "--val-every", "0", "--max-steps-this-run", "0",
+                 "--init-from", stage1["nores"], *NORES)
+    _ok(res)
+    ck = _ck(strict)
+    assert ck["step"] == 0 and set(ck["model"]) == set(src["model"])
+    assert all(torch.equal(ck["model"][k], src["model"][k]) for k in src["model"])
+    rec = _config(strict)["init_from"]
+    assert rec == {"path": os.path.abspath(stage1["nores"]), "mode": "strict", "copied": len(src["model"]),
+                   "fresh": 0}
+    assert "(strict): %d tensors copied, 0 fresh" % len(src["model"]) in res.stderr
+    assert "encoder trunk" not in res.stderr
+    res = _train(fine_export, strict, "--steps", "1", "--val-every", "0", "--init-from", stage1["nores"], *NORES)
+    _ok(res)
+    assert "ignored on resume" in res.stderr and _config(strict)["init_from"] == rec
+
+    f1 = NORES + ["--svf-factor", "1", "--fullres-chunk", "1"]
+    partial, plain = tmp_path / "partial", tmp_path / "plain"
+    res = _train(fine_export, partial, "--steps", "2", "--val-every", "0", "--max-steps-this-run", "0",
+                 "--init-from", stage1["nores"], *f1)
+    _ok(res)
+    assert "encoder trunk" not in res.stderr
+    _ok(_train(fine_export, plain, "--steps", "2", "--val-every", "0", "--max-steps-this-run", "0", *f1))
+    p, q = _ck(partial)["model"], _ck(plain)["model"]
+    trunk = [k for k in p if k.startswith(("encoder.enc.", "encoder.down.", "encoder.stem."))]
+    assert trunk and all(torch.equal(p[k], src["model"][k]) for k in trunk)
+    s = src["model"]
+    fresh = [k for k in p if k not in s or tuple(s[k].shape) != tuple(p[k].shape)]
+    assert any(k.startswith("encoder.full_stem.") for k in fresh)
+    assert any(k.startswith("encoder.vel_head.") for k in fresh)
+    assert all(k.startswith(("encoder.vel_head.", "encoder.full_stem.")) for k in fresh)
+    assert all(torch.equal(p[k], q[k]) for k in fresh)               # the seeded fresh init
+    assert all(torch.equal(p[k], s[k]) for k in p if k not in fresh)  # every name-and-shape match copied
+    rec = _config(partial)["init_from"]
+    assert rec["mode"] == "partial" and rec["fresh"] == len(fresh) and rec["copied"] == len(p) - len(fresh)
+
+
+def test_train_cli_val_at_start_plain(fine_export, tmp_path):
+    """--val-at-start (any model): a step-0 val record without best.pt; ignored on resume."""
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", "--val-every", "2", "--val-at-start", "--max-steps-this-run", "0")
+    _ok(res)
+    assert [r["step"] for r in _records(run, "val")] == [0]
+    assert not os.path.exists(os.path.join(str(run), "ckpt", "best.pt"))
+    res = _train(fine_export, run, "--steps", "2", "--val-every", "2", "--val-at-start")
+    _ok(res)
+    assert "--val-at-start ignored on resume" in res.stderr
+    assert [r["step"] for r in _records(run, "val")] == [0, 2]
+    assert _ck(run, "best.pt")["step"] == 2
+    assert "cascade" not in _ck(run) and "cascade" not in _config(run)
