@@ -656,6 +656,61 @@ def test_runtime_arguments_and_load_runtime(tmp_path):
         C.load_runtime({"cascade": C.CascadeConfig("recursive", 2, "full").to_dict()}, _svf(residual=True), "cpu")
 
 
+# ------------------------------------------------------------------ T2: dense composition vs the evaluator
+@pytest.mark.parametrize("mode", ["frozen", "recursive3"])
+def test_dense_fields_composition_matches_evaluator(device, mode, monkeypatch):
+    """CascadeRuntime.dense_fields fwd / inv vs the evaluator's fields.compose of the per-pass
+    dense fields (captured from dense_maps / invert) in voxel units: fwd = compose(... compose(d_K,
+    d_{K-1}) ..., d_1), inv = compose(... compose(e_1, e_2) ..., e_K)."""
+    from tests.test_coords import _sibling_fields
+    ef = _sibling_fields()
+    if ef is None:
+        pytest.skip("sibling evaluator (brain-group-rad) not found")
+    images, _ = _group(device=device)
+    if mode == "frozen":
+        s1 = _svf(vel_std=0.5).to(device)
+        s2 = _svf(residual=True, seed=3, vel_std=0.5, dec_std=0.2).to(device)
+        rt, stages = C.CascadeRuntime("frozen", s2, frozen=C.FrozenStage(s1)), [s1, s2]
+    else:      # vel_std 0.2: per-pass |d| max ~3 mm (0.5 gives ~7.5 mm on the 24-voxel grid)
+        m = _svf(vel_std=0.2).to(device)
+        rt, stages = C.CascadeRuntime("recursive", m, passes=3), [m]
+    ds, es = [], []
+    real_dense = FL.dense_maps
+
+    def dense_spy(*a, **k):
+        out = real_dense(*a, **k)
+        ds.append((out[0] if isinstance(out, tuple) else out).detach().clone())
+        return out
+
+    monkeypatch.setattr(FL, "dense_maps", dense_spy)
+    for s in stages:
+        def inv_spy(*a, _real=s.deformation.invert, **k):
+            e, st = _real(*a, **k)
+            es.append(e.detach().clone())
+            return e, st
+        monkeypatch.setattr(s.deformation, "invert", inv_spy)
+    cf = rt.dense_fields(images, inverses=True)
+    k_passes = 2 if mode == "frozen" else 3
+    assert len(ds) == k_passes and len(es) == k_passes * N
+    sp = np.asarray(stages[0].grid.spacing, np.float32)
+    err_f = err_i = 0.0
+    for i in range(N):
+        d = [ds[k][i].cpu().numpy() / sp for k in range(k_passes)]
+        e = [es[k * N + i].cpu().numpy() / sp for k in range(k_passes)]
+        f_ref = d[-1]
+        for k in range(k_passes - 2, -1, -1):
+            f_ref = ef.compose(f_ref, d[k])
+        i_ref = e[0]
+        for k in range(1, k_passes):
+            i_ref = ef.compose(i_ref, e[k])
+        err_f = max(err_f, float(np.abs((cf.fwd[i].cpu().numpy() / sp - f_ref) * sp).max()))
+        err_i = max(err_i, float(np.abs((cf.inv[i].cpu().numpy() / sp - i_ref) * sp).max()))
+    print("\nT2 %s %s: dense_fields vs evaluator compose fwd %.2e, inv %.2e mm (|d_2| max %.3f)" % (
+        mode, device.type, err_f, err_i, _max(ds[1])))
+    assert torch.equal(cf.pass1_fwd, ds[0]) and _max(ds[1]) > 0.1
+    assert err_f <= 1e-5 and err_i <= 1e-5
+
+
 @pytest.mark.parametrize("factor2,residual2", [(1, False), (2, True)], ids=["f1_nores", "f2_res"])
 def test_v1_train_step_finite(device, factor2, residual2):
     """V1 with a factor-1 (1 mm velocity head) or a residual stage 2: one finite train step,

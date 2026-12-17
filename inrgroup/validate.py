@@ -23,27 +23,50 @@ space, and
 * ``centrality_mm``: max over voxels of |mean_i d_i| (a numerics check of the centering).
 The same metrics with zero fields (``<metric>_identity``) are computed once per group and
 cached on the `ValGroup`. Values are averaged over the groups; keys ``val/<metric>``.
+
+Opt-in keys (cascade design 8; `validate` with its default arguments runs only the keys above):
+* ``subject_pairs``: the subject-space pair keys of `subject_pair_metrics` (``spair_dice``,
+  ``spair_fold_pct``, ``inv_residual_mm``) through u_ij = compose_mm(inv_j, fwd_i);
+* ``parcels`` (a `parcels.read_label_table` table, parcel maps attached by `attach_parcels`): the
+  template-space parcel keys of `parcel_template_metrics` and, with ``subject_pairs``, the
+  subject-space ``parcel_spair_dice`` / ``parcel_spair_dice_cortical``;
+* ``cascade`` (a `cascade.CascadeRuntime`): every key of the composed fields of
+  `CascadeRuntime.dense_fields` and ``<key>_pass1`` of the pass-1 / stage-1 field alone (cached on
+  the `ValGroup` for a frozen stage 1, recomputed for a recursive model).
+New keys get ``_identity`` versions from zero fields (cached on the `ValGroup` next to today's).
 """
 import logging
 import math
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 from . import fields as FL
-from .dataio import GroupDataset, collate_group
+from . import parcels as PA
+from . import recenter as RC
+from .dataio import GroupDataset, collate_group, load_case
 
 log = logging.getLogger("inrgroup.validate")
 
 METRICS = ("pair_dice", "tmpl_dice_loo", "fold_pct", "lncc_tmpl", "centrality_mm", "lncc_tmpl_incl", "lncc_tmpl_sib",
            "neardet_pct", "neardet02_pct")
+SPAIR_METRICS = ("spair_dice", "spair_fold_pct", "inv_residual_mm")
+PARCEL_METRICS = ("parcel_pair_dice", "parcel_pair_dice_cortical", "parcel_tmpl_dice_loo",
+                  "parcel_tmpl_dice_loo_cortical")
+PARCEL_SPAIR_METRICS = ("parcel_spair_dice", "parcel_spair_dice_cortical")
 NEARDET_TAUS = {"neardet_pct": 0.3, "neardet02_pct": 0.2}
 SIB_ROI_THRESHOLD = 1e-3
+INVERT_ITERS, INVERT_TOL = 50, 1e-4
 
 
 class ValGroup:
     """One validation group: images [N, 1, X, Y, Z] float32 and labels [N, X, Y, Z] uint8 (CPU),
-    and the cached identity metrics."""
+    and the cached identity metrics. ``parcels``: optional parcel maps [N, X, Y, Z] uint8 (CPU,
+    `attach_parcels`); ``pass1``: the cached stage-1 metrics of a frozen cascade (`validate`)."""
+
+    parcels = None
+    pass1 = None
 
     def __init__(self, images, labels, names=None):
         if images.shape[0] < 2:
@@ -78,6 +101,26 @@ def build_val_groups(files, val_n=8, val_groups=2):
         images, labels = collate_group([ds[k + j] for j in range(len(c))])
         groups.append(ValGroup(images, labels, [f[0] for f in c]))
         k += len(c)
+    return groups
+
+
+def attach_parcels(groups, parcel_files):
+    """Set ``g.parcels`` (uint8 [N, X, Y, Z] CPU) of the groups of `build_val_groups` from
+    ``parcel_files`` (`dataio.case_files` of the same split with the parcel label set): the label
+    maps of the same cases in the same order. ValueError if the case ids or shapes differ."""
+    files = list(parcel_files)
+    names = [name for g in groups for name in (g.names or [None] * g.n)]
+    have = [f[0] for f in files[:len(names)]]
+    if have != names:
+        raise ValueError("parcel label cases %s do not match the validation groups %s" % (have[:4], names[:4]))
+    k = 0
+    for g in groups:
+        maps = torch.stack([load_case(files[k + j][1], files[k + j][2])[1] for j in range(g.n)])
+        if tuple(maps.shape) != tuple(g.labels.shape):
+            raise ValueError("parcel maps %s differ in shape from the validation labels %s" % (
+                tuple(maps.shape), tuple(g.labels.shape)))
+        g.parcels = maps
+        k += g.n
     return groups
 
 
@@ -156,10 +199,201 @@ def group_metrics(images, labels, fwd_mm, grid, n_classes=19, ncc_window=9):
             "neardet_pct": mean(near["neardet_pct"]), "neardet02_pct": mean(near["neardet02_pct"])}
 
 
+def _mean_finite(v):
+    v = [x for x in v if not math.isnan(x)]
+    return sum(v) / len(v) if v else float("nan")
+
+
+def subject_pair_metrics(images, labels, fwd, inv, grid, n_classes=19, parcels=None, parcel_table=None):
+    """Subject-space pair metrics of one group (cascade design 8.2; the evaluator's full-pairs
+    definitions with our label set) from dense fwd / inv [N, X, Y, Z, 3] mm (one device): for all
+    ordered pairs i != j the pair map j -> i u_ij = compose_mm(inv_j, fwd_i);
+    * ``spair_dice``: present-masked mean hard Dice over labels 1 .. n_classes - 1 of
+      warp_nearest(labels_i, u_ij) vs labels_j, mean over pairs;
+    * ``spair_fold_pct``: % of voxels of image_j > 0 with det J(u_ij) <= 0, mean over pairs;
+    * ``inv_residual_mm``: mean over subjects of the inverse residual mean
+      |inv(p) + fwd(p + inv(p))| over image_i > 0 (`recenter.pair_residual_stats`);
+    * with ``parcels`` [N, X, Y, Z] and ``parcel_table`` (`parcels.read_label_table`):
+      ``parcel_spair_dice`` / ``parcel_spair_dice_cortical``, the parcel maps of i through u_ij
+      vs those of j (the NaN-aware mean over all / the cortical table ids per pair, then over
+      pairs).
+    Means skip NaN entries (as `group_metrics`)."""
+    grid = FL._grid(grid)
+    n = int(images.shape[0])
+    imgs = images[:, 0] if images.dim() == 5 else images
+    s = torch.tensor(grid.spacing, dtype=torch.float32, device=fwd.device)
+    present = list(range(1, int(n_classes)))
+    use_parc = parcels is not None and parcel_table is not None
+    if use_parc:
+        ids = [int(v) for v in parcel_table["ids"]]
+        cort = np.asarray(parcel_table["cortical"], bool)
+        every = np.ones_like(cort)
+    dice, fold, pdice, pcort = [], [], [], []
+    for i in range(n):
+        for j in range(n):
+            if i == j:
+                continue
+            u = RC.compose_mm(inv[j], fwd[i], grid)
+            wl = FL.warp_nearest(labels[i:i + 1], u[None], grid)[0]
+            dice.append(FL.nanmean(FL.hard_dice_per_label(wl, labels[j], present)))
+            fold.append(FL.folding_pct(FL.jacobian_det_grid(u / s), imgs[j] > 0))
+            if use_parc:
+                wp = FL.warp_nearest(parcels[i:i + 1], u[None], grid)[0]
+                row = FL.hard_dice_per_label(wp, parcels[j], ids).cpu().numpy()[None]
+                pdice.append(float(PA._row_means(row, every)[0]))
+                pcort.append(float(PA._row_means(row, cort)[0]))
+                del wp
+            del u, wl
+    resid = [RC.pair_residual_stats(fwd[i], inv[i], grid, mask=imgs[i] > 0)["residual_mean_mm"] for i in range(n)]
+    out = {"spair_dice": _mean_finite(dice), "spair_fold_pct": _mean_finite(fold),
+           "inv_residual_mm": _mean_finite(resid)}
+    if use_parc:
+        out.update(parcel_spair_dice=_mean_finite(pdice), parcel_spair_dice_cortical=_mean_finite(pcort))
+    return out
+
+
+def parcel_template_metrics(parcels, fwd, grid, table):
+    """Template-space parcel keys of one group (cascade design 8.3, the T2 tool's definitions):
+    parcel maps [N, X, Y, Z] pulled by nearest neighbour through fwd, then `parcels.dice_arrays`
+    + `parcels.group_summary` for the table ids (other ids are ignored)."""
+    wl = FL.warp_nearest(parcels, fwd, grid)
+    summ = PA.group_summary(PA.dice_arrays(wl, table["ids"]), table["cortical"])
+    return {"parcel_" + k: summ[k] for k in ("pair_dice", "pair_dice_cortical", "tmpl_dice_loo",
+                                              "tmpl_dice_loo_cortical")}
+
+
+def metric_names(subject_pairs=False, parcels=False):
+    """The metric names of `validate` with these options (keys val/<name>)."""
+    names = list(METRICS)
+    if parcels:
+        names += PARCEL_METRICS
+    if subject_pairs:
+        names += SPAIR_METRICS
+        if parcels:
+            names += PARCEL_SPAIR_METRICS
+    return tuple(names)
+
+
+def _field_metrics(images, labels, parcels, fwd, inv, grid, n_classes, ncc_window, subject_pairs, table):
+    """`group_metrics` on fwd plus the opt-in keys."""
+    res = group_metrics(images, labels, fwd, grid, n_classes, ncc_window)
+    if table is not None:
+        res.update(parcel_template_metrics(parcels, fwd, grid, table))
+    if subject_pairs:
+        res.update(subject_pair_metrics(images, labels, fwd, inv, grid, n_classes, parcels, table))
+    return res
+
+
+def _identity_extra(g, images, labels, parcels, grid, n_classes, subject_pairs, table):
+    """Add the missing opt-in identity keys (zero fields) to ``g.identity``; returns the parcel
+    ids outside the table found while computing them."""
+    unknown = set()
+    need_parc = table is not None and any(m not in g.identity for m in PARCEL_METRICS)
+    spair = SPAIR_METRICS + (PARCEL_SPAIR_METRICS if table is not None else ())
+    need_spair = subject_pairs and any(m not in g.identity for m in spair)
+    if not (need_parc or need_spair):
+        return unknown
+    zero = torch.zeros((g.n,) + tuple(grid.shape) + (3,), dtype=torch.float32, device=images.device)
+    if need_parc:
+        unknown = set(torch.unique(parcels).tolist()) - set(int(v) for v in table["ids"]) - {0}
+        g.identity.update(parcel_template_metrics(parcels, zero, grid, table))
+    if need_spair:
+        g.identity.update(subject_pair_metrics(images, labels, zero, zero, grid, n_classes, parcels, table))
+    del zero
+    return unknown
+
+
+def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk, encoder_chunk,
+                       cascade, subject_pairs, table):
+    """`validate` with a cascade, subject-space pair keys and / or parcel keys (module docstring)."""
+    grid = grid if grid is not None else model.grid
+    if device is None:
+        device = next(model.parameters()).device
+    device = torch.device(device)
+    subject_pairs = bool(subject_pairs)
+    if table is not None:
+        missing = [k for k, g in enumerate(groups) if g.parcels is None]
+        if missing:
+            raise ValueError("parcel validation keys need parcel maps on every group (attach_parcels); "
+                             "groups without: %s" % missing)
+    names = metric_names(subject_pairs, table is not None)
+    frozen = cascade is not None and cascade.mode == "frozen"
+    per = {m: [] for m in names}
+    ident = {m: [] for m in names}
+    first = {m: [] for m in names}
+    unknown = set()
+    was_training = model.training
+    model.eval()
+    try:
+        for g in groups:
+            images = g.images.to(device)
+            labels = g.labels.to(device)
+            parc = g.parcels.to(device) if table is not None else None
+            if g.identity is None:
+                zero = torch.zeros((g.n,) + tuple(grid.shape) + (3,), dtype=torch.float32, device=device)
+                g.identity = group_metrics(images, labels, zero, grid, n_classes, ncc_window)
+                del zero
+            unknown |= _identity_extra(g, images, labels, parc, grid, n_classes, subject_pairs, table)
+            with torch.no_grad():
+                cf = None
+                if cascade is not None:
+                    cf = cascade.dense_fields(images, encoder_chunk=encoder_chunk, point_chunk=point_chunk,
+                                              subject_chunk=subject_chunk, inverses=subject_pairs, device=device)
+                    fwd, inv = cf.fwd, cf.inv
+                else:
+                    feats = model.encode(images, chunk=encoder_chunk)
+                    fwd, reg = FL.dense_maps(model, feats, grid, point_chunk, subject_chunk, device=device,
+                                             with_parts=True)
+                    inv = None
+                    if subject_pairs:
+                        inv = torch.empty_like(fwd)
+                        for i in range(g.n):
+                            inv[i], _ = model.deformation.invert(feats, i, fwd[i], None if reg is None else reg[i],
+                                                                 grid, INVERT_ITERS, INVERT_TOL,
+                                                                 mask=images[i, 0] > 0)
+                    del feats, reg
+                res = _field_metrics(images, labels, parc, fwd, inv, grid, n_classes, ncc_window, subject_pairs,
+                                     table)
+                if cf is not None:
+                    cached = g.pass1 if frozen else None
+                    if (cached is not None and cached["stage"] is cascade.frozen
+                            and all(m in cached["metrics"] for m in names)):
+                        r1 = cached["metrics"]
+                    else:
+                        r1 = _field_metrics(images, labels, parc, cf.pass1_fwd, cf.pass1_inv, grid, n_classes,
+                                            ncc_window, subject_pairs, table)
+                        if frozen:
+                            g.pass1 = {"stage": cascade.frozen, "metrics": r1}
+                    for m in names:
+                        first[m].append(r1[m])
+                del cf, fwd, inv
+            del images, labels, parc
+            for m in names:
+                per[m].append(res[m])
+                ident[m].append(g.identity[m])
+    finally:
+        model.train(was_training)
+    if unknown:
+        log.warning("validation parcel label ids not in the label table (ignored): %s", sorted(unknown)[:20])
+    out = {}
+    for m in names:
+        out["val/" + m] = sum(per[m]) / len(per[m]) if per[m] else float("nan")
+        out["val/%s_identity" % m] = sum(ident[m]) / len(ident[m]) if ident[m] else float("nan")
+        if cascade is not None:
+            out["val/%s_pass1" % m] = sum(first[m]) / len(first[m]) if first[m] else float("nan")
+    return out
+
+
 def validate(model, groups, grid=None, device=None, ncc_window=9, n_classes=19, point_chunk=131072,
-             subject_chunk=None, encoder_chunk=None):
+             subject_chunk=None, encoder_chunk=None, cascade=None, subject_pairs=False, parcels=None):
     """Dense validation metrics averaged over ``groups`` (list of `ValGroup`): {'val/<m>': v,
-    'val/<m>_identity': v}. The model is put in eval mode and restored afterwards."""
+    'val/<m>_identity': v}. The model is put in eval mode and restored afterwards.
+    ``cascade`` (`cascade.CascadeRuntime` of ``model``), ``subject_pairs`` and ``parcels`` (a
+    `parcels.read_label_table` table; the groups need `attach_parcels`) add the opt-in keys of
+    the module docstring; with the defaults only today's keys are computed, by today's code."""
+    if cascade is not None or subject_pairs or parcels is not None:
+        return _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk,
+                                  encoder_chunk, cascade, subject_pairs, parcels)
     grid = grid if grid is not None else model.grid
     if device is None:
         device = next(model.parameters()).device

@@ -8,8 +8,10 @@ export), overall, for the cortical parcels and for the rest, and per label.
 
 Groups: `inrgroup.validate.build_val_groups` on the val cases of the export (manifest order), as
 the trainer's validation. Fields: dense centred displacements at the voxel centres
-(`fields.dense_maps`, default inference settings, no re-centring, as validation); labels pulled
-into template space by nearest neighbour (`fields.warp_nearest`).
+(`fields.dense_maps`, default inference settings, no re-centring, as validation; for a cascade
+checkpoint the composed fwd of `cascade.CascadeRuntime.dense_fields`); labels pulled into
+template space by nearest neighbour (`fields.warp_nearest`). The label table and Dice functions
+are those of `inrgroup.parcels` (re-exported here).
 
 Labels: the contiguous ids 1 .. n - 1 of ``luts.<label set>.map`` (raw id -> contiguous id) in
 the export's label_luts.json (the map must be one to one). Cortical: raw id in [1000, 3000) (the
@@ -25,7 +27,8 @@ Dice (`fields.hard_dice_per_label`, NaN where a label is absent in both maps):
 Every metric also comes for the unwarped labels (``<metric>_identity``).
 
 Exit 0 ok; 2 for a missing checkpoint / export / LUT, an unknown label set, a many-to-one LUT, an
-invalid model_config, a grid mismatch or no val group (message on stderr); 1 for runtime errors
+invalid model_config, an invalid / corrupt cascade record, a grid mismatch or no val group
+(message on stderr); 1 for runtime errors
 (CUDA OOM: lower --point-chunk / --subject-chunk).
 """
 import argparse
@@ -40,16 +43,16 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
-import numpy as np  # noqa: E402
 import torch  # noqa: E402
+
+# The label table and Dice core live in inrgroup.parcels (shared with the validation parcel keys);
+# re-exported here so the script's API is unchanged.
+from inrgroup.parcels import (CORTICAL_RANGE, KINDS, LUT_NAME, SUBSETS, _nanmean, _row_means,  # noqa: E402,F401
+                              dice_arrays, group_summary, read_label_table, summarize)
 
 log = logging.getLogger("val_parcel_dice")
 
 EXIT_BAD_INPUT = 2
-CORTICAL_RANGE = (1000, 3000)
-LUT_NAME = "label_luts.json"
-KINDS = ("pair_dice", "tmpl_dice_loo")
-SUBSETS = ("", "_cortical", "_noncortical")
 
 
 def build_parser():
@@ -66,97 +69,6 @@ def build_parser():
     a("--device", default="cuda")
     a("--out", required=True, help="JSON output")
     return p
-
-
-# ------------------------------------------------------------------ labels
-def read_label_table(path, label_set="synthfine"):
-    """{ids, raw_ids, names, cortical, n_labels} of ``label_set`` in a label_luts.json: the
-    contiguous ids (0 excluded) in ascending order with their raw ids, names and the cortical
-    flag (raw id in [1000, 3000)). ValueError for a missing file / set or a map that is not one
-    to one."""
-    if not os.path.isfile(path):
-        raise ValueError("label LUT %s not found" % path)
-    with open(path) as f:
-        data = json.load(f)
-    if data.get("remap_labels") is False:
-        raise ValueError("%s: labels are not remapped (remap_labels false)" % path)
-    luts = data.get("luts") or {}
-    if label_set not in luts:
-        raise ValueError("label set %r not in %s (sets: %s)" % (label_set, path, sorted(luts)))
-    lut = luts[label_set]
-    mp = {int(k): int(v) for k, v in (lut.get("map") or {}).items()}
-    if not mp:
-        raise ValueError("label set %r in %s has an empty map" % (label_set, path))
-    if len(set(mp.values())) != len(mp):
-        raise ValueError("label set %r in %s maps several raw ids to one id; the cortical grouping needs a "
-                         "one-to-one LUT" % (label_set, path))
-    inv = {v: k for k, v in mp.items()}
-    names = lut.get("names") or {}
-    ids = sorted(v for v in inv if v != 0)
-    raw = [inv[j] for j in ids]
-    return {"ids": ids, "raw_ids": raw, "names": [str(names.get(str(r), r)) for r in raw],
-            "cortical": [CORTICAL_RANGE[0] <= r < CORTICAL_RANGE[1] for r in raw],
-            "n_labels": lut.get("n_labels")}
-
-
-# ------------------------------------------------------------------ Dice
-def dice_arrays(wl, ids):
-    """(pair [n_pairs, L], tmpl [N, L]) float64 numpy Dice of label maps wl [N, X, Y, Z] (one
-    device) for the label ids ``ids``: all unordered pairs i < j, and each subject vs the
-    leave-one-out majority vote."""
-    from inrgroup import fields as FL
-    n = int(wl.shape[0])
-    ids = [int(v) for v in ids]
-    pair = [FL.hard_dice_per_label(wl[i], wl[j], ids).cpu().numpy() for i in range(n) for j in range(i + 1, n)]
-    tmpl = [FL.hard_dice_per_label(wl[i], FL.majority_vote(wl, loo_index=i), ids).cpu().numpy() for i in range(n)]
-    empty = np.zeros((0, len(ids)), np.float64)
-    return (np.stack(pair) if pair else empty), (np.stack(tmpl) if tmpl else empty)
-
-
-def _row_means(a, sel):
-    """NaN-aware mean over the selected label columns per row of a [R, L] (NaN if none finite)."""
-    sub = a[:, sel]
-    fin = np.isfinite(sub)
-    cnt = fin.sum(1)
-    tot = np.where(fin, sub, 0.0).sum(1)
-    return np.where(cnt > 0, tot / np.maximum(cnt, 1), np.nan)
-
-
-def _nanmean(v):
-    v = np.asarray(v, np.float64)
-    v = v[np.isfinite(v)]
-    return float(v.mean()) if v.size else float("nan")
-
-
-def group_summary(arrays, cortical):
-    """Metrics of one group from `dice_arrays` output (pair, tmpl) and the cortical flags [L]."""
-    cort = np.asarray(cortical, bool)
-    sel = {"": np.ones_like(cort), "_cortical": cort, "_noncortical": ~cort}
-    out = {}
-    for kind, a in zip(KINDS, arrays):
-        for suffix in SUBSETS:
-            out[kind + suffix] = _nanmean(_row_means(a, sel[suffix])) if a.shape[0] else float("nan")
-    return out
-
-
-def summarize(groups_arrays, table):
-    """(metrics, per_label, per_group): per_group = `group_summary` of every group; metrics = their
-    NaN-aware mean over the groups; per_label = one
-    dict per label (id, raw_id, name, cortical, pair_dice, tmpl_dice_loo, n_pairs, n_subjects)
-    over all pairs / subjects of all groups. ``table``: `read_label_table` output (or a dict with
-    ids, raw_ids, names, cortical)."""
-    per_group = [group_summary(a, table["cortical"]) for a in groups_arrays]
-    metrics = {k + s: _nanmean([g[k + s] for g in per_group]) for k in KINDS for s in SUBSETS}
-    allp = np.concatenate([a[0] for a in groups_arrays], 0)
-    allt = np.concatenate([a[1] for a in groups_arrays], 0)
-    per_label = []
-    for c, lid in enumerate(table["ids"]):
-        p, t = allp[:, c], allt[:, c]
-        per_label.append({"id": int(lid), "raw_id": int(table["raw_ids"][c]), "name": table["names"][c],
-                          "cortical": bool(table["cortical"][c]), "pair_dice": _nanmean(p),
-                          "tmpl_dice_loo": _nanmean(t), "n_pairs": int(np.isfinite(p).sum()),
-                          "n_subjects": int(np.isfinite(t).sum())})
-    return metrics, per_label, per_group
 
 
 # ------------------------------------------------------------------ CLI
@@ -179,6 +91,7 @@ def _bad(msg):
 def run(args):
     from inrgroup import compat
     from inrgroup import fields as FL
+    from inrgroup.cascade import CascadeError, load_runtime
     from inrgroup.dataio import MANIFEST_NAME, case_files, read_manifest
     from inrgroup.model import ModelConfig, build_model
     from inrgroup.train import git_sha
@@ -216,6 +129,10 @@ def run(args):
         model.load_state_dict(ck["model"])
     except (KeyError, RuntimeError) as e:
         return _bad("checkpoint weights do not match its model_config: %s" % str(e).splitlines()[0])
+    try:
+        runtime = load_runtime(ck, model, device)
+    except CascadeError as e:
+        return _bad("checkpoint %s: %s" % (args.checkpoint, e))
     step = ck.get("step")
     del ck
     grid = model.grid
@@ -230,12 +147,16 @@ def run(args):
     for k, g in enumerate(groups):
         t0 = time.time()
         with torch.no_grad():
-            if sc:
-                feats = model.encode(g.images, chunk=sc, store_device=device)
+            if runtime is not None:      # cascade: the composed fwd of all passes
+                fwd = runtime.dense_fields(g.images.to(device), encoder_chunk=sc, point_chunk=args.point_chunk,
+                                           subject_chunk=sc).fwd
             else:
-                feats = model.encode(g.images.to(device))
-            fwd = FL.dense_maps(model, feats, grid, args.point_chunk, sc, device=device)
-            del feats
+                if sc:
+                    feats = model.encode(g.images, chunk=sc, store_device=device)
+                else:
+                    feats = model.encode(g.images.to(device))
+                fwd = FL.dense_maps(model, feats, grid, args.point_chunk, sc, device=device)
+                del feats
             labels = g.labels.to(device)
             unknown |= set(torch.unique(labels).tolist()) - set(ids) - {0}
             wl = FL.warp_nearest(labels, fwd, grid)

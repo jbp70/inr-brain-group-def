@@ -232,6 +232,58 @@ def test_cli_equals_reference(fine_export, tmp_path, kind):
     assert rep["metrics"]["pair_dice"] != rep["metrics"]["pair_dice_identity"]
 
 
+def test_cli_cascade_checkpoint(fine_export, tmp_path):
+    """A V1 cascade checkpoint (plain svf nores stage 2 + 'cascade' / 'frozen_stage'): the CLI
+    Dice equals the reference on CascadeRuntime.dense_fields output; a corrupt stage 1 exits 2."""
+    from inrgroup import cascade as C
+    from tests.test_export import _small_svf_nores_checkpoint
+    root = fine_export["root"]
+    p1, p2 = str(tmp_path / "stage1.pt"), str(tmp_path / "stage2.pt")
+    _small_svf_nores_checkpoint(p1, SHAPE, coarse_mm=2.0)
+    _small_svf_nores_checkpoint(p2, SHAPE, coarse_mm=0.8)
+    fs = C.FrozenStage.from_checkpoint(p1, "cpu")
+    ck = compat.torch_load(p2)
+    emb = fs.embedded()
+    ck["cascade"] = C.CascadeConfig("frozen", 2, None, p1, fs.step, emb["fingerprint"]).to_dict()
+    ck["frozen_stage"] = emb
+    path = str(tmp_path / "cascade.pt")
+    torch.save(ck, path)
+    out = tmp_path / "parc.json"
+    res = _cli(root, path, out)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        rep = json.load(f)
+    model = build_model(ModelConfig.from_dict(ck["model_config"])).eval()
+    model.load_state_dict(ck["model"])
+    rt = C.load_runtime(ck, model, torch.device("cpu"))
+    files = case_files(read_manifest(os.path.join(root, "export_manifest.csv")), root, "val", "synthfine")
+    groups = build_val_groups(files, 3, 2)
+    wls, plain = [], []
+    with torch.no_grad():
+        for g in groups:
+            fwd = rt.dense_fields(g.images, encoder_chunk=8, point_chunk=131072, subject_chunk=8).fwd
+            wls.append(FL.warp_nearest(g.labels, fwd, model.grid).numpy())
+            feats = model.encode(g.images, chunk=8, store_device=torch.device("cpu"))
+            plain.append(FL.warp_nearest(g.labels, FL.dense_maps(model, feats, model.grid, 131072, 8, device="cpu"),
+                                         model.grid).numpy())
+    ids = [p["id"] for p in rep["per_label"]]
+    cortical = [p["cortical"] for p in rep["per_label"]]
+    ref_m, ref_pl = _np_reference(wls, ids, cortical)
+    _check(rep["metrics"], rep["per_label"], ref_m, ref_pl)
+    plain_m, _ = _np_reference(plain, ids, cortical)
+    print("\ncascade: pair Dice %.4f (stage 2 alone %.4f, identity %.4f)" % (
+        rep["metrics"]["pair_dice"], plain_m["pair_dice"], rep["metrics"]["pair_dice_identity"]))
+    assert rep["metrics"]["pair_dice"] != plain_m["pair_dice"]            # stage 1 is applied
+    bad = dict(ck, frozen_stage=dict(emb, model=dict(emb["model"])))
+    key = sorted(bad["frozen_stage"]["model"])[0]
+    bad["frozen_stage"]["model"][key] = bad["frozen_stage"]["model"][key] + 1.0
+    torch.save(bad, path)
+    out2 = tmp_path / "bad.json"
+    res = _cli(root, path, out2)
+    assert res.returncode == 2 and "corrupt" in res.stderr, res.stderr[-2000:]
+    assert not out2.exists()
+
+
 def test_cli_exit_2(fine_export, tmp_path):
     root, cks = fine_export["root"], fine_export["ckpt"]
     out = tmp_path / "x.json"
