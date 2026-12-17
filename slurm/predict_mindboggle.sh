@@ -31,10 +31,15 @@
 # RECENTER (--recenter K: K rounds of post-hoc group re-centring; empty = off), SVF_INTEGRATION
 # (--svf-integration-grid coarse | fine, svf_coarse only; empty = coarse, as trained),
 # SVF_INTEGRATION_STEPS (--svf-integration-steps T; empty = the checkpoint's svf_steps),
+# SVF_VELOCITY_SCALE (--svf-velocity-scale ALPHA: integrate ALPHA x the group-centered velocity; svf_coarse
+# without a residual only; empty = 1, as trained), TWO_PASS (1 = --two-pass: rerun the model on the
+# pass-1 moved images and compose, fwd = T1 o T2, inv = T2^-1 o T1^-1),
 # EXTRA (more inrgroup.predict flags), REPO, SIF. Each of RECENTER / SVF_INTEGRATION /
-# SVF_INTEGRATION_STEPS adds its flag only when set. SVF_INTEGRATION=fine keeps the 1 mm fields of
+# SVF_INTEGRATION_STEPS / SVF_VELOCITY_SCALE adds its flag only when set. SVF_INTEGRATION=fine keeps the 1 mm fields of
 # all N subjects on the GPU (~8.3 GB at N 101); with a residual model use SUBJECT_CHUNK=16 or
-# STORE_DEVICE=cpu if it runs out of memory.
+# STORE_DEVICE=cpu if it runs out of memory. TWO_PASS=1 keeps the composed fwd, the pass-1 inverse
+# and the pass-1 moved images in host RAM (about +20 GB at N 101, within --mem=96G), with the GPU
+# peak of a single pass and about twice the predict time (within 4 h).
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
@@ -54,6 +59,8 @@ OVERWRITE=${OVERWRITE:-0}
 RECENTER=${RECENTER:-}
 SVF_INTEGRATION=${SVF_INTEGRATION:-}
 SVF_INTEGRATION_STEPS=${SVF_INTEGRATION_STEPS:-}
+SVF_VELOCITY_SCALE=${SVF_VELOCITY_SCALE:-}
+TWO_PASS=${TWO_PASS:-0}
 EXTRA=${EXTRA:-}
 JOB=${SLURM_JOB_ID:-manual}
 export PYTHONDONTWRITEBYTECODE=1 BGR_REPO
@@ -62,7 +69,7 @@ export TMPDIR=/scratch/$JOB
 [ -f "$BGR_REPO/evaluation/evaluate.py" ] || { echo "missing $BGR_REPO/evaluation/evaluate.py"; exit 2; }
 mkdir -p "$TMPDIR" "$OUT"
 echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1)  evaluator $(git -C "$BGR_REPO" log --oneline -1)"
-echo "checkpoint $CKPT  name $NAME  out $OUT  recenter ${RECENTER:-off}  svf integration ${SVF_INTEGRATION:-default} steps ${SVF_INTEGRATION_STEPS:-default}"
+echo "checkpoint $CKPT  name $NAME  out $OUT  recenter ${RECENTER:-off}  svf integration ${SVF_INTEGRATION:-default} steps ${SVF_INTEGRATION_STEPS:-default}  velocity scale ${SVF_VELOCITY_SCALE:-1}  two-pass $TWO_PASS"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 run() {
     singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' \
@@ -83,6 +90,8 @@ ARGS=(-m inrgroup.predict --checkpoint "$CKPT" --processed-dir "$PROCESSED" ${SE
 [ -n "$RECENTER" ] && ARGS+=(--recenter "$RECENTER")
 [ -n "$SVF_INTEGRATION" ] && ARGS+=(--svf-integration-grid "$SVF_INTEGRATION")
 [ -n "$SVF_INTEGRATION_STEPS" ] && ARGS+=(--svf-integration-steps "$SVF_INTEGRATION_STEPS")
+[ -n "$SVF_VELOCITY_SCALE" ] && ARGS+=(--svf-velocity-scale "$SVF_VELOCITY_SCALE")
+[ "$TWO_PASS" = "1" ] && ARGS+=(--two-pass)
 # shellcheck disable=SC2206
 ARGS+=($EXTRA)
 run "${ARGS[@]}" || exit $?

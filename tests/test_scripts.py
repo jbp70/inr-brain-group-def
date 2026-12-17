@@ -10,7 +10,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLURM = sorted(glob.glob(os.path.join(REPO, "slurm", "*.sh")))
 SHELL_SCRIPTS = SLURM + [os.path.join(REPO, "tests", "run_tests_wsl.sh")]
 EXPECTED_SLURM = {"smoke.sh", "probe_memory.sh", "train.sh", "predict_mindboggle.sh", "eval_mindboggle.sh",
-                  "diagnose_folds.sh"}
+                  "diagnose_folds.sh", "val_parcel_dice.sh"}
 # Per script: partition, --time, --mem, --cpus-per-task, GPU job.
 HEADERS = {
     "smoke.sh": ("rtx8000", "01:00:00", "64G", "3", True),
@@ -19,6 +19,7 @@ HEADERS = {
     "predict_mindboggle.sh": ("rtx8000", "04:00:00", "96G", "3", True),
     "eval_mindboggle.sh": ("basic", "12:00:00", "96G", "8", False),
     "diagnose_folds.sh": ("rtx8000", "01:00:00", "64G", "3", True),
+    "val_parcel_dice.sh": ("rtx8000", "01:00:00", "64G", "3", True),
 }
 # Cluster host names, paths and the user name must not appear in tracked files outside slurm/.
 # Built by concatenation so this file does not contain them literally.
@@ -78,13 +79,16 @@ def test_predict_mindboggle_env_overrides(tmp_path):
     (tmp_path / "ck.pt").write_bytes(b"")
     (tmp_path / "bgr" / "evaluation").mkdir(parents=True)
     (tmp_path / "bgr" / "evaluation" / "evaluate.py").write_text("")
-    skip = {"RECENTER", "SVF_INTEGRATION", "SVF_INTEGRATION_STEPS", "EXTRA", "SLURM_JOB_ID", "OUT", "REPO"}
+    skip = {"RECENTER", "SVF_INTEGRATION", "SVF_INTEGRATION_STEPS", "SVF_VELOCITY_SCALE", "TWO_PASS", "EXTRA",
+            "SLURM_JOB_ID", "OUT", "REPO"}
     base = {k: v for k, v in os.environ.items() if k not in skip}
     base.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), CKPT=str(tmp_path / "ck.pt"),
                 BGR_REPO=str(tmp_path / "bgr"), OUT=str(tmp_path / "out"), REPO=REPO, NAME="t")
-    flags = ["--recenter 2", "--svf-integration-grid fine", "--svf-integration-steps 8"]
+    flags = ["--recenter 2", "--svf-integration-grid fine", "--svf-integration-steps 8", "--svf-velocity-scale 1.3",
+             "--two-pass"]
     lines = []
-    for k, extra in enumerate(({}, {"RECENTER": "2", "SVF_INTEGRATION": "fine", "SVF_INTEGRATION_STEPS": "8"})):
+    for k, extra in enumerate(({}, {"RECENTER": "2", "SVF_INTEGRATION": "fine", "SVF_INTEGRATION_STEPS": "8",
+                                    "SVF_VELOCITY_SCALE": "1.3", "TWO_PASS": "1"})):
         log = tmp_path / ("calls%d.log" % k)
         env = dict(base, LOG=str(log), **extra)
         res = subprocess.run(["bash", os.path.join(REPO, "slurm", "predict_mindboggle.sh")], env=env,

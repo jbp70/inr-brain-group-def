@@ -170,3 +170,35 @@ def test_find_subjects(tmp_path):
     write_processed(one, 1, (24, 28, 24))
     with pytest.raises(ValueError):
         dataio.find_subjects(one)
+
+
+def test_npy_export_fine_labels(export, tmp_path):
+    from inrgroup.synthetic import PROCESSED_LUT
+    root = str(tmp_path / "fine")
+    write_npy_export(root, n_train=7, n_val=3, shape=SHAPE, seed=1, fine_labels=True)
+    with open(os.path.join(root, "label_luts.json")) as f:
+        luts = json.load(f)
+    assert luts["remap_labels"] is True and list(luts["luts"]) == ["synthfine"]
+    lut = luts["luts"]["synthfine"]
+    assert lut["n_labels"] == 9 and lut["dtype"] == "uint8"
+    assert lut["map"] == {str(PROCESSED_LUT[j]): j for j in range(9)}
+    assert set(lut["names"]) == set(lut["map"]) and lut["names"]["0"] == "background"
+    assert sum(1000 <= int(r) < 3000 for r in lut["map"]) == 4
+    half = SHAPE[0] // 2
+    for case in ("case_0000", "case_0008"):
+        coarse = np.load(os.path.join(root, "lumir_ants", case, "labels_train18.npy"))
+        fine = np.load(os.path.join(root, "lumir_ants", case, "labels_synthfine.npy"))
+        assert fine.dtype == np.uint8 and fine.shape == SHAPE
+        c = coarse.astype(np.int32)
+        assert np.array_equal(fine[:half], np.where(c[:half] > 0, 2 * c[:half] - 1, 0))
+        assert np.array_equal(fine[half:], np.where(c[half:] > 0, 2 * c[half:], 0))
+        assert set(np.unique(fine).tolist()) <= set(range(9)) and len(np.unique(fine)) > 5
+        # Same phantom group and images as the default export of the same seed.
+        assert np.array_equal(coarse, np.load(os.path.join(export, "lumir_ants", case, "labels_train18.npy")))
+    # Default: no LUT file, synthfine = train18.
+    assert not os.path.exists(os.path.join(export, "label_luts.json"))
+    a = np.load(os.path.join(export, "lumir_ants", "case_0001", "labels_synthfine.npy"))
+    b = np.load(os.path.join(export, "lumir_ants", "case_0001", "labels_train18.npy"))
+    assert np.array_equal(a, b)
+    with pytest.raises(ValueError):
+        write_npy_export(str(tmp_path / "bad"), 1, 1, SHAPE, n_classes=5, fine_labels=True)

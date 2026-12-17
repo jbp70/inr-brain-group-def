@@ -106,10 +106,38 @@ def make_phantom_group(n, shape, seed=0, max_disp_vox=2.5, n_classes=4, noise=0.
     return t_img, t_lab, images, labels, fields
 
 
-def write_npy_export(root, n_train, n_val, shape, seed=0, max_disp_vox=2.5, n_classes=4):
-    """Write a synthetic npy_v3 export under ``root``; returns the manifest path."""
+FINE_LUT_NAME = "label_luts.json"
+
+
+def fine_label_lut(n_classes):
+    """The synthfine-style LUT of `write_npy_export(fine_labels=True)` in the sibling's
+    label_luts.json form: contiguous id j <-> raw id PROCESSED_LUT[j] (j = 0 .. 2 n_classes)."""
+    k = 2 * int(n_classes) + 1
+    names = {0: "background"}
+    for j in range(1, k):
+        names[j] = "phantom%d_%s" % ((j + 1) // 2, "low_x" if j % 2 else "high_x")
+    return {"source": "synthetic phantom split", "dtype": "uint8", "n_labels": k,
+            "map": {str(PROCESSED_LUT[j]): j for j in range(k)},
+            "names": {str(PROCESSED_LUT[j]): names[j] for j in range(k)}}
+
+
+def write_npy_export(root, n_train, n_val, shape, seed=0, max_disp_vox=2.5, n_classes=4, fine_labels=False):
+    """Write a synthetic npy_v3 export under ``root``; returns the manifest path.
+
+    ``fine_labels``: labels_synthfine.npy splits every phantom class k into contiguous ids
+    2k - 1 (x < X // 2) and 2k (x >= X // 2), and ``<root>/label_luts.json`` maps them to raw ids
+    `PROCESSED_LUT` (4 DK-style cortical ids >= 1000 for 4 classes; `fine_label_lut`); needs
+    n_classes <= 4. Default: labels_synthfine.npy = the train18 labels, no label_luts.json."""
+    if fine_labels and int(n_classes) > 4:
+        raise ValueError("fine_labels needs n_classes <= 4, got %d" % int(n_classes))
     n = int(n_train) + int(n_val)
     t_img, t_lab, images, labels, _ = make_phantom_group(n, shape, seed, max_disp_vox, n_classes)
+    if fine_labels:
+        high = (np.arange(int(shape[0])) >= int(shape[0]) // 2)[:, None, None]
+        lab = labels.astype(np.int32)
+        fine = np.where(lab > 0, 2 * lab - 1 + high, 0).astype(np.uint8)
+    else:
+        fine = labels
     rows = []
     for i in range(n):
         case = "case_%04d" % i
@@ -117,7 +145,7 @@ def write_npy_export(root, n_train, n_val, shape, seed=0, max_disp_vox=2.5, n_cl
         os.makedirs(d, exist_ok=True)
         np.save(os.path.join(d, "image.npy"), images[i])
         np.save(os.path.join(d, "labels_train18.npy"), labels[i])
-        np.save(os.path.join(d, "labels_synthfine.npy"), labels[i])
+        np.save(os.path.join(d, "labels_synthfine.npy"), fine[i])
         rows.append({"dataset": "lumir_ants", "subject_dir": case, "subject": case, "session": "",
                      "contrast": "T1w", "split": "train" if i < int(n_train) else "val",
                      "npy_dir": os.path.abspath(d), "image_l1": "image.npy", "shape_l1": shape_string(shape),
@@ -130,6 +158,9 @@ def write_npy_export(root, n_train, n_val, shape, seed=0, max_disp_vox=2.5, n_cl
         w = csv.DictWriter(f, fieldnames=list(MANIFEST_COLUMNS))
         w.writeheader()
         w.writerows(rows)
+    if fine_labels:
+        with open(os.path.join(root, FINE_LUT_NAME), "w") as f:
+            json.dump({"remap_labels": True, "luts": {"synthfine": fine_label_lut(n_classes)}}, f, indent=2)
     return path
 
 

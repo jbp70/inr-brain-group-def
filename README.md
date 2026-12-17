@@ -119,6 +119,25 @@ to the mask edge, 26-connected clusters, |d| and |grad d|) and the training patc
 same fields. The JSON compares T8 vs T32 (group size), T32 patch vs dense (sampling bias), V8 vs
 T8 (generalisation) and V8 vs V32. `--patch-align` sets the estimator's lattice alignment (default: the checkpoint's training `--patch-align`, `off` for older runs), so the same checkpoint can be measured with continuous and voxel-aligned patches. `slurm/diagnose_folds.sh` runs it for a list of checkpoints (`EXTRA_ARGS="--patch-align voxel"`, with a different `NAME`).
 
+### Val parcel Dice (T2)
+
+```bash
+python scripts/val_parcel_dice.py --checkpoint $RUNS/x2_svf2_nores/ckpt/best.pt --export-root $EXPORT \
+    [--label-set synthfine] [--lut $EXPORT/label_luts.json] [--val-n 8] [--val-groups 2] \
+    [--point-chunk 131072] [--subject-chunk 8] [--device cuda] --out $RUNS/val_parcel_dice/x2_best.json
+```
+
+Template-space Dice of the validation groups (the trainer's `build_val_groups`, dense fields at
+the default inference settings, nearest-neighbour warped labels) on a fine label set, by default
+the SynthSeg parcels `labels_synthfine.npy` of the export. The labels are the contiguous ids of
+`luts.<set>.map` in `label_luts.json` (one-to-one maps only). Cortical labels are the raw ids in
+[1000, 3000) (the evaluator's rule: the DK parcels); everything else is non-cortical. `pair_dice`
+(all unordered pairs) and `tmpl_dice_loo` (each subject vs the leave-one-out majority vote) are
+averaged per pair / subject over the label subset (NaN-aware), then over the group, then over the
+groups; the JSON holds them overall, `_cortical` and `_noncortical`, the same for the unwarped
+labels (`_identity`), per label (mean and counts over all pairs / subjects) and per group.
+`slurm/val_parcel_dice.sh` runs it for a list of checkpoints.
+
 ### Export (predict)
 
 ```bash
@@ -126,7 +145,8 @@ python -m inrgroup.predict --checkpoint $RUNS/v0_fourier_n16/ckpt/best.pt \
     --processed-dir $PROCESSED --out $RUNS/predict/v0_fourier_n16 \
     [--subjects-file F] [--encoder-chunk 8] [--store-device cuda|cpu] [--point-chunk 131072] \
     [--subject-chunk 32] [--inverse-iters 50] [--inverse-tol 1e-4] [--device cuda] [--overwrite] \
-    [--recenter 0] [--svf-integration-grid coarse|fine] [--svf-integration-steps T]
+    [--recenter 0] [--svf-integration-grid coarse|fine] [--svf-integration-steps T] \
+    [--svf-velocity-scale 1.0] [--two-pass]
 ```
 
 All subjects are registered as one group. Their images must share shape and affine, the shape
@@ -150,6 +170,23 @@ which lowers the inverse error of the trilinearly upsampled 2 mm fields; `--svf-
 overrides the checkpoint's `svf_steps`. The defaults reproduce the trained setting; on other
 deformation models the svf flags are ignored with a warning.
 
+`--svf-velocity-scale ALPHA` (default 1) integrates ALPHA x the group-centred velocity, forward
+exp(ALPHA (v_i - vbar)) and inverse exp(-ALPHA (v_i - vbar)), on the grid chosen by
+`--svf-integration-grid`; `--recenter` then acts on the resulting fields as usual. It is a probe
+of whether the network under-scales its displacements. It exists only for `svf_coarse` without a
+residual: with a residual (r_i is decoded at the unscaled psi_i(x)) and on other deformation
+models any ALPHA != 1 exits with status 2.
+
+`--two-pass` registers the group, encodes the pass-1 moved images (trilinear, in the pass-1
+template space) with the same model and composes the two passes in-process: fwd_i = T1_i o T2_i,
+u(x) = u2(x) + u1(x + u2(x)), and inv_i = T2_i^-1 o T1_i^-1, e(y) = e1(y) + e2(y + e1(y)), where
+e1, e2 are the per-pass inverses of the deformation model (trilinear composition with border
+clamping). `--recenter` acts once on the composed fields; the svf flags apply to both passes. The
+written moved images, labels and atlas come from one warp of the original image and labels
+through the composed fwd. Per subject, `residual_*` describe the written composed pair and
+`pass1_residual_*` / `pass2_residual_*` the per-pass inverses. It keeps the pass-1 fwd, inverse
+and moved images in host RAM and takes about twice the time of one pass.
+
 Output layout (the MultiMorph layout of the sibling evaluator):
 
 | File | Content |
@@ -159,7 +196,7 @@ Output layout (the MultiMorph layout of the sibling evaluator):
 | `<subject_dir>_moved.nii.gz` | image i pulled into template space (trilinear, 0 outside the grid) |
 | `<subject_dir>_moved_seg.nii.gz` | labels i pulled into template space (nearest neighbour, int32) |
 | `atlas.nii.gz`, `atlas_seg.nii.gz` | mean of the moved images; majority vote of the moved labels (ties to the smaller label) |
-| `predict.json` | written last (done marker): convention, deformation, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, `recenter` (`{"rounds": 0}` when off; else status, centrality per round and of the written fields on the evaluator's atlas mask, timing), `svf_integration` (grid, steps, checkpoint steps, factor; null for other models), git sha |
+| `predict.json` | written last (done marker): convention, deformation, checkpoint and step, model config, subjects, timing per phase, GPU peak memory, inverse residuals per subject and summary, non-finite counts, `recenter` (`{"rounds": 0}` when off; else status, centrality per round and of the written fields on the evaluator's atlas mask, timing), `svf_integration` (grid, steps, checkpoint steps, factor; null for other models), `svf_velocity_scale` (alpha; null for other models), `two_pass` (null when off; else the convention, the pass-1 inverse stats, non-finite counts, timing incl. the pass-2 encode and the composition, GPU peak of pass 1), git sha |
 
 ### Evaluation (sibling evaluator)
 
@@ -185,8 +222,8 @@ is not found).
 
 ### Cluster scripts
 
-`slurm/` holds the SLURM jobs (smoke test, memory probe, training, fold diagnostic, Mindboggle
-prediction and full evaluation). Each script documents its resources and environment overrides in its header.
+`slurm/` holds the SLURM jobs (smoke test, memory probe, training, fold diagnostic, val parcel
+Dice, Mindboggle prediction and full evaluation). Each script documents its resources and environment overrides in its header.
 
 ## Conventions
 
