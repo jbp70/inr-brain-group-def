@@ -10,9 +10,12 @@ import numpy as np
 import pytest
 import torch
 
+from inrgroup import compat
 from inrgroup import fields as FL
+from inrgroup import predict as PR
 from inrgroup import recenter as RC
 from inrgroup import svf
+from inrgroup.cascade import CascadeConfig, FrozenStage
 from inrgroup.coords import Grid, coarse_shape, sample_features, voxel_center_points
 from inrgroup.dataio import find_subjects
 from inrgroup.deformation import DeformationModel, SVFCoarse
@@ -516,7 +519,7 @@ def test_export_svf_velocity_scale(processed, tmp_path, device):
         assert runs["a13_rc2"][0]["recenter"]["status"] == "ok"
 
 
-def _small_svf_nores_checkpoint(path, grid_shape, coarse_mm=0.5):
+def _small_svf_nores_checkpoint(path, grid_shape, coarse_mm=0.5, vel_seed=3):
     """svf_coarse checkpoint without residual, coarse displacement ~coarse_mm on a random group."""
     cfg = ModelConfig(grid_shape=grid_shape, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8,
                       hidden=16, layers=2, deformation="svf_coarse", svf_factor=2, svf_steps=7, svf_residual=False)
@@ -524,7 +527,7 @@ def _small_svf_nores_checkpoint(path, grid_shape, coarse_mm=0.5):
     model = build_model(cfg).eval()
     vel = model.encoder.vel_head.conv
     with torch.no_grad():
-        vel.weight.copy_(torch.randn(vel.weight.shape, generator=torch.Generator().manual_seed(3)))
+        vel.weight.copy_(torch.randn(vel.weight.shape, generator=torch.Generator().manual_seed(vel_seed)))
         images = torch.rand((3, 1) + tuple(grid_shape), generator=torch.Generator().manual_seed(2))
         feats = model.encode(images)
         vel.weight.mul_(coarse_mm / max(float(feats.velocity.abs().max()), 1e-8))
@@ -712,3 +715,225 @@ def test_predict_cli_two_pass(processed, cli_runs, tmp_path):
     _ok(_predict(_cli_base(cks["nores"], processed) + ["--out", out]), "predict rerun")
     a, b = _niftis(cli_runs["default"]), _niftis(out)
     assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
+
+
+# ------------------------------------------------------------------ cascades: chained predict (design 10, T12)
+PASS_KEYS = ("residual_mean_mm", "residual_max_mm", "nonconverged_frac")
+RECORD_KEYS = {"inverse", "nonfinite", "timing_s", "gpu_peak"}
+FINE_INFO = {"grid": "fine", "steps": 7, "checkpoint_steps": 7, "factor": 2}
+CASCADE_FLAGS = ["--recenter", "2", "--svf-integration-grid", "fine"]
+
+
+def _fine_stage(seed):
+    """svf_coarse without a residual (fine integration) and stub features with synthetic
+    velocities of max |v| 3 mm (`_group_velocity`, centred by the deformation)."""
+    dfm = SVFCoarse(None, GRID, 2, 7, residual=False).eval()
+    dfm.set_integration("fine")
+    return dfm, GroupFeatures([], [], (), velocity=_group_velocity(seed=seed), velocity_factor=2)
+
+
+def test_export_cascade_chain_inverse_and_centrality(processed, tmp_path, device):
+    """AC 2 / AC 3 at the API level: two svf_coarse stages without a residual (different centred
+    velocities, fine integration) chained by first_pass + export_group(prior): the written pair
+    equals the direct composition of the per-stage fields, the composed inverse is exact up to
+    discretisation, and --recenter 2 (once, after the composition) centres the group."""
+    bgr = find_bgr_repo()
+    subjects = find_subjects(processed)
+    images, labels, affine = load_group(subjects, SHAPE, 1.0)
+    recs, outs, evs = {}, {}, {}
+    for rounds in (0, 2):
+        (d1, f1), (d2, f2) = _fine_stage(21), _fine_stage(22)
+        opt = ExportOptions(point_chunk=9000, subject_chunk=3, device=str(device), recenter=rounds)
+        fp = first_pass(d1, f1, images, GRID, opt)
+        assert fp.passes == []
+        out = str(tmp_path / ("chain_rc%d" % rounds))
+        rec = export_group(d2, f2, subjects, images, labels, affine, GRID, out, opt, prior=fp)
+        assert set(os.listdir(out)) == _expected_files(subjects) and rec["nonfinite"] == {"fwd": 0, "inv": 0}
+        assert "cascade" not in rec
+        recs[rounds], outs[rounds] = rec, out
+        if bgr is not None:
+            _convention_best(bgr, processed, out, tmp_path, "chain_rc%d" % rounds)
+            evs[rounds] = _template_eval(bgr, processed, out, tmp_path, "chain_rc%d" % rounds)
+    # Direct composition of the per-stage dense fields: fwd = compose(d2, d1), inv = compose(e1, e2).
+    dense, invs = [], []
+    for seed in (21, 22):
+        dfm, feats = _fine_stage(seed)
+        d = FL.dense_maps(types.SimpleNamespace(deformation=dfm), feats, GRID, 9000, 3, device=device)
+        dense.append(d)
+        invs.append([dfm.invert(feats, i, d[i], None, GRID)[0] for i in range(N)])
+    fwd_w = torch.from_numpy(_written_fwd(outs[0], subjects)).to(device)
+    inv_w = torch.from_numpy(_written_inv(outs[0], subjects)).to(device)
+    err_f = max(torch.max(torch.abs(fwd_w[i] - RC.compose_mm(dense[1][i], dense[0][i], GRID))).item()
+                for i in range(N))
+    err_i = max(torch.max(torch.abs(inv_w[i] - RC.compose_mm(invs[0][i], invs[1][i], GRID))).item()
+                for i in range(N))
+    interior = torch.zeros(SHAPE, dtype=torch.bool, device=device)
+    interior[4:-4, 4:-4, 4:-4] = True
+    inner = [RC.pair_residual_stats(fwd_w[i], inv_w[i], GRID, mask=interior)["residual_mean_mm"] for i in range(N)]
+    per = recs[0]["inverse"]["per_subject"]
+    print("\ncascade chain (fine): max |fwd - compose(d2, d1)| %.3g, max |inv - compose(e1, e2)| %.3g mm; "
+          "max |fwd| %.3g mm (pass 1 %.3g, pass 2 %.3g); interior residual mean %s mm; pair residual mean %s vs "
+          "pass1 + pass2 %s; recenter %s; evaluator rc0 %s / rc2 %s"
+          % (err_f, err_i, fwd_w.abs().max().item(), dense[0].abs().max().item(), dense[1].abs().max().item(),
+             [round(v, 5) for v in inner], [round(p["residual_mean_mm"], 5) for p in per],
+             [round(p["pass1_residual_mean_mm"] + p["pass2_residual_mean_mm"], 5) for p in per],
+             recs[2]["recenter"].get("centrality_written"), evs.get(0), evs.get(2)))
+    assert err_f <= 1e-5 and err_i <= 1e-5
+    assert dense[0].abs().max().item() > 1.0 and dense[1].abs().max().item() > 1.0
+    assert max(inner) <= 0.05
+    for p in per:
+        assert p["residual_mean_mm"] <= p["pass1_residual_mean_mm"] + p["pass2_residual_mean_mm"] + 0.02
+        assert {"pass%d_%s" % (k, key) for k in (1, 2) for key in PASS_KEYS} <= set(p)
+    rc = recs[2]["recenter"]
+    assert rc["status"] == "ok" and rc["centrality_written"]["mean_mm"] <= 2e-3
+    if bgr is None:
+        pytest.skip("sibling evaluator not found: the evaluator parts of AC 2 / AC 3 are skipped; set BGR_REPO")
+    assert evs[0]["inv_inv"] < 0.05
+    assert evs[2]["centrality"] <= 2e-3 and evs[2]["centrality"] <= 0.05 * evs[0]["centrality"]
+
+
+def _cascade_checkpoint(path, base, mode, passes=2, stage1=None):
+    """A cascade checkpoint from the plain checkpoint ``base`` (the trained / shared model):
+    "frozen" embeds the stage-1 checkpoint ``stage1`` (FrozenStage.embedded), "recursive" runs
+    ``passes`` passes."""
+    ck = compat.torch_load(base)
+    if mode == "frozen":
+        fr = FrozenStage.from_checkpoint(stage1, "cpu")
+        ck["cascade"] = CascadeConfig(mode="frozen", passes=2, stage1_source=stage1, stage1_step=fr.step,
+                                      stage1_fingerprint=fr.fingerprint).to_dict()
+        ck["frozen_stage"] = fr.embedded()
+    else:
+        ck["cascade"] = CascadeConfig(mode="recursive", passes=passes, recursive_grad="full").to_dict()
+    torch.save(ck, path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def cascade_runs(processed, cli_runs):
+    """V1 (frozen stage 1 with other weights + the no-residual svf model), V2 K 2 and K 3 (the
+    no-residual svf model shared) and a plain --two-pass run of that model, all with
+    --recenter 2 --svf-integration-grid fine."""
+    d = cli_runs["dir"]
+    nores = cli_runs["ckpt"]["nores"]
+    s1 = str(d / "stage1.pt")
+    _small_svf_nores_checkpoint(s1, SHAPE, vel_seed=5)
+    cks = {"v1": _cascade_checkpoint(str(d / "v1.pt"), nores, "frozen", stage1=s1),
+           "v2k2": _cascade_checkpoint(str(d / "v2k2.pt"), nores, "recursive", 2),
+           "v2k3": _cascade_checkpoint(str(d / "v2k3.pt"), nores, "recursive", 3)}
+    outs = {}
+    for name, ck in sorted(cks.items()):
+        outs[name] = str(d / ("pred_" + name))
+        _ok(_predict(_cli_base(ck, processed) + ["--out", outs[name]] + CASCADE_FLAGS), "predict cascade " + name)
+    outs["two_pass"] = str(d / "pred_two_pass_rc2_fine")
+    _ok(_predict(_cli_base(nores, processed) + ["--out", outs["two_pass"], "--two-pass"] + CASCADE_FLAGS),
+        "predict two-pass rc2 fine")
+    done = {}
+    for name, out in outs.items():
+        with open(os.path.join(out, "predict.json")) as f:
+            done[name] = json.load(f)
+    return {"ckpt": dict(cks, stage1=s1, nores=nores), "out": outs, "done": done}
+
+
+def test_predict_cli_cascade_records(processed, cascade_runs):
+    subjects = find_subjects(processed)
+    for name, mode, k in (("v1", "frozen", 2), ("v2k2", "recursive", 2), ("v2k3", "recursive", 3)):
+        out, done = cascade_runs["out"][name], cascade_runs["done"][name]
+        assert set(os.listdir(out)) == _expected_files(subjects)
+        assert done["nonfinite"] == {"fwd": 0, "inv": 0} and done["recenter"]["status"] == "ok"
+        assert done["svf_integration"] == FINE_INFO and done["svf_velocity_scale"] == 1.0
+        c = done["cascade"]
+        assert c["mode"] == mode and c["passes"] == k and c["diffeomorphic_by_construction"] is True
+        assert c["recursive_grad"] == (None if mode == "frozen" else "full")
+        assert c["svf_integration"] == [FINE_INFO] * k
+        assert len(c["pass_records"]) == k - 1 and all(set(r) == RECORD_KEYS for r in c["pass_records"])
+        tp = done["two_pass"]
+        assert set(tp) == RECORD_KEYS | {"convention", "compose_s"}
+        assert {key: tp[key] for key in RECORD_KEYS} == c["pass_records"][0]
+        enc = {"pass2_encode_s"} if k == 2 else set()
+        assert set(tp["timing_s"]) == {"dense_maps_s", "inverse_s", "warp_s"} | enc
+        if k == 3:
+            r2 = c["pass_records"][1]
+            assert set(r2["timing_s"]) == {"encode_s", "dense_maps_s", "compose_s", "inverse_s", "warp_s",
+                                           "pass3_encode_s"}
+            assert len(r2["inverse"]["per_subject"]) == N and r2["nonfinite"] == {"fwd": 0, "inv": 0, "moved": 0}
+        want = {"pass%d_%s" % (j, key) for j in range(1, k + 1) for key in PASS_KEYS}
+        per = done["inverse"]["per_subject"]
+        print("\ncascade %s: pre-recentre pair residual mean %s vs sum of the passes %s mm; centrality written %s"
+              % (name, [round(p["pre_recenter_residual_mean_mm"], 5) for p in per],
+                 [round(sum(p["pass%d_residual_mean_mm" % j] for j in range(1, k + 1)), 5) for p in per],
+                 done["recenter"]["centrality_written"]))
+        for p in per:
+            assert want <= set(p) and not any(key.startswith("pass%d_" % (k + 1)) for key in p)
+            assert p["pre_recenter_residual_mean_mm"] <= sum(
+                p["pass%d_residual_mean_mm" % j] for j in range(1, k + 1)) + 0.02 * (k - 1)
+    fr = FrozenStage.from_checkpoint(cascade_runs["ckpt"]["stage1"], "cpu")
+    st1 = cascade_runs["done"]["v1"]["cascade"]["stage1"]
+    assert st1 == {"fingerprint": fr.fingerprint, "source": cascade_runs["ckpt"]["stage1"], "step": 4,
+                   "model_config": json.loads(json.dumps(fr.model.cfg.to_dict()))}
+    assert cascade_runs["done"]["v2k2"]["cascade"]["stage1"] is None
+    # Plain checkpoints, also with --two-pass, keep today's key set (no 'cascade').
+    assert "cascade" not in cascade_runs["done"]["two_pass"]
+    # V1's stage 1 differs from V2's pass 1 (other weights): the written fields differ.
+    a, b = _niftis(cascade_runs["out"]["v1"]), _niftis(cascade_runs["out"]["v2k2"])
+    assert any(not np.array_equal(a[key], b[key]) for key in a)
+
+
+_RUN_SPECIFIC = {"cascade", "git_sha", "timing_s", "compose_s", "checkpoint"}
+
+
+def _strip(rec):
+    if isinstance(rec, dict):
+        return {k: _strip(v) for k, v in rec.items() if k not in _RUN_SPECIFIC}
+    if isinstance(rec, list):
+        return [_strip(v) for v in rec]
+    return rec
+
+
+def test_predict_cli_cascade_k2_equals_two_pass(cascade_runs):
+    """A recursive K 2 cascade of one model is a plain --two-pass run of that model: same files,
+    same predict.json except the cascade record, timings and the checkpoint path."""
+    a, b = _niftis(cascade_runs["out"]["v2k2"]), _niftis(cascade_runs["out"]["two_pass"])
+    assert set(a) == set(b) and len(a) == 4 * N + 2 and all(np.array_equal(a[k], b[k]) for k in a)
+    ra, rb = cascade_runs["done"]["v2k2"], cascade_runs["done"]["two_pass"]
+    assert set(ra) == set(rb) | {"cascade"}
+    assert _strip(ra) == _strip(rb)
+
+
+def test_predict_cli_cascade_evaluator(processed, cascade_runs, tmp_path):
+    """AC 6: V1 and V2 chained exports (--recenter 2, fine) pass check-convention (xyz +++ mm)
+    and a template-only evaluation run."""
+    bgr = _bgr()
+    for name in ("v1", "v2k2"):
+        out = cascade_runs["out"][name]
+        _convention_best(bgr, processed, out, tmp_path, "cascade_" + name)
+        ev = _template_eval(bgr, processed, out, tmp_path, "cascade_" + name)
+        print("\ncascade %s (rc2 fine): evaluator %s" % (name, ev))
+        assert ev["centrality"] <= 2e-3 and ev["inv_inv"] < 0.05
+
+
+def test_predict_cli_cascade_rejections(processed, cascade_runs, tmp_path, capsys):
+    """Every cascade rejection exits 2 before the output folder exists (design 11.3, T9b)."""
+    cks = cascade_runs["ckpt"]
+    ck = compat.torch_load(cks["v1"])
+    name = "encoder.vel_head.conv.weight"
+    ck["frozen_stage"]["model"][name] = ck["frozen_stage"]["model"][name] + 1.0
+    tampered = str(tmp_path / "tampered.pt")
+    torch.save(ck, tampered)
+    del ck["frozen_stage"]
+    missing = str(tmp_path / "missing.pt")
+    torch.save(ck, missing)
+    cases = ((cks["v2k2"], ["--two-pass"], "--two-pass"),
+             (cks["v1"], ["--two-pass"], "--two-pass"),
+             (cks["v2k2"], ["--svf-velocity-scale", "1.3"], "--svf-velocity-scale"),
+             (cks["v1"], ["--svf-integration-steps", "0"], "--svf-integration-steps 0"),
+             (cks["v2k3"], ["--svf-integration-steps", "0", "--svf-integration-grid", "fine"],
+              "--svf-integration-steps 0"),
+             (tampered, [], "corrupt"),
+             (missing, [], "frozen_stage"))
+    for ck_path, extra, needle in cases:
+        bad = str(tmp_path / "bad")
+        rc = PR.run(_cli_base(ck_path, processed) + ["--out", bad] + extra)
+        err = capsys.readouterr().err
+        assert rc == 2, (ck_path, extra, err[-2000:])
+        assert needle in err, err[-2000:]
+        assert not os.path.exists(bad)

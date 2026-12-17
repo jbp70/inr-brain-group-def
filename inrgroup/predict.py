@@ -28,6 +28,13 @@
    centrality before / after). A rerun with an
    existing predict.json exits 0 without work unless --overwrite.
 
+Cascade checkpoints (``cascade`` key, inrgroup.cascade) are detected from the checkpoint: stage 1
+(the embedded frozen stage, or the shared model) runs through `first_pass`, stages 2..K-1 through
+`next_pass` and stage K through `export_group(..., prior=...)`, so --recenter acts once on the
+composed fields and the svf integration flags apply to every stage; --two-pass,
+--svf-velocity-scale != 1 and --svf-integration-steps 0 exit 2, as does a missing or corrupt
+embedded frozen stage. predict.json then also holds ``cascade`` (absent for plain checkpoints).
+
 Fields are [X, Y, Z, 3] float32 displacements in mm, convention
 '--components xyz --signs +++ --units mm' of the sibling evaluator (python -m evaluation).
 """
@@ -39,11 +46,12 @@ import os
 import sys
 import time
 import types
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 
 import numpy as np
 import torch
 
+from . import cascade as CC
 from . import compat
 from . import fields as FL
 from . import recenter as RC
@@ -214,11 +222,16 @@ class FirstPass:
     float32 mm (fwd1_i on the template grid, inv1_i on subject i's grid), ``moved`` [N, X, Y, Z]
     float32 (image i pulled through fwd1_i, trilinear: the pass-2 input) and ``record`` (the
     ``two_pass`` record: pass-1 inverse stats, non-finite counts, timing, GPU peak).
-    `export_group(..., prior=...)` overwrites ``fwd`` with the composed fields."""
+    `export_group(..., prior=...)` overwrites ``fwd`` with the composed fields.
+
+    Cascades with K >= 3 passes fold passes 2..K-1 in with `next_pass`: ``fwd`` / ``inv`` /
+    ``moved`` then hold the composition of passes 1..k and ``passes`` the records of passes
+    2..k (same layout as ``record``); empty for --two-pass and K = 2."""
     fwd: torch.Tensor
     inv: torch.Tensor
     moved: torch.Tensor
     record: dict
+    passes: list = field(default_factory=list)
 
 
 def first_pass(deformation, feats, images, grid, options=None):
@@ -276,6 +289,76 @@ def first_pass(deformation, feats, images, grid, options=None):
     return FirstPass(fwd, inv_all, moved_all, record)
 
 
+def next_pass(deformation, feats, prior, images, grid, options=None, encode_s=None):
+    """Pass k (2 <= k <= K - 1) of a cascade prediction, folded into ``prior`` (a `FirstPass`
+    of passes 1..k-1, host tensors, updated in place): ``feats`` encode ``prior.moved``; dense
+    fields d_k and per-subject inverses e_k (the deformation's ``invert``, mask: the pass-(k-1)
+    moved image > 0); then fwd = compose_mm(d_k, fwd), inv = compose_mm(inv, e_k) and moved =
+    warp_linear(original image, composed fwd). The pass-k record (layout of `first_pass`'s:
+    inverse stats of e_k, non-finite counts of d_k / e_k / the new moved image, timing with
+    ``encode_s`` as given by the caller, GPU peak) is appended to ``prior.passes`` and returned.
+    No re-centring, nothing written."""
+    opt = options or ExportOptions()
+    grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
+    device = _export_device(opt)
+    images = torch.as_tensor(np.asarray(images, np.float32))
+    n = int(feats.n_subjects)
+    k = len(prior.passes) + 2
+    if tuple(images.shape) != (n,) + grid.shape:
+        raise ValueError("images %s do not match %d subjects on %s" % (tuple(images.shape), n, grid.shape))
+    if tuple(prior.fwd.shape) != (n,) + grid.shape + (3,) or tuple(prior.inv.shape) != tuple(prior.fwd.shape) \
+            or tuple(prior.moved.shape) != tuple(images.shape):
+        raise ValueError("passes 1..%d %s / %s / %s do not match the group %s" % (
+            k - 1, tuple(prior.fwd.shape), tuple(prior.inv.shape), tuple(prior.moved.shape), tuple(images.shape)))
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    timing = {"encode_s": encode_s}
+    t0 = time.time()
+    fwd, reg = FL.dense_maps(types.SimpleNamespace(deformation=deformation), feats, grid,
+                             point_chunk=opt.point_chunk, subject_chunk=opt.subject_chunk, device=device,
+                             out_device="cpu", with_parts=True)
+    timing["dense_maps_s"] = time.time() - t0
+    per = []
+    nonfinite = {"fwd": 0, "inv": 0, "moved": 0}
+    t_inv = t_comp = t_warp = 0.0
+    for i in range(n):
+        t = time.time()
+        f = fwd[i].to(device)
+        reg_i = None if reg is None else reg[i].to(device)
+        inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol,
+                                     mask=prior.moved[i].to(device) > 0)
+        del reg_i
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_inv += time.time() - t
+        t = time.time()
+        comp = RC.compose_mm(f, prior.fwd[i].to(device), grid)
+        prior.fwd[i] = comp.cpu()
+        prior.inv[i] = RC.compose_mm(prior.inv[i].to(device), inv, grid).cpu()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        t_comp += time.time() - t
+        t = time.time()
+        moved = FL.warp_linear(images[i].to(device)[None], comp[None], grid)[0]
+        prior.moved[i] = moved.cpu()
+        t_warp += time.time() - t
+        nonfinite["fwd"] += _nonfinite(f)
+        nonfinite["inv"] += _nonfinite(inv)
+        nonfinite["moved"] += _nonfinite(moved)
+        per.append(dict(st, index=i))
+        log.info("pass %d, subject %d: inverse %d iters, residual mean %.4f / max %.4f mm", k, i, st["iters"],
+                 st["residual_mean_mm"], st["residual_max_mm"])
+        del f, inv, comp, moved
+    del fwd, reg
+    timing.update(compose_s=t_comp, inverse_s=t_inv, warp_s=t_warp)
+    record = {"inverse": {"per_subject": per, "summary": _inverse_summary(per)}, "nonfinite": nonfinite,
+              "timing_s": timing, "gpu_peak": compat.gpu_memory_stats(device)}
+    prior.passes.append(record)
+    log.info("pass %d of %d subjects: dense maps %.1f s, inverse %.1f s, compose %.1f s, warp %.1f s", k, n,
+             timing["dense_maps_s"], t_inv, t_comp, t_warp)
+    return record
+
+
 def export_group(deformation, feats, subjects, images, labels, affine, grid, out, options=None, meta=None,
                  prior=None):
     """Dense fields, inverses, moved images / labels and the group atlas of one group, written to
@@ -287,6 +370,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     ``affine``: the subjects' affine. ``prior``: a `FirstPass` of the same subjects; then
     ``feats`` encode its moved images (pass 2) and the written pair is the composition
     (`TWO_PASS_CONVENTION`; ``prior.fwd`` is overwritten with the composed forward fields).
+    For a cascade ``prior`` holds passes 1..K-1 (`next_pass`) and ``feats`` encode pass K; the
+    per-subject keys pass<k>_residual_mean_mm / _max_mm / _nonconverged_frac cover k = 1..K.
     Returns the predict.json record."""
     opt = options or ExportOptions()
     grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
@@ -349,10 +434,10 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         else:  # e2 on the pass-1 template grid (mask: pass-1 moved image > 0), then e = e1 + e2 o (id + e1)
             inv, st = deformation.invert(feats, i, f, reg_i, grid, opt.inverse_iters, opt.inverse_tol,
                                          mask=prior.moved[i].to(device) > 0)
-            p1 = prior.record["inverse"]["per_subject"][i]
+            pk = [(k, r["inverse"]["per_subject"][i]) for k, r in enumerate([prior.record] + prior.passes, 1)]
             f = comp[i].to(device)
             inv = RC.compose_mm(prior.inv[i].to(device), inv, grid)
-            st = dict(st, **{"pass%d_%s" % (k, key): src[key] for k, src in ((1, p1), (2, st))
+            st = dict(st, **{"pass%d_%s" % (k, key): src[key] for k, src in pk + [(len(pk) + 1, st)]
                              for key in ("residual_mean_mm", "residual_max_mm", "nonconverged_frac")})
             st.update(RC.pair_residual_stats(f, inv, grid, mask=img > 0))
         del reg_i
@@ -480,6 +565,54 @@ def _encode(model, images, encoder_chunk, device, store):
     return feats
 
 
+def _cascade_rejection(args, scale):
+    """The message for a flag combination a cascade checkpoint does not accept, else None."""
+    if args.two_pass:
+        return "--two-pass is not supported (the cascade already composes its passes)"
+    if scale != 1.0:
+        return "--svf-velocity-scale %g is not defined for cascades (use 1)" % scale
+    if args.svf_integration_steps == 0:
+        return "--svf-integration-steps 0 has no exp and no factorised inverse (use >= 1)"
+    return None
+
+
+def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, store):
+    """Passes 1..K-1 of a cascade (stage models ``stages``; ``feats`` encode the original
+    images with stage 1): `first_pass`, then `next_pass` for k = 2..K-1, each on the moved images
+    of the passes before. Returns (the `FirstPass`, the GroupFeatures of pass K). The pass-K
+    encode time goes to the last prior record as ``pass<K>_encode_s`` (K = 2: --two-pass's key)."""
+    k_last = len(stages)
+    fp = first_pass(stages[0].deformation, feats, images, grid, opt)
+    del feats
+    for k in range(2, k_last + 1):
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        t = time.time()
+        feats = _encode(stages[k - 1], fp.moved.numpy(), encoder_chunk, device, store)
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        enc_s = time.time() - t
+        if k == k_last:
+            (fp.passes[-1] if fp.passes else fp.record)["timing_s"]["pass%d_encode_s" % k] = enc_s
+            log.info("cascade: encoded the pass-%d moved images for pass %d: %.1f s", k - 1, k, enc_s)
+            return fp, feats
+        next_pass(stages[k - 1].deformation, feats, fp, images, grid, opt, encode_s=enc_s)
+        del feats
+
+
+def _cascade_record(runtime, stages, fp):
+    """predict.json ``cascade`` (cascade checkpoints only, design 10)."""
+    stage1 = None
+    if runtime.mode == "frozen":
+        fr = runtime.frozen
+        stage1 = {"fingerprint": fr.fingerprint, "source": fr.source, "step": fr.step,
+                  "model_config": fr.model.cfg.to_dict()}
+    return {"mode": runtime.mode, "passes": len(stages), "recursive_grad": runtime.recursive_grad, "stage1": stage1,
+            "svf_integration": [s.deformation.integration_info() for s in stages],
+            "diffeomorphic_by_construction": CC.diffeomorphic_by_construction([s.cfg for s in stages]),
+            "pass_records": [fp.record] + list(fp.passes)}
+
+
 def run(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -511,25 +644,50 @@ def run(argv=None):
     model = build_model(cfg).to(device).eval()
     model.load_state_dict(ck["model"])
     step = ck.get("step")
+    try:
+        runtime = CC.load_runtime(ck, model, device)
+    except CC.CascadeError as e:
+        print("error: checkpoint %s: %s" % (args.checkpoint, e), file=sys.stderr)
+        return EXIT_BAD_INPUT
     del ck
     scale = float(args.svf_velocity_scale)
-    if scale != 1.0 and not hasattr(model.deformation, "set_integration"):
-        print("error: --svf-velocity-scale needs an svf_coarse deformation (got %s)" % cfg.deformation,
-              file=sys.stderr)
-        return EXIT_BAD_INPUT
-    if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None or scale != 1.0:
-        if hasattr(model.deformation, "set_integration"):
-            try:
-                model.deformation.set_integration(args.svf_integration_grid, args.svf_integration_steps,
-                                                  velocity_scale=scale)
-            except ValueError as e:
-                print("error: %s" % e, file=sys.stderr)
-                return EXIT_BAD_INPUT
-            log.info("svf integration at inference: %s, velocity scale %g", model.deformation.integration_info(),
-                     model.deformation.velocity_scale)
-        else:
-            log.warning("--svf-integration-grid / --svf-integration-steps ignored: deformation %s has no svf "
-                        "integration", cfg.deformation)
+    stages = None
+    if runtime is None:
+        if scale != 1.0 and not hasattr(model.deformation, "set_integration"):
+            print("error: --svf-velocity-scale needs an svf_coarse deformation (got %s)" % cfg.deformation,
+                  file=sys.stderr)
+            return EXIT_BAD_INPUT
+        if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None or scale != 1.0:
+            if hasattr(model.deformation, "set_integration"):
+                try:
+                    model.deformation.set_integration(args.svf_integration_grid, args.svf_integration_steps,
+                                                      velocity_scale=scale)
+                except ValueError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    return EXIT_BAD_INPUT
+                log.info("svf integration at inference: %s, velocity scale %g", model.deformation.integration_info(),
+                         model.deformation.velocity_scale)
+            else:
+                log.warning("--svf-integration-grid / --svf-integration-steps ignored: deformation %s has no svf "
+                            "integration", cfg.deformation)
+    else:  # cascade checkpoint (design 10, 11.3): every rejection before anything is written
+        bad = _cascade_rejection(args, scale)
+        if bad:
+            print("error: cascade checkpoint %s: %s" % (args.checkpoint, bad), file=sys.stderr)
+            return EXIT_BAD_INPUT
+        stages = runtime.stages()
+        if args.svf_integration_grid != "coarse" or args.svf_integration_steps is not None:
+            for dfm in {id(s.deformation): s.deformation for s in stages}.values():
+                try:
+                    dfm.set_integration(args.svf_integration_grid, args.svf_integration_steps)
+                except ValueError as e:
+                    print("error: %s" % e, file=sys.stderr)
+                    return EXIT_BAD_INPUT
+        log.info("cascade %s: %d passes%s; diffeomorphic_by_construction %s; svf integration per stage %s",
+                 runtime.mode, len(stages),
+                 "" if runtime.mode == "frozen" else ", gradients %s" % runtime.recursive_grad,
+                 CC.diffeomorphic_by_construction([s.cfg for s in stages]),
+                 [s.deformation.integration_info() for s in stages])
     try:
         subjects = find_subjects(args.processed_dir, args.label_name, args.subjects_file)
         images, labels, affine = load_group(subjects, cfg.grid_shape, cfg.spacing)
@@ -545,7 +703,7 @@ def run(argv=None):
     t = time.time()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    feats = _encode(model, images, args.encoder_chunk, device, store)
+    feats = _encode(model if stages is None else stages[0], images, args.encoder_chunk, device, store)
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     timing["encode_s"] = time.time() - t
@@ -571,6 +729,9 @@ def run(argv=None):
             torch.cuda.synchronize(device)
         fp.record["timing_s"]["pass2_encode_s"] = time.time() - t
         log.info("two-pass: encoded the pass-1 moved images: %.1f s", fp.record["timing_s"]["pass2_encode_s"])
+    elif stages is not None:
+        fp, feats = _cascade_passes(stages, feats, images, model.grid, opt, args.encoder_chunk, device, store)
+        meta["cascade"] = _cascade_record(runtime, stages, fp)
     rec = export_group(model.deformation, feats, subjects, images, labels, affine, model.grid, out, opt, meta,
                        prior=fp)
     log.info("wrote %s (%d subjects); inverse residual mean %.4f mm, max %.4f mm", out, rec["n"],

@@ -231,3 +231,22 @@ def test_cli_exit_2(export, checkpoints, tmp_path):
     res = _diagnose(export, bad, out)
     assert res.returncode == 2 and "model_config" in res.stderr
     assert not out.exists()
+
+
+def test_cli_cascade_checkpoint_refused(export, checkpoints, tmp_path):
+    """Cascade checkpoints exit 2 (the patch estimates assume a single model, cascade design 10);
+    a 'cascade' record with mode none is a plain checkpoint."""
+    from inrgroup.cascade import CascadeConfig
+    ck = compat.torch_load(checkpoints["svf"])
+    ck["cascade"] = CascadeConfig(mode="recursive", passes=2, recursive_grad="full").to_dict()
+    casc = str(tmp_path / "cascade.pt")
+    torch.save(ck, casc)
+    out = tmp_path / "x.json"
+    res = _diagnose(export, casc, out)
+    assert res.returncode == 2 and "cascade checkpoints are not supported" in res.stderr, res.stderr[-2000:]
+    assert not out.exists()
+    ck["cascade"] = CascadeConfig().to_dict()
+    plain = str(tmp_path / "mode_none.pt")
+    torch.save(ck, plain)
+    res = _diagnose(export, plain, out)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]

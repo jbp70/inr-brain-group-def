@@ -406,6 +406,10 @@ def run(args):
     if not os.path.isfile(manifest):
         return _bad("export manifest %s not found" % manifest)
     ck = compat.torch_load(args.checkpoint)
+    casc = ck.get("cascade") if isinstance(ck, dict) else None
+    if casc is not None and not (isinstance(casc, dict) and casc.get("mode", "none") == "none"):
+        return _bad("cascade checkpoints are not supported (%s): the patch estimates assume a single model"
+                    % args.checkpoint)
     try:
         cfg = ModelConfig.from_dict(ck["model_config"])
     except (KeyError, TypeError, ValueError) as e:
