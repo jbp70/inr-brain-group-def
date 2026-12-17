@@ -185,7 +185,8 @@ clamping). `--recenter` acts once on the composed fields; the svf flags apply to
 written moved images, labels and atlas come from one warp of the original image and labels
 through the composed fwd. Per subject, `residual_*` describe the written composed pair and
 `pass1_residual_*` / `pass2_residual_*` the per-pass inverses. It keeps the pass-1 fwd, inverse
-and moved images in host RAM and takes about twice the time of one pass.
+and moved images in host RAM and doubles the encode / decode / inverse compute; the NIfTI writes
+happen once.
 
 Output layout (the MultiMorph layout of the sibling evaluator):
 

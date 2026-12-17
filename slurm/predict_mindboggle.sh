@@ -37,9 +37,10 @@
 # EXTRA (more inrgroup.predict flags), REPO, SIF. Each of RECENTER / SVF_INTEGRATION /
 # SVF_INTEGRATION_STEPS / SVF_VELOCITY_SCALE adds its flag only when set. SVF_INTEGRATION=fine keeps the 1 mm fields of
 # all N subjects on the GPU (~8.3 GB at N 101); with a residual model use SUBJECT_CHUNK=16 or
-# STORE_DEVICE=cpu if it runs out of memory. TWO_PASS=1 keeps the composed fwd, the pass-1 inverse
-# and the pass-1 moved images in host RAM (about +20 GB at N 101, within --mem=96G), with the GPU
-# peak of a single pass and about twice the predict time (within 4 h).
+# STORE_DEVICE=cpu if it runs out of memory. TWO_PASS=1 keeps the pass-1 fwd / inverse / moved
+# images in host RAM (about +15-20 GB at N 101, within --mem=96G) with the GPU peak of a single
+# pass; it doubles the encode / decode / inverse compute (a few minutes at N 101), while the NIfTI
+# writes, which dominate the run time, happen once.
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
