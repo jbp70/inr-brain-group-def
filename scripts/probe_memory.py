@@ -4,7 +4,8 @@
         --mlp fourier,siren [--amp] [--ckpt-encoder] [--ckpt-decoder C] [--steps 6] \
         [--grid 160,224,192] [--device cuda] [--memory-fraction F] \
         [--deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4] \
-        --out probe.json
+        [--cascade none|frozen|recursive --stage1-residual 0|1 --passes 2 --recursive-grad full|detach \
+         --fullres-chunk 4] --out probe.json
 
 The parent process launches one subprocess per configuration (``--single``), so an OOM cannot
 poison later configurations; for a given (MLP, P) the N sweep stops after the first OOM. Each
@@ -14,6 +15,16 @@ status (ok | oom | error), peak_allocated_mib, peak_reserved_mib, median step_s 
 after 2 warm-up steps, k_points, n, patches, mlp, amp, ckpt flags and the deformation settings
 (deformation, svf_factor, svf_steps, svf_residual, lambda_smooth_coarse). The parent writes all
 records to --out and prints a table.
+
+Cascades (cascade design 7.1): --cascade frozen trains the probed model as stage 2 behind a
+randomly initialised frozen stage 1 of x2's architecture (svf_coarse factor 2, 7 steps, no
+residual; --stage1-residual 1: x3b's, with the default fourier decoder), same --grid and
+--enc-widths; its zero-initialised heads give the identity pre-warp, which changes neither the
+memory nor the op count. --cascade recursive runs the probed model --passes times
+(--recursive-grad full | detach). Records gain cascade, passes, recursive_grad, stage1_residual,
+fullres_chunk and, for frozen, frozen_s (median wall time of the frozen pre-warp over the timed
+steps) and frozen_peak_mib (peak allocated during the frozen phase of the first timed step);
+peak_allocated_mib / peak_reserved_mib stay the maxima over all steps.
 """
 import argparse
 import json
@@ -28,6 +39,8 @@ if REPO not in sys.path:
     sys.path.insert(0, REPO)
 
 WARMUP_STEPS = 2
+CASCADE_MODES = ("none", "frozen", "recursive")   # = inrgroup.cascade.MODES (the parent does not import torch)
+MAX_PASSES = 4                                    # = inrgroup.cascade.MAX_PASSES
 
 
 def _ints(s):
@@ -61,6 +74,13 @@ def build_parser():
     a("--svf-steps", type=int, default=7)
     a("--svf-residual", type=int, choices=(0, 1), default=1)
     a("--lambda-smooth-coarse", type=float, default=0.0)
+    a("--cascade", default="none", choices=CASCADE_MODES,
+      help="frozen: random frozen stage 1 (x2 architecture) + the probed model as stage 2; recursive: --passes passes")
+    a("--stage1-residual", type=int, choices=(0, 1), default=0,
+      help="--cascade frozen: stage 1 with the INR residual (x3b architecture)")
+    a("--passes", type=int, default=2, help="--cascade recursive: passes K in [2, %d]" % MAX_PASSES)
+    a("--recursive-grad", default="full", choices=("full", "detach"))
+    a("--fullres-chunk", type=int, default=4, help="subject chunk of the 1 mm head / integration / V2 pre-warp")
     a("--device", default="cuda")
     a("--memory-fraction", type=float, default=None)
     a("--timeout", type=float, default=1800.0, help="seconds per configuration")
@@ -76,7 +96,57 @@ def _record(args, mlp, n, patches):
             "k_points": patches * args.patch_size ** 3, "amp": bool(args.amp), "ckpt_encoder": bool(args.ckpt_encoder),
             "ckpt_decoder": args.ckpt_decoder, "grid": list(args.grid), "device": args.device, "steps": args.steps,
             "deformation": args.deformation, "svf_factor": args.svf_factor, "svf_steps": args.svf_steps,
-            "svf_residual": bool(args.svf_residual), "lambda_smooth_coarse": args.lambda_smooth_coarse}
+            "svf_residual": bool(args.svf_residual), "lambda_smooth_coarse": args.lambda_smooth_coarse,
+            "cascade": args.cascade, "fullres_chunk": args.fullres_chunk,
+            "passes": {"frozen": 2, "recursive": args.passes}.get(args.cascade),
+            "recursive_grad": args.recursive_grad if args.cascade == "recursive" else None,
+            "stage1_residual": bool(args.stage1_residual) if args.cascade == "frozen" else None}
+
+
+def _cascade_errors(args):
+    """Messages for flag combinations the child cannot build (checked in the parent, exit 2)."""
+    errs = []
+    if args.passes < 2 or args.passes > MAX_PASSES:
+        errs.append("--passes must be in [2, %d], got %d" % (MAX_PASSES, args.passes))
+    if args.fullres_chunk < 1:
+        errs.append("--fullres-chunk must be >= 1, got %d" % args.fullres_chunk)
+    if args.cascade == "none":
+        return errs
+    if args.deformation != "svf_coarse" or args.svf_steps < 1:
+        errs.append("--cascade %s needs --deformation svf_coarse with --svf-steps >= 1" % args.cascade)
+    if args.cascade == "frozen" and args.passes != 2:
+        errs.append("--cascade frozen has 2 passes, got --passes %d" % args.passes)
+    if args.cascade == "recursive" and (args.svf_residual or args.svf_factor < 2):
+        errs.append("--cascade recursive needs --svf-residual 0 and --svf-factor >= 2")
+    return errs
+
+
+def _stage1_config(args):
+    """ModelConfig of the probe's random frozen stage 1: x2 (svf_coarse factor 2, 7 steps, no
+    residual) or, with --stage1-residual 1, x3b (the same with the residual and ModelConfig's
+    default fourier decoder); grid and --enc-widths of the probed model."""
+    from inrgroup.model import ModelConfig
+    kw = {"grid_shape": tuple(args.grid), "decoder": "fourier", "deformation": "svf_coarse", "svf_factor": 2,
+          "svf_steps": 7, "svf_residual": bool(args.stage1_residual)}
+    if args.enc_widths is not None:
+        kw["enc_widths"] = tuple(args.enc_widths)
+    return ModelConfig(**kw)
+
+
+def _cascade_runtime(args, model, device):
+    """(CascadeRuntime, FrozenStage or None) of --cascade frozen / recursive."""
+    from inrgroup import cascade as CC
+    from inrgroup.model import build_model
+    if args.cascade == "frozen":
+        cfg1 = _stage1_config(args)
+        CC.check_frozen_pair(cfg1, model.cfg)
+        frozen = CC.FrozenStage(build_model(cfg1).to(device))
+        frozen.profile = True
+        return CC.CascadeRuntime("frozen", model, frozen=frozen, fullres_chunk=args.fullres_chunk,
+                                 lambda_smooth_coarse=args.lambda_smooth_coarse), frozen
+    CC.check_recursive(model.cfg)
+    return CC.CascadeRuntime("recursive", model, passes=args.passes, recursive_grad=args.recursive_grad,
+                             fullres_chunk=args.fullres_chunk, lambda_smooth_coarse=args.lambda_smooth_coarse), None
 
 
 def single(args):
@@ -97,6 +167,7 @@ def single(args):
         rec["device"] = "cpu"
     if device.type == "cuda" and device.index is None:
         device = torch.device("cuda", torch.cuda.current_device())
+    before_reset = None      # peak stats of the steps before the frozen-phase reset (frozen only)
     try:
         if device.type == "cuda":
             if args.memory_fraction:
@@ -112,25 +183,38 @@ def single(args):
                 kw[k] = getattr(args, k)
         cfg = ModelConfig(**kw)
         compat.seed_all(0)
-        model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder).to(device)
+        model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder,
+                            fullres_chunk=args.fullres_chunk).to(device)
+        runtime, frozen = (None, None) if args.cascade == "none" else _cascade_runtime(args, model, device)
         sampler = PatchSampler(model.grid, args.patches, args.patch_size, 1.0, None, 0.0, seed=0)
         loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse)
         trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
-                          steps=max(1, args.steps), amp=args.amp, flip_prob=0.5)
+                          steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime)
         gen = torch.Generator(device=device).manual_seed(0)
         shape = (args.n,) + tuple(args.grid)
         images = torch.rand((args.n, 1) + tuple(args.grid), generator=gen, device=device)
         labels = torch.randint(0, 19, shape, generator=gen, device=device, dtype=torch.int64).to(torch.uint8)
-        times = []
+        first_timed = WARMUP_STEPS if args.steps > WARMUP_STEPS else 0
+        times, frozen_times = [], []
         for step in range(args.steps):
+            if frozen is not None and step == first_timed and device.type == "cuda":
+                before_reset = compat.gpu_memory_stats(device)
+                torch.cuda.reset_peak_memory_stats(device)
             t0 = time.time()
             stats = trainer.train_step(images, labels, step)
             if device.type == "cuda":
                 torch.cuda.synchronize(device)
             times.append(time.time() - t0)
+            if frozen is not None and step >= first_timed:
+                frozen_times.append(frozen.last_s)
+                if step == first_timed:
+                    rec["frozen_peak_mib"] = frozen.last_peak_mib
         timed = times[WARMUP_STEPS:] if len(times) > WARMUP_STEPS else times
         timed = sorted(timed)
         rec["step_s"] = timed[len(timed) // 2] if timed else None
+        if frozen is not None:
+            frozen_times = sorted(frozen_times)
+            rec["frozen_s"] = frozen_times[len(frozen_times) // 2] if frozen_times else None
         rec["nonfinite"] = int(stats["nonfinite"]) if args.steps else 0
         rec["n_parameters"] = model.n_parameters()
         rec["status"] = "ok"
@@ -141,6 +225,8 @@ def single(args):
             traceback.print_exc(file=sys.stderr)
     mem = compat.gpu_memory_stats(device)
     if mem:
+        if before_reset:     # the maxima over all steps, also those before the frozen-phase reset
+            mem = {k: max(v, before_reset[k]) for k, v in mem.items()}
         rec.update(mem)
     print(json.dumps(rec, sort_keys=True), flush=True)
     return 0
@@ -152,7 +238,10 @@ def _run_child(args, mlp, n, patches):
            "--grid", ",".join(str(v) for v in args.grid), "--device", args.device,
            "--ncc-window", str(args.ncc_window), "--deformation", args.deformation,
            "--svf-factor", str(args.svf_factor), "--svf-steps", str(args.svf_steps),
-           "--svf-residual", str(int(args.svf_residual)), "--lambda-smooth-coarse", repr(float(args.lambda_smooth_coarse))]
+           "--svf-residual", str(int(args.svf_residual)), "--lambda-smooth-coarse", repr(float(args.lambda_smooth_coarse)),
+           "--cascade", args.cascade, "--stage1-residual", str(int(args.stage1_residual)),
+           "--passes", str(args.passes), "--recursive-grad", args.recursive_grad,
+           "--fullres-chunk", str(args.fullres_chunk)]
     for k in ("enc_widths", "feature_scales"):
         if getattr(args, k) is not None:
             cmd += ["--" + k.replace("_", "-"), ",".join(str(v) for v in getattr(args, k))]
@@ -188,28 +277,41 @@ def _fmt(v, f="%.0f"):
 
 
 def _deform_label(r):
-    """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp)."""
+    """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
+    cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
+    V2x<K>:<grad> (recursive). Older records read as plain."""
+    cascade = r.get("cascade") or "none"
+    if cascade == "recursive":
+        return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full")
     d = r.get("deformation") or "centered_disp"
-    if d != "svf_coarse":
-        return d
-    return "svf%s_%s" % (r.get("svf_factor"), "res" if r.get("svf_residual") else "nores")
+    label = d if d != "svf_coarse" else "svf%s_%s" % (r.get("svf_factor"), "res" if r.get("svf_residual") else "nores")
+    if cascade == "frozen":
+        return ("V1s1res:" if r.get("stage1_residual") else "V1:") + label
+    return label
 
 
 def table(records):
-    head = "%-13s %-8s %4s %4s %8s %5s %6s %6s %10s %10s %8s" % (
-        "deformation", "mlp", "n", "P", "K", "amp", "ckE", "ckD", "alloc_MiB", "resv_MiB", "step_s")
+    width = max([13] + [len(_deform_label(r)) for r in records])
+    frozen = any(r.get("frozen_s") is not None for r in records)
+    cols = ("deformation", "mlp", "n", "P", "K", "amp", "ckE", "ckD", "alloc_MiB", "resv_MiB", "step_s")
+    head = ("%-*s %-8s %4s %4s %8s %5s %6s %6s %10s %10s %8s" % ((width,) + cols)) + (
+        " %8s" % "frozen_s" if frozen else "")
     rows = [head, "-" * len(head)]
     for r in records:
-        rows.append("%-13s %-8s %4d %4d %8d %5s %6s %6s %10s %10s %8s  %s" % (
-            _deform_label(r), r["mlp"], r["n"], r["patches"], r["k_points"], "y" if r.get("amp") else "n",
+        rows.append(("%-*s %-8s %4d %4d %8d %5s %6s %6s %10s %10s %8s" % (
+            width, _deform_label(r), r["mlp"], r["n"], r["patches"], r["k_points"], "y" if r.get("amp") else "n",
             "y" if r.get("ckpt_encoder") else "n", _fmt(r.get("ckpt_decoder"), "%d"),
-            _fmt(r.get("peak_allocated_mib")), _fmt(r.get("peak_reserved_mib")), _fmt(r.get("step_s"), "%.3f"),
-            r.get("status")))
+            _fmt(r.get("peak_allocated_mib")), _fmt(r.get("peak_reserved_mib")), _fmt(r.get("step_s"), "%.3f")))
+            + (" %8s" % _fmt(r.get("frozen_s"), "%.3f") if frozen else "") + "  %s" % r.get("status"))
     return "\n".join(rows)
 
 
 def main(argv=None):
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    errs = _cascade_errors(args)
+    if errs:
+        parser.error("; ".join(errs))
     if args.single:
         if args.n is None or args.patches is None:
             raise SystemExit("--single needs --n and --patches")

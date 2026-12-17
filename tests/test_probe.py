@@ -1,8 +1,10 @@
+import importlib.util
 import json
 import os
 import subprocess
 import sys
 
+import pytest
 import torch
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,3 +60,110 @@ def test_probe_tiny_svf(device, tmp_path):
     with open(str(tmp_path / "probe_svf1.json")) as f:
         n_res = json.load(f)["records"][0]["n_parameters"]
     assert recs[0]["n_parameters"] < n_res
+
+
+# Cascade variants (cascade design 7.1 / slurm/probe_memory.sh), tiny: (flags, expected label).
+_SVF = ["--ckpt-encoder", "--amp", "--deformation", "svf_coarse", "--svf-steps", "7", "--lambda-smooth-coarse", "4"]
+CASCADE_VARIANTS = {
+    "v1_f2_nores": ("--cascade frozen --svf-factor 2 --svf-residual 0", "V1:svf2_nores"),
+    "v1s1res_f2_nores": ("--cascade frozen --stage1-residual 1 --svf-factor 2 --svf-residual 0", "V1s1res:svf2_nores"),
+    "v1_f2_res": ("--cascade frozen --svf-factor 2 --svf-residual 1", "V1:svf2_res"),
+    "v1_f1_nores": ("--cascade frozen --svf-factor 1 --svf-residual 0 --fullres-chunk 4", "V1:svf1_nores"),
+    "v1_f1_res": ("--cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4", "V1:svf1_res"),
+    "v2_full": ("--cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0", "V2x2:full"),
+    "v2_detach": ("--cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0",
+                  "V2x2:detach"),
+}
+_TINY = ["--grid", "24,28,24", "--enc-widths", "8,16,16", "--feature-dim", "8", "--hidden", "16", "--layers", "2",
+         "--n-list", "2,3", "--patches-list", "2", "--patch-size", "5", "--ncc-window", "5", "--mlp", "fourier",
+         "--steps", "3"]
+
+
+def _probe(args, tmp_path, device=None):
+    cmd = [sys.executable, SCRIPT] + _TINY + list(args)
+    if device is not None:
+        cmd += ["--device", device.type] + (["--memory-fraction", "0.5"] if device.type == "cuda" else [])
+    return subprocess.run(cmd, cwd=str(tmp_path), capture_output=True, text=True, timeout=900)
+
+
+@pytest.mark.parametrize("variant", sorted(CASCADE_VARIANTS))
+def test_probe_tiny_cascade(device, tmp_path, variant):
+    """Every cascade probe variant runs on the device: records with the cascade fields, the frozen
+    phase split for V1, the V1: / V1s1res: / V2x2: labels and the frozen_s column."""
+    flags, label = CASCADE_VARIANTS[variant]
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + flags.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    frozen = variant.startswith("v1")
+    words = flags.split()
+    factor = int(words[words.index("--svf-factor") + 1])
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["deformation"] == "svf_coarse" and r["svf_factor"] == factor and r["fullres_chunk"] == 4
+        assert r["svf_residual"] is ("--svf-residual 1" in flags)
+        assert r["cascade"] == ("frozen" if frozen else "recursive") and r["passes"] == 2
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if frozen:
+            assert r["recursive_grad"] is None
+            assert r["stage1_residual"] is (variant == "v1s1res_f2_nores")
+            assert r["frozen_s"] is not None and r["frozen_s"] > 0
+            if device.type == "cuda":
+                assert 0 < r["frozen_peak_mib"] <= r["peak_allocated_mib"]
+            else:
+                assert r["frozen_peak_mib"] is None
+        else:
+            assert r["recursive_grad"] == variant.split("_")[1] and r["stage1_residual"] is None
+            assert "frozen_s" not in r and "frozen_peak_mib" not in r
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    assert label in res.stdout
+    assert ("frozen_s" in res.stdout) is frozen
+
+
+@pytest.mark.parametrize("bad", [
+    ["--cascade", "recursive", "--passes", "5", "--svf-residual", "0"],
+    ["--cascade", "recursive", "--passes", "1", "--svf-residual", "0"],
+    ["--cascade", "frozen", "--passes", "3"],
+    ["--fullres-chunk", "0"],
+    ["--cascade", "frozen", "--fullres-chunk", "0"],
+    ["--cascade", "recursive", "--svf-residual", "1"],
+    ["--cascade", "recursive", "--svf-residual", "0", "--svf-factor", "1"],
+    ["--cascade", "frozen", "--svf-steps", "0"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_cascade_flags_exit_2(tmp_path, bad):
+    """Out-of-range cascade flags exit 2 in the parent, before any child (no output written)."""
+    out = tmp_path / "probe.json"
+    res = _probe(["--deformation", "svf_coarse"] + bad + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+
+
+def _probe_module():
+    spec = importlib.util.spec_from_file_location("probe_memory_mod", SCRIPT)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_probe_constants_and_tables():
+    """The parent's copies of the cascade constants match inrgroup.cascade; older records (no
+    cascade keys) keep their labels and a table without frozen_s records keeps today's columns."""
+    from inrgroup import cascade as CC
+    pm = _probe_module()
+    assert pm.CASCADE_MODES == CC.MODES and pm.MAX_PASSES == CC.MAX_PASSES
+    old = {"mlp": "fourier", "n": 32, "patches": 48, "k_points": 48 * 11 ** 3, "amp": True, "ckpt_encoder": True,
+           "ckpt_decoder": None, "deformation": "svf_coarse", "svf_factor": 2, "svf_residual": False,
+           "peak_allocated_mib": 28369.0, "peak_reserved_mib": 30000.0, "step_s": 1.8, "status": "ok"}
+    assert pm._deform_label(old) == "svf2_nores"
+    assert pm._deform_label(dict(old, deformation=None)) == "centered_disp"
+    plain = pm.table([old])
+    assert "frozen_s" not in plain and plain.splitlines()[0].startswith("deformation   mlp")
+    v1 = dict(old, cascade="frozen", stage1_residual=True, passes=2, frozen_s=1.25, frozen_peak_mib=9000.0)
+    v2 = dict(old, cascade="recursive", passes=3, recursive_grad="detach")
+    assert pm._deform_label(v1) == "V1s1res:svf2_nores" and pm._deform_label(v2) == "V2x3:detach"
+    lines = pm.table([old, v1, v2]).splitlines()
+    assert lines[0].rstrip().endswith("frozen_s") and "1.250" in lines[3] and lines[4].split()[-2] == "-"

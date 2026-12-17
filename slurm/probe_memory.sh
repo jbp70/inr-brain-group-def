@@ -23,12 +23,23 @@
 #              residual, --lambda-smooth-coarse 4 (design 6.1 step 3)
 #   svf2_nores the same without the residual (--svf-residual 0)
 #   svf4_res   svf_coarse at factor 4 (4 mm velocity) with the residual (fallback if 2 mm is too big)
+# Cascade variants (cascade design 7.1; all --ckpt-encoder --amp --deformation svf_coarse
+# --svf-steps 7 --lambda-smooth-coarse 4; the frozen stage 1 is a random x2-architecture model):
+#   v1_f2_nores       --cascade frozen --svf-factor 2 --svf-residual 0
+#   v1s1res_f2_nores  --cascade frozen --stage1-residual 1 --svf-factor 2 --svf-residual 0
+#                     (stage 1 = x3b architecture, with the INR residual)
+#   v1_f2_res         --cascade frozen --svf-factor 2 --svf-residual 1
+#   v1_f1_nores       --cascade frozen --svf-factor 1 --svf-residual 0 --fullres-chunk 4
+#   v1_f1_res         --cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4
+#   v2_full           --cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0
+#   v2_detach         --cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0
 # (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
 #   sbatch slurm/probe_memory.sh
 #   N_LIST=16,24,32,40 VARIANTS=ckpt sbatch slurm/probe_memory.sh
 #   VARIANTS="svf2_res svf2_nores svf4_res" N_LIST=24,32,40 P_LIST=48 MLPS=fourier sbatch --time=01:00:00 slurm/probe_memory.sh
+#   VARIANTS="v1_f2_nores v1s1res_f2_nores v1_f2_res v1_f1_nores v1_f1_res v2_full v2_detach" N_LIST=4,8,16,24,32 P_LIST=48 MLPS=fourier sbatch --time=02:00:00 slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -63,6 +74,13 @@ variant_flags() {
         svf2_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4" ;;
         svf2_nores) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 0 --lambda-smooth-coarse 4" ;;
         svf4_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-factor 4 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4" ;;
+        v1_f2_nores) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --svf-factor 2 --svf-residual 0" ;;
+        v1s1res_f2_nores) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --stage1-residual 1 --svf-factor 2 --svf-residual 0" ;;
+        v1_f2_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --svf-factor 2 --svf-residual 1" ;;
+        v1_f1_nores) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --svf-factor 1 --svf-residual 0 --fullres-chunk 4" ;;
+        v1_f1_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4" ;;
+        v2_full) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0" ;;
+        v2_detach) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0" ;;
         *) return 1 ;;
     esac
 }

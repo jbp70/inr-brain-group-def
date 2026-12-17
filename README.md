@@ -69,7 +69,8 @@ fields existed are compared with those fields' defaults, so they resume).
 | `--fold-delta` | barrier: start of the linear part (default 0.02) |
 | `--patch-align off\|voxel` | `off` (default): patch lattices at continuous offsets; `voxel`: every lattice point snapped to a template voxel center, where the dense maps and the evaluator are computed (same random draws, shift <= half a voxel; needs `--patch-spacing` = a multiple of the grid spacing) |
 | `--deformation centered_disp\|svf_coarse` | deformation model (see the interface section below) |
-| `--svf-factor F` | svf_coarse: velocity grid factor, a CNN level (default 2 = 2 mm) |
+| `--svf-factor F` | svf_coarse: velocity grid factor, 1 or a CNN level (default 2 = 2 mm; 1 = a 1 mm velocity head on the 2 mm decoder output plus a 1 mm image stem) |
+| `--fullres-chunk C` | subjects per checkpointed chunk at `--svf-factor 1` of the 1 mm head (training with `--ckpt-encoder`) and of the 1 mm integration (training), and of the recursive cascade's pre-warp (default 4; a memory knob, not part of the model config) |
 | `--svf-steps T` | svf_coarse: scaling-and-squaring steps, 0-12 (default 7; 0 = no integration) |
 | `--svf-residual 1\|0` | svf_coarse: with (default) or without the centred INR residual |
 | `--lambda-smooth-coarse` | weight of the smoothness of the coarse displacement grid (svf_coarse only; > 0 with `centered_disp` exits 2) |
@@ -89,6 +90,52 @@ evaluator's template LNCC: inclusive template, zero-padded windows, atlas mask),
 (the sibling's training LNCC: count-normalised windows, eps 1e-7, dilated label ROI),
 `neardet_pct` / `neardet02_pct` (% of the atlas mask with det J <= 0.3 / 0.2) and `centrality_mm`.
 
+Optional validation keys (off by default; each also has `_identity`):
+
+| Flag | Keys |
+|---|---|
+| `--val-subject-pairs` | subject-space pairs through the composed pair map u_ij = inv_j o fwd_i (all ordered pairs i != j, the evaluator's full-pairs definitions with the training label set): `spair_dice` (labels of i pulled to j, nearest neighbour, vs labels of j), `spair_fold_pct` (% of image_j > 0 with det J(u_ij) <= 0) and `inv_residual_mm` (mean inverse residual \|inv(p) + fwd(p + inv(p))\| over image_i > 0) |
+| `--val-parcels SET` | parcel Dice with `labels_<SET>.npy` of the val cases and the one-to-one `luts.<SET>.map` of `<export-root>/label_luts.json` (e.g. `synthfine`; cortical = raw ids in [1000, 3000)): `parcel_pair_dice`, `parcel_pair_dice_cortical`, `parcel_tmpl_dice_loo`, `parcel_tmpl_dice_loo_cortical` (as `scripts/val_parcel_dice.py`); with `--val-subject-pairs` also `parcel_spair_dice` / `parcel_spair_dice_cortical`. A missing table or label file exits 2 before the run starts |
+| `--val-at-start` | a fresh run validates once at step 0 (before any update); best.pt is not touched. Ignored on resume |
+
+The existing keys are bit-for-bit unchanged with these flags on. best.pt stays on `val/pair_dice`.
+
+#### Cascades (coarse-to-fine)
+
+```bash
+# V1: frozen stage 1 (e.g. an svf_coarse checkpoint without residual) + a trained stage 2
+python -m inrgroup.train --export-root $DATA --run-dir $RUNS/v1 --cascade frozen \
+    --stage1-checkpoint $RUNS/x2/ckpt/best.pt --init-from $RUNS/x2/ckpt/best.pt \
+    --deformation svf_coarse --svf-factor 2 --svf-residual 0 --lambda-smooth-coarse 4 ...
+# V2: one shared model run --passes times
+python -m inrgroup.train --export-root $DATA --run-dir $RUNS/v2 --cascade recursive --passes 2 \
+    --recursive-grad full --init-from $RUNS/x2/ckpt/best.pt --deformation svf_coarse --svf-residual 0 ...
+```
+
+A cascade registers the group in K passes: pass k registers the moved images of passes 1..k-1,
+and the composed map is T_i = T1_i o ... o TK_i (inverse TK_i^-1 o ... o T1_i^-1). The losses
+are computed on the original images and labels through the composed map; every stage centres its
+own velocities, the composed fields are not centred.
+
+| Flag | Meaning |
+|---|---|
+| `--cascade none\|frozen\|recursive` | `none` (default): one model. `frozen` (V1): a frozen stage 1 pre-warps every group (fp32, no grad, never in the optimizer) and the model trains as stage 2. `recursive` (V2): the model is applied `--passes` times with shared weights |
+| `--stage1-checkpoint PATH` | `frozen`: the stage-1 training checkpoint (svf_coarse, `svf_steps` >= 1, same grid; a cascade checkpoint is rejected). Needed on a fresh run; afterwards the stage-1 weights are embedded in every checkpoint (`frozen_stage`, sha256-fingerprinted) and restored from there; a changed file on resume only warns |
+| `--passes K` | `recursive`: passes in [2, 4] (default 2) |
+| `--recursive-grad full\|detach` | `recursive`: gradients through every pass (default) or through the last pass only |
+| `--init-from PATH` | fresh run: copy weights from a checkpoint, strict for the same model config, else every tensor whose name and shape match (partial; the fresh names are logged, with a WARNING for fresh encoder-trunk tensors; zero matches exit 2). Recorded in config.json as `init_from`; ignored on resume |
+
+Stage 2 / the shared model must be svf_coarse with `--svf-steps` >= 1; `recursive` also needs
+`--svf-residual 0` and `--svf-factor` >= 2. Invalid combinations exit 2 before anything is
+written. A resume must use the same mode / passes / grad mode (else exit 2). Cascade
+checkpoints and config.json add `cascade` (the settings, stage-1 source / step / fingerprint);
+config.json also records `diffeomorphic_by_construction` (true when no stage has the INR
+residual). Training records add `pass<k>_disp_mm` (mean |u| of pass k), `prewarp_nonfinite`
+and, for `recursive` with gradients through earlier passes, `loss_smooth_coarse_pass<k>` (the
+coarse smoothness of pass k < K, weighted by `--lambda-smooth-coarse`; the last pass uses
+`loss_smooth_coarse`). Validation of a cascade evaluates the composed fields and adds
+`val/<m>_pass1` for every key (pass 1 / stage 1 alone).
+
 ### Memory / step-time probe
 
 ```bash
@@ -102,6 +149,20 @@ reserved GPU memory and the median step time. `--memory-fraction F` caps the GPU
 `--deformation svf_coarse --svf-factor F --svf-steps T --svf-residual 1|0 --lambda-smooth-coarse W`
 probe the svf_coarse model (the records and the table carry the deformation settings);
 `slurm/probe_memory.sh` has the variants `svf2_res`, `svf2_nores` and `svf4_res` for this.
+
+Cascades: `--cascade frozen` probes the model as stage 2 behind a randomly initialised frozen
+stage 1 of an svf_coarse factor-2, 7-step architecture without residual (`--stage1-residual 1`:
+with the INR residual and the default fourier decoder), same grid and encoder widths;
+`--cascade recursive --passes K --recursive-grad full|detach` probes the shared model; `--fullres-chunk C`
+as in training. The parent checks the ranges (exit 2). Records add `cascade`, `passes`,
+`recursive_grad`, `stage1_residual`, `fullres_chunk` and, for `frozen`, `frozen_s` (median wall
+time of the frozen pre-warp over the timed steps) and `frozen_peak_mib` (peak allocated memory
+during the frozen phase of the first timed step); `peak_allocated_mib` stays the maximum over all
+steps. Table labels: `V1:svf2_nores`, `V1s1res:svf2_nores`, `V2x2:full`, ...; a `frozen_s`
+column appears when a record has it. `slurm/probe_memory.sh` variants: `v1_f2_nores`,
+`v1s1res_f2_nores`, `v1_f2_res`, `v1_f1_nores`, `v1_f1_res`, `v2_full`, `v2_detach` (all
+`--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4`; the
+header lists the flags).
 
 ### Fold diagnostic
 
@@ -211,6 +272,20 @@ through the composed fwd. Per subject, `residual_*` describe the written compose
 `pass1_residual_*` / `pass2_residual_*` the per-pass inverses. It keeps the pass-1 fwd, inverse
 and moved images in host RAM and doubles the encode / decode / inverse compute; the NIfTI writes
 happen once.
+
+Cascade checkpoints (`--cascade frozen|recursive` in training) are detected from the checkpoint's
+`cascade` record; there is no predict flag. The passes run as with `--two-pass` (pass k encodes
+the moved images of passes 1..k-1; the frozen stage 1 comes from the embedded, fingerprint-checked
+copy), fwd_i = T1_i o ... o TK_i and inv_i = TK_i^-1 o ... o T1_i^-1, and `--recenter` acts once
+on the composed fields. The svf integration flags apply to every stage. `--two-pass`,
+`--svf-velocity-scale` != 1, `--svf-integration-steps 0` and a missing or corrupt embedded stage
+exit 2 before anything is written. Per subject, `pass<k>_residual_*` (k = 1..K) describe the
+per-pass inverses; predict.json adds `cascade` (mode, passes, gradient mode, stage-1 fingerprint
+/ source / step / config, integration per stage, `diffeomorphic_by_construction`, the records
+of passes 1..K-1). Plain checkpoints write no `cascade` key. For K >= 3, predict composes the
+forward incrementally (one composed pair kept on the host), while training and validation compose
+point-exactly through the per-pass fields; K = 2 is the same in all three.
+`scripts/diagnose_folds.py` exits 2 for cascade checkpoints.
 
 Output layout (the MultiMorph layout of the sibling evaluator):
 

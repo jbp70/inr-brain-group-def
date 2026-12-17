@@ -104,6 +104,42 @@ def test_predict_mindboggle_env_overrides(tmp_path):
     assert lines[1].replace(" " + " ".join(flags), "") == lines[0]
 
 
+_PROBE_SVF = "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4"
+PROBE_CASCADE_VARIANTS = {      # cascade design 7.1
+    "v1_f2_nores": "--cascade frozen --svf-factor 2 --svf-residual 0",
+    "v1s1res_f2_nores": "--cascade frozen --stage1-residual 1 --svf-factor 2 --svf-residual 0",
+    "v1_f2_res": "--cascade frozen --svf-factor 2 --svf-residual 1",
+    "v1_f1_nores": "--cascade frozen --svf-factor 1 --svf-residual 0 --fullres-chunk 4",
+    "v1_f1_res": "--cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4",
+    "v2_full": "--cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0",
+    "v2_detach": "--cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0",
+}
+
+
+def test_probe_memory_cascade_variants():
+    """slurm/probe_memory.sh's variant_flags (extracted and run in bash) gives exactly the design
+    7.1 flags for every cascade variant, keeps the existing variants and rejects unknown names;
+    the header documents each variant and the one-job submit line."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = ["ckpt", "svf2_nores"] + sorted(PROBE_CASCADE_VARIANTS) + ["nope"]
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    assert got["ckpt"] == "--ckpt-encoder" and got["nope"] == "UNKNOWN"
+    assert got["svf2_nores"] == ("--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 "
+                                 "--svf-residual 0 --lambda-smooth-coarse 4")
+    for v, flags in PROBE_CASCADE_VARIANTS.items():
+        assert got[v] == _PROBE_SVF + " " + flags, v
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    for v in PROBE_CASCADE_VARIANTS:
+        assert any(ln.split()[1:2] == [v] for ln in header), v
+    assert any('VARIANTS="%s"' % " ".join(PROBE_CASCADE_VARIANTS) in ln and "N_LIST=4,8,16,24,32" in ln
+               and "--time=02:00:00" in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:
