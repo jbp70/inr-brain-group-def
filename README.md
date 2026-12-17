@@ -138,6 +138,30 @@ groups; the JSON holds them overall, `_cortical` and `_noncortical`, the same fo
 labels (`_identity`), per label (mean and counts over all pairs / subjects) and per group.
 `slurm/val_parcel_dice.sh` runs it for a list of checkpoints.
 
+### Scaling benchmark (time and memory against group size)
+
+```bash
+python scripts/scaling_bench.py lists --export-root $EXPORT --out-dir $LISTS [--sizes 101 202 404 708] [--seed 0]
+python scripts/scaling_bench.py run --checkpoint $RUNS/x2_svf2_nores/ckpt/best.pt --export-root $EXPORT \
+    --subjects-file $LISTS/group_N101.txt --config x2_fine_rc2 [--path stream|predict] \
+    [--svf-integration-grid fine] [--recenter 2] [--two-pass] [--reps 2] --out $OUT/ours_x2_fine_rc2_N101.json
+python scripts/scaling_bench.py summarize --dir $OUT      # summary.md / summary.json
+python scripts/scaling_bench.py estimate [--checkpoint CKPT] [--sizes ...]   # memory estimates per N
+```
+
+Nested, deterministic groups of the export's train split (sorted cases, one seeded permutation,
+group N = its first N cases). One configuration and group per process; timed (rep 0 cold, reps
+>= 1 warm, images in memory, model loaded once): the full-resolution fwd and inv fields of the
+whole group (+ re-centring), no warps, atlas or writes, the sibling's paper definition. Per phase:
+wall time, torch GPU peaks, host RSS; per process: host peak RSS and the nvidia-smi peak.
+Out-of-memory is a result (status `oom_gpu` / `oom_host`, exit 3). `--path predict` runs the
+`inrgroup.predict` code; `--path stream` (svf_coarse without a residual) uses `inrgroup/stream.py`,
+which releases encoder activations after use and integrates and drops the fields per subject chunk,
+so nothing of size N x field is kept. `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
+times the sibling's model on the same lists, importing its code read only. SLURM:
+`slurm/scaling_bench.sh` (ours), `slurm/scaling_bench_sibling.sh` (sibling);
+`tests/check_sibling_wrapper_tf.py <brain-group-rad>` checks the wrapper in a TF environment.
+
 ### Export (predict)
 
 ```bash

@@ -1,0 +1,111 @@
+#!/bin/bash
+#SBATCH --job-name=inr-scale
+#SBATCH -A qtim
+#SBATCH -p rtx8000
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gpus=1
+#SBATCH --cpus-per-task=3
+#SBATCH --mem=128G
+#SBATCH --time=06:00:00
+#SBATCH --output=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.out
+#SBATCH --error=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.err
+#
+# Scaling benchmark of OUR model (scripts/scaling_bench.py) in pt_nv.sif: inference time and memory
+# against group size N on deterministic nested LUMIR train groups of the npy_v3 export. Every
+# (configuration, N) runs in its own process; a failed / out-of-memory N skips the larger N of that
+# configuration. Records: $OUT/ours_<config>_N<n>.json (+ .rc exit code), table $OUT/summary.md.
+# DO NOT submit without Jay's approval.
+#
+# Configurations (CONFIGS, space separated):
+#   x2_coarse            x2 best.pt, stream path, velocity-grid integration (as trained), no re-centring
+#   x2_fine_rc2          x2 best.pt, stream path, fine (1 mm) integration, --recenter 2 (the evaluated setting)
+#   x2_2pass_fine_rc2    as x2_fine_rc2 with --two-pass
+#   x2_fine_rc2_predict  as x2_fine_rc2 through the inrgroup.predict code path (expected to run out of memory
+#                        at large N: u cache of all N on the GPU, dense fields of all N in host RAM)
+#   x3b_fine_rc2_predict x3b best.pt (INR residual), predict path, fine, --recenter 2 (optional; only at X3B_SIZES,
+#                        default 101: its 136 MB / subject of feature grids go to the host above ~N 100 and are
+#                        copied to the GPU for every point chunk, the known slow STORE_DEVICE=cpu decode)
+#
+# Environment overrides: REPO (frozen copy of this repo, required in practice), SIF, EXPORT (npy_v3),
+# LISTS (subject lists; created with `scaling_bench.py lists` if group_N<n>.txt is missing), SIZES
+# (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_predict"),
+# X2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu), OUT, EXTRA.
+set -uo pipefail
+PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
+REPO=${REPO:-$PROJ/inr-brain-group-def}
+SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/pt_nv.sif}
+EXPORT=${EXPORT:-$PROJ/data/npy_v3}
+LISTS=${LISTS:-$PROJ/inr_runs/results/scaling_bench/lists}
+SIZES=${SIZES:-"101 202 404 708"}
+CONFIGS=${CONFIGS:-"x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_predict"}
+X2_CKPT=${X2_CKPT:-$PROJ/inr_runs/results/x2_svf2_nores/ckpt/best.pt}
+X3B_CKPT=${X3B_CKPT:-$PROJ/inr_runs/results/x3b_svf2_res_s8/ckpt/best.pt}
+X3B_SIZES=${X3B_SIZES:-101}
+REPS=${REPS:-2}
+ENC_CHUNK=${ENC_CHUNK:-8}
+FIELD_CHUNK=${FIELD_CHUNK:-4}
+STORE=${STORE:-auto}
+EXTRA=${EXTRA:-}
+JOB=${SLURM_JOB_ID:-manual}
+OUT=${OUT:-$PROJ/inr_runs/results/scaling_bench/ours_$JOB}
+# expandable segments: the streamed encoder frees and allocates chunk-sized blocks of changing shapes;
+# without it the caching allocator fragments (local test: N 32 ran out of a 4.5 GB cap with 0.7 GB
+# reserved but unallocated, and fits with it). Allocation policy only, results unchanged.
+export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+export PYTHONDONTWRITEBYTECODE=1
+export TMPDIR=/scratch/$JOB
+mkdir -p "$TMPDIR" "$OUT" "$LISTS"
+echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO")"
+echo "export $EXPORT  lists $LISTS  sizes $SIZES  configs $CONFIGS  reps $REPS  out $OUT  alloc $PYTORCH_CUDA_ALLOC_CONF"
+nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
+free -g | head -2
+run() {
+    singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python -u "$@"' \
+        inr "$REPO" "$@" </dev/null
+}
+need_lists=0
+for n in $SIZES; do [ -f "$LISTS/group_N$n.txt" ] || need_lists=1; done
+if [ "$need_lists" = 1 ]; then
+    # shellcheck disable=SC2086
+    run scripts/scaling_bench.py lists --export-root "$EXPORT" --out-dir "$LISTS" --sizes $SIZES || exit 2
+fi
+cp "$LISTS/groups.json" "$OUT/" 2>/dev/null
+
+fails=0
+for cfg in $CONFIGS; do
+    case $cfg in
+        x2_coarse)            CK=$X2_CKPT;  A=(--path stream --svf-integration-grid coarse --recenter 0) ;;
+        x2_fine_rc2)          CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2) ;;
+        x2_2pass_fine_rc2)    CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2 --two-pass) ;;
+        x2_fine_rc2_predict)  CK=$X2_CKPT;  A=(--path predict --svf-integration-grid fine --recenter 2) ;;
+        x3b_fine_rc2_predict) CK=$X3B_CKPT; A=(--path predict --svf-integration-grid fine --recenter 2 --subject-chunk 16) ;;
+        *) echo "unknown configuration $cfg"; fails=$((fails + 1)); continue ;;
+    esac
+    [ -f "$CK" ] || { echo "missing checkpoint $CK for $cfg"; fails=$((fails + 1)); continue; }
+    stop=0
+    sizes=$SIZES
+    [ "$cfg" = x3b_fine_rc2_predict ] && sizes=$X3B_SIZES
+    for n in $sizes; do
+        rec=$OUT/ours_${cfg}_N$n
+        if [ "$stop" = 1 ]; then
+            echo "skip $cfg N $n (a smaller N failed)"
+            continue
+        fi
+        echo "################ $cfg N $n  $(date)"
+        # shellcheck disable=SC2086
+        run scripts/scaling_bench.py run --checkpoint "$CK" --export-root "$EXPORT" \
+            --subjects-file "$LISTS/group_N$n.txt" --config "$cfg" "${A[@]}" --encoder-chunk "$ENC_CHUNK" \
+            --field-chunk "$FIELD_CHUNK" --store-device "$STORE" --reps "$REPS" $EXTRA --out "$rec.json"
+        rc=$?
+        echo "$rc" > "$rec.rc"
+        echo "################ $cfg N $n finished rc $rc  $(date)"
+        if [ "$rc" != 0 ]; then
+            fails=$((fails + 1))
+            stop=1
+        fi
+    done
+done
+run scripts/scaling_bench.py summarize --dir "$OUT"
+echo "scaling benchmark (ours) finished: $fails configuration(s) failed or ran out of memory -> $OUT"
+exit 0

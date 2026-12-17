@@ -1,0 +1,423 @@
+"""Scaling benchmark: subject-list determinism, the streamed encoder / fields (inrgroup.stream) against
+the default code, the timing records, OOM handling and the summary (scripts/scaling_bench.py,
+scripts/bench_common.py, scripts/sibling_scaling_bench.py without TensorFlow)."""
+import importlib.util
+import json
+import os
+import random
+import subprocess
+import sys
+import types
+
+import numpy as np
+import pytest
+import torch
+
+from inrgroup import fields as FL
+from inrgroup import stream as ST
+from inrgroup.model import ModelConfig, build_model
+from inrgroup.synthetic import write_npy_export
+from tests.test_export import _small_checkpoint, _small_svf_checkpoint, _small_svf_nores_checkpoint
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(REPO, "scripts")
+SCRIPT = os.path.join(SCRIPTS, "scaling_bench.py")
+SHAPE = (24, 28, 24)
+
+
+def _module(name):
+    if SCRIPTS not in sys.path:
+        sys.path.insert(0, SCRIPTS)
+    spec = importlib.util.spec_from_file_location(name, os.path.join(SCRIPTS, name + ".py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+BC = _module("bench_common")
+SB = _module("scaling_bench")
+SIB = _module("sibling_scaling_bench")
+
+
+@pytest.fixture(scope="module")
+def export(tmp_path_factory):
+    root = str(tmp_path_factory.mktemp("scale_export"))
+    write_npy_export(root, n_train=9, n_val=2, shape=SHAPE, seed=5)
+    d = tmp_path_factory.mktemp("scale_ckpt")
+    cks = {"nores": str(d / "nores.pt"), "res": str(d / "res.pt"), "cd": str(d / "cd.pt")}
+    _small_svf_nores_checkpoint(cks["nores"], SHAPE, coarse_mm=1.5)
+    _small_svf_checkpoint(cks["res"], SHAPE)
+    _small_checkpoint(cks["cd"], SHAPE)
+    lists = str(d / "lists")
+    BC.write_group_lists(root, lists, sizes=(3, 5, 7), seed=1)
+    return {"root": root, "ckpt": cks, "lists": lists}
+
+
+# ------------------------------------------------------------------ subject lists
+def _rows(n_a=6, n_b=4):
+    rows = [{"dataset": "lumir", "subject_dir": "c%03d" % i, "split": "train"} for i in range(n_a)]
+    rows += [{"dataset": "other", "subject_dir": "c%03d" % i, "split": "train"} for i in range(n_b)]
+    rows += [{"dataset": "lumir", "subject_dir": "v%03d" % i, "split": "val"} for i in range(3)]
+    return rows
+
+
+def test_draw_groups_deterministic_nested_and_order_free():
+    rows = _rows()
+    g = BC.draw_groups(rows, (2, 4, 8), seed=3)
+    assert g == BC.draw_groups(rows, (8, 4, 2), seed=3)            # same draw, any size order
+    shuffled = list(rows)
+    random.Random(0).shuffle(shuffled)
+    assert g == BC.draw_groups(shuffled, (2, 4, 8), seed=3)        # manifest row order does not matter
+    assert g[4][:2] == g[2] and g[8][:4] == g[4]                   # nested
+    assert len(set(g[8])) == 8 and all(k.split("/")[1].startswith("c") for k in g[8])  # train only
+    assert g != BC.draw_groups(rows, (2, 4, 8), seed=4)
+    only = BC.draw_groups(rows, (3,), seed=3, dataset="lumir")
+    assert all(k.startswith("lumir/") for k in only[3])
+    with pytest.raises(ValueError, match="exceeds"):
+        BC.draw_groups(rows, (11,), seed=0)
+    with pytest.raises(ValueError, match=">= 2"):
+        BC.draw_groups(rows, (1,), seed=0)
+
+
+def test_lists_cli_files_and_resolution(export, tmp_path):
+    out = str(tmp_path / "lists")
+    cmd = [sys.executable, SCRIPT, "lists", "--export-root", export["root"], "--out-dir", out, "--sizes", "3", "5",
+           "--seed", "1"]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    assert res.returncode == 0, res.stderr[-2000:]
+    meta = json.load(open(os.path.join(out, "groups.json")))
+    assert meta["sizes"] == [3, 5] and meta["n_candidates"] == 9 and meta["seed"] == 1
+    for n in (3, 5):   # identical to the fixture's lists (same seed), also through the CLI
+        a = BC.read_group_list(os.path.join(out, "group_N%d.txt" % n))
+        assert a == BC.read_group_list(os.path.join(export["lists"], "group_N%d.txt" % n))
+        assert meta["lists"][str(n)]["sha256"] == BC.list_sha256(os.path.join(out, "group_N%d.txt" % n))
+    keys = BC.read_group_list(os.path.join(out, "group_N5.txt"))
+    cases = BC.resolve_cases(export["root"], keys)
+    imgs = BC.load_images(cases, SHAPE)
+    assert imgs.shape == (5,) + SHAPE and imgs.dtype == np.float32
+    assert np.array_equal(imgs[2], np.load(cases[2][1]))
+    with pytest.raises(ValueError, match="not in the manifest"):
+        BC.resolve_cases(export["root"], keys + ["lumir_ants/nope"])
+    with pytest.raises(ValueError, match="duplicated"):
+        BC.resolve_cases(export["root"], keys + keys[:1])
+    with pytest.raises(ValueError, match="expected"):
+        BC.load_images(cases, (8, 8, 8))
+    res = subprocess.run(cmd[:-5] + ["--sizes", "50"], cwd=REPO, capture_output=True, text=True, timeout=300,
+                         stdin=subprocess.DEVNULL)
+    assert res.returncode == 2 and "exceeds" in res.stderr
+
+
+# ------------------------------------------------------------------ inrgroup.stream
+def _model(kind, shape=SHAPE, seed=0, vel_scale=0.2):
+    kw = dict(grid_shape=shape, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8, hidden=16, layers=2)
+    if kind == "nores":
+        kw.update(deformation="svf_coarse", svf_residual=False)
+    elif kind == "res":
+        kw.update(deformation="svf_coarse", svf_residual=True)
+    elif kind == "cd4":
+        kw.update(feature_scales=(4, 8))
+    torch.manual_seed(seed)
+    model = build_model(ModelConfig(**kw)).eval()
+    if model.encoder.vel_head is not None:
+        with torch.no_grad():
+            w = model.encoder.vel_head.conv.weight
+            w.copy_(torch.randn(w.shape, generator=torch.Generator().manual_seed(seed + 1)) * vel_scale)
+    return model
+
+
+@pytest.mark.parametrize("kind", ["nores", "res", "cd", "cd4"])
+def test_encode_streamed_bit_identical(kind, device):
+    model = _model(kind).to(device)
+    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(2))
+    for chunk, store in ((2, device), (3, torch.device("cpu")), (5, device)):
+        with torch.no_grad():
+            ref = model.encode(x, chunk=chunk, store_device=store)
+        got = ST.encode_streamed(model, x, chunk, store)
+        assert len(got.grids) == len(ref.grids) and got.factors == ref.factors
+        for a, b in zip(got.grids + got.means, ref.grids + ref.means):
+            assert a.device == b.device and torch.equal(a, b)
+        assert (got.velocity is None) == (ref.velocity is None)
+        if ref.velocity is not None:
+            assert torch.equal(got.velocity, ref.velocity) and got.velocity_factor == ref.velocity_factor
+    with pytest.raises(ValueError):
+        ST.encode_streamed(model, x[:, :, :-1], 2)
+    with pytest.raises(ValueError):
+        ST.encode_streamed(model, x, 0)
+
+
+def test_encode_streamed_store_per_subject_cuda():
+    """GPU peak per extra subject (slope between N 6 and N 14, both >= 3 chunks, so the chunk-sized
+    pass-1 buffers of the group blocks are in steady state) = the stored activations: the default
+    chunked encoder holds `store_bytes_per_subject` full, the streamed one its streamed_peak
+    (x2-like default widths, svf_coarse without residual)."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    dev = torch.device("cuda")
+    shape = (64, 72, 64)
+    m = build_model(ModelConfig(grid_shape=shape, deformation="svf_coarse", svf_residual=False)).to(dev).eval()
+    est = ST.store_bytes_per_subject(m)
+    assert est["outputs"] < est["streamed_peak"] < 0.6 * est["full"]
+    peaks = {}
+    for n in (6, 14):
+        x = torch.rand((n, 1) + shape)
+        for how in ("encode", "streamed"):
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+            base = torch.cuda.memory_allocated()
+            torch.cuda.reset_peak_memory_stats()
+            with torch.no_grad():
+                f = m.encode(x, chunk=2, store_device=dev) if how == "encode" else ST.encode_streamed(m, x, 2, dev)
+            torch.cuda.synchronize()
+            peaks[how, n] = torch.cuda.max_memory_allocated() - base
+            del f
+    slope = {how: (peaks[how, 14] - peaks[how, 6]) / 8.0 for how in ("encode", "streamed")}
+    print("\nper-subject GPU store MB: measured %s, estimate full %.2f / streamed %.2f" % (
+        {k: round(v / 1e6, 2) for k, v in slope.items()}, est["full"] / 1e6, est["streamed_peak"] / 1e6))
+    assert abs(slope["encode"] - est["full"]) <= 0.1 * est["full"]
+    assert abs(slope["streamed"] - est["streamed_peak"]) <= 0.15 * est["streamed_peak"]
+
+
+@pytest.mark.parametrize("grid_mode", ["coarse", "fine"])
+def test_svf_field_stream_equals_dense_maps_and_invert(grid_mode, device):
+    model = _model("nores").to(device)
+    model.deformation.set_integration(grid_mode)
+    x = torch.rand((4, 1) + SHAPE, generator=torch.Generator().manual_seed(3))
+    feats = model.encode(x.to(device))
+    ref = FL.dense_maps(model, feats, model.grid, point_chunk=5000, subject_chunk=2, device=device)
+    assert float(ref.abs().max()) > 0.5                        # non-trivial fields
+    s = ST.SVFFieldStream(model.deformation, model.encode(x.to(device)), device)
+    fwd = torch.cat([s.forward(0, 3), s.forward(3, 4)])
+    inv = torch.cat([s.inverse(0, 1), s.inverse(1, 4)])
+    assert fwd.shape == ref.shape and fwd.dtype == torch.float32
+    assert float((fwd - ref).abs().max()) < 1e-4
+    for i in range(4):
+        e, _ = model.deformation.invert(feats, i, ref[i], None, model.grid)
+        assert float((inv[i] - e).abs().max()) < 1e-4
+    with pytest.raises(ValueError, match="without a residual"):
+        res = _model("res").to(device)
+        ST.SVFFieldStream(res.deformation, res.encode(x.to(device)), device)
+
+
+# ------------------------------------------------------------------ the two bench paths
+def _opt(device, **kw):
+    o = dict(device=torch.device(device), store=torch.device(device), encoder_chunk=2, field_chunk=2,
+             point_chunk=4000, subject_chunk=2, inverse_iters=50, inverse_tol=1e-4, recenter=0, two_pass=False,
+             on_fields=None)
+    o.update(kw)
+    return types.SimpleNamespace(**o)
+
+
+def _collect(store):
+    def on_fields(i0, f, e):
+        for k in range(int(f.shape[0])):
+            store[i0 + k] = (f[k].cpu().clone(), e[k].cpu().clone())
+    return on_fields
+
+
+@pytest.mark.parametrize("two_pass,recenter,grid_mode", [(False, 0, "coarse"), (False, 2, "fine"), (True, 2, "fine")])
+def test_stream_path_equals_predict_path(two_pass, recenter, grid_mode, device):
+    model = _model("nores").to(device)
+    model.deformation.set_integration(grid_mode)
+    images = torch.rand((5,) + SHAPE, generator=torch.Generator().manual_seed(4)).numpy()
+    images[:, :2] = 0.0                                        # background (inverse masks)
+    out = {}
+    for path in ("stream", "predict"):
+        got = {}
+        ph = SB.Phases(device)
+        res = SB.BENCH[path](model, images, _opt(device, recenter=recenter, two_pass=two_pass,
+                                                  on_fields=_collect(got)), ph)
+        assert res["nonfinite"] == {"fwd": 0, "inv": 0} and sorted(got) == list(range(5))
+        assert all(v["s"] >= 0 and v["calls"] >= 1 for v in ph.data.values())
+        if recenter:
+            assert res["centrality"]["predicted_after"]["mean_mm"] < res["centrality"]["before"]["mean_mm"]
+        out[path] = (got, res, ph.data)
+    tol = 2e-4 if two_pass else 1e-4
+    for i in range(5):
+        for k in range(2):
+            d = float((out["stream"][0][i][k] - out["predict"][0][i][k]).abs().max())
+            assert d < tol, (i, k, d)
+    ps = set(out["stream"][2])
+    assert "encode" in ps and ("recenter_apply" in ps) == bool(recenter) and ("encode_pass2" in ps) == two_pass
+    assert ("fwd_fields_final" in ps) == bool(recenter)
+    pp = set(out["predict"][2])
+    assert {"encode", "dense_maps", "inverse"} <= pp and ("pass1" in pp) == two_pass
+
+
+# ------------------------------------------------------------------ CLI records, OOM, summary
+def _run_cli(export, ckpt, n, out, extra=()):
+    cmd = [sys.executable, SCRIPT, "run", "--checkpoint", ckpt, "--export-root", export["root"],
+           "--subjects-file", os.path.join(export["lists"], "group_N%d.txt" % n), "--config", "t",
+           "--device", "cpu", "--encoder-chunk", "2", "--field-chunk", "2", "--point-chunk", "4000",
+           "--subject-chunk", "2", "--out", str(out)] + list(extra)
+    return subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=900, stdin=subprocess.DEVNULL)
+
+
+def test_run_cli_records(export, tmp_path):
+    out = tmp_path / "ours_x_N5.json"
+    res = _run_cli(export, export["ckpt"]["nores"], 5, out,
+                   ["--svf-integration-grid", "fine", "--recenter", "2", "--two-pass", "--reps", "2"])
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    rec = json.load(open(out))
+    assert rec["status"] == "ok" and rec["tool"] == "ours" and rec["n"] == 5 and rec["config"] == "t"
+    assert [r["rep"] for r in rec["reps"]] == [0, 1] and [r["warm"] for r in rec["reps"]] == [False, True]
+    for r in rec["reps"]:
+        assert r["nonfinite"] == {"fwd": 0, "inv": 0} and r["total_s"] > 0
+        assert abs(r["per_subject_s"] * 5 - r["total_s"]) < 1e-9
+        assert sum(p["s"] for p in r["phases"].values()) <= r["total_s"] * 1.01 + 0.05
+        assert {"encode", "pass1_warp", "encode_pass2", "recenter_plan", "recenter_apply"} <= set(r["phases"])
+        assert all(p["rss_peak_gb"] > 0 for p in r["phases"].values())
+    assert rec["warm_total_s"] == rec["reps"][1]["total_s"]
+    assert rec["host_peak_rss_gb"] > 0 and rec["load_images_s"] >= 0 and rec["model_load_s"] >= 0
+    assert rec["store"]["chosen"] == "cpu" and rec["svf_integration"]["grid"] == "fine"
+    assert rec["subjects_sha256"] == BC.list_sha256(os.path.join(export["lists"], "group_N5.txt"))
+    assert rec["estimate"]["host_gb"]["pass1_moved_images"] == pytest.approx(5 * 4 * np.prod(SHAPE) / 1e9)
+    # predict path on a residual model works; the streamed path refuses it (exit 2, record error)
+    out2 = tmp_path / "res.json"
+    res = _run_cli(export, export["ckpt"]["res"], 3, out2, ["--path", "predict", "--recenter", "1", "--reps", "1"])
+    assert res.returncode == 0, res.stderr[-3000:]
+    assert json.load(open(out2))["status"] == "ok"
+    for ck in ("res", "cd"):
+        res = _run_cli(export, export["ckpt"][ck], 3, out2, ["--path", "stream", "--reps", "1"])
+        assert res.returncode == 2 and "--path stream needs" in res.stderr
+        assert json.load(open(out2))["status"] == "error"
+
+
+@pytest.mark.parametrize("exc,status,phase", [
+    (lambda: torch.cuda.OutOfMemoryError("CUDA out of memory. Tried to allocate 2.00 GiB"), "oom_gpu", "encode"),
+    (lambda: MemoryError(), "oom_host", "encode"),
+    (lambda: RuntimeError("[enforce fail at alloc_cpu.cpp:118] DefaultCPUAllocator: can't allocate memory"),
+     "oom_host", "encode"),
+    (lambda: RuntimeError("something else broke"), "error", "encode")])
+def test_run_oom_is_a_result(export, tmp_path, monkeypatch, exc, status, phase):
+    calls = {"n": 0}
+    real = SB.ST.encode_streamed
+
+    def boom(*a, **k):
+        calls["n"] += 1
+        if calls["n"] == 2:            # rep 0 completes, rep 1 fails in its encode phase
+            raise exc()
+        return real(*a, **k)
+
+    monkeypatch.setattr(SB.ST, "encode_streamed", boom)
+    out = tmp_path / ("oom_%s.json" % status)
+    code = SB.main(["run", "--checkpoint", export["ckpt"]["nores"], "--export-root", export["root"],
+                    "--subjects-file", os.path.join(export["lists"], "group_N3.txt"), "--config", "oom",
+                    "--device", "cpu", "--encoder-chunk", "2", "--reps", "2", "--out", str(out)])
+    rec = json.load(open(out))
+    assert rec["status"] == status and rec["phase_failed"] == phase and rec["failed_rep"] == 1
+    assert len(rec["reps"]) == 1 and rec["reps"][0]["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert "encode" in rec["failed_rep_phases"] or rec["failed_rep_phases"] == {}
+    assert code == (BC.EXIT_ERROR if status == "error" else BC.EXIT_OOM)
+    if status == "error":
+        assert "something else broke" in rec["message"] and "Traceback" in rec["traceback"]
+
+
+def test_run_real_cuda_oom(export, tmp_path):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    big = tmp_path / "big.pt"
+    shape = (96, 112, 96)
+    root = str(tmp_path / "exp")
+    write_npy_export(root, n_train=4, n_val=0, shape=shape, seed=1, max_disp_vox=1.0)
+    _small_svf_nores_checkpoint(str(big), shape)
+    BC.write_group_lists(root, str(tmp_path / "l"), sizes=(4,), seed=0)
+    out = tmp_path / "cuda_oom.json"
+    cmd = [sys.executable, SCRIPT, "run", "--checkpoint", str(big), "--export-root", root,
+           "--subjects-file", str(tmp_path / "l" / "group_N4.txt"), "--config", "oom", "--device", "cuda",
+           "--svf-integration-grid", "fine", "--store-device", "cuda", "--gpu-mem-limit-gb", "0.01", "--reps", "1",
+           "--out", str(out)]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=600, stdin=subprocess.DEVNULL,
+                         env=dict(os.environ, CUDA_VISIBLE_DEVICES=os.environ.get("CUDA_VISIBLE_DEVICES", "0")))
+    assert res.returncode == 3, res.stdout[-2000:] + res.stderr[-2000:]
+    rec = json.load(open(out))
+    assert rec["status"] == "oom_gpu" and rec["phase_failed"] == "encode" and "out of memory" in rec["message"]
+    assert rec["gpu_mem_fraction"] < 0.01 and rec["gpu_name"]
+
+
+def test_summarize_statuses(tmp_path):
+    d = tmp_path / "recs"
+    d.mkdir()
+
+    def rec(name, **kw):
+        base = {"tool": "ours", "config": "c", "n": 4, "status": "ok", "reps": []}
+        base.update(kw)
+        with open(d / (name + ".json"), "w") as f:
+            json.dump(base, f)
+
+    reps = [{"rep": 0, "total_s": 10.0, "phases": {"encode": {"s": 6.0}}},
+            {"rep": 1, "total_s": 4.0, "phases": {"encode": {"s": 3.0}, "inv_fields": {"s": 1.0}}}]
+    rec("ours_c_N4", reps=reps, gpu_peak_alloc_mib=2048.0, host_peak_rss_gb=3.5)
+    rec("ours_c_N8", n=8, status="running", phase="fwd_fields")
+    (d / "ours_c_N8.rc").write_text("137\n")
+    rec("ours_c_N16", n=16, status="oom_gpu", phase_failed="encode", message="CUDA out of memory")
+    (d / "ours_c_N16.rc").write_text("3\n")
+    rec("sibling_s_N4", tool="sibling", config="s", status="skipped", message="disk")
+    with open(d / "groups.json", "w") as f:
+        json.dump({"sizes": [4]}, f)
+    assert SB.main(["summarize", "--dir", str(d)]) == 0
+    rows = {(r["tool"], r["n"]): r for r in json.load(open(d / "summary.json"))["rows"]}
+    assert len(rows) == 4
+    ok = rows["ours", 4]
+    assert ok["status"] == "ok" and ok["warm_total_s"] == 4.0 and ok["per_subject_s"] == 1.0
+    assert ok["warm_phases_s"] == {"encode": 3.0, "inv_fields": 1.0} and ok["gpu_peak_alloc_gib"] == 2.0
+    assert rows["ours", 8]["status"].startswith("killed") and rows["ours", 8]["phase_failed"] == "fwd_fields"
+    assert rows["ours", 16]["status"] == "oom_gpu" and rows["ours", 16]["phase_failed"] == "encode"
+    assert rows["sibling", 4]["status"] == "skipped"
+    text = (d / "summary.md").read_text()
+    assert "killed (SIGKILL" in text and "oom_gpu (encode)" in text
+
+
+def test_estimate_cli_and_numbers():
+    res = subprocess.run([sys.executable, SCRIPT, "estimate", "--sizes", "101", "708"], cwd=REPO,
+                         capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    assert res.returncode == 0, res.stderr[-2000:]
+    assert "per subject (MB)" in res.stdout and " 708 " in res.stdout
+    model = build_model(ModelConfig(deformation="svf_coarse", svf_residual=False)).eval()
+    model.deformation.set_integration("fine")
+    e = SB.estimate(model, 708, "predict", store="cuda")
+    assert e["per_subject_mb"]["field"] == pytest.approx(82.575, abs=0.01)
+    assert e["gpu_gb"]["svf_u_cache"] == pytest.approx(708 * 0.082575, rel=1e-3)
+    s = SB.estimate(model, 708, "stream", two_pass=True, store="cpu")
+    assert "svf_u_cache" not in s["gpu_gb"] and s["host_gb"]["encoder_store"] < e["gpu_gb"]["encoder_store"]
+
+
+# ------------------------------------------------------------------ sibling wrapper (no TensorFlow)
+def test_sibling_wrapper_memory_plan_and_inputs(export, tmp_path):
+    shape = (160, 224, 192)
+    small = SIB.plan_memory(101, shape, 37.0, 2, "auto", "auto", 128.0, 500.0)
+    assert small["field_store"] == "ram" and small["store"] == "ram" and small["disk_need_gb"] == 0
+    assert small["fields_gb"] == pytest.approx(101 * 2 * 82.575e6 / 1e9, rel=1e-3)
+    big = SIB.plan_memory(708, shape, 270.0, 2, "auto", "auto", 128.0, 500.0)
+    assert big["field_store"] == "disk" and big["store"] == "disk"
+    assert big["disk_need_gb"] == pytest.approx(270.0 + big["fields_gb"]) and big["disk_ok"]
+    tight = SIB.plan_memory(708, shape, 270.0, 2, "auto", "auto", 128.0, 300.0)
+    assert not tight["disk_ok"]
+    none = SIB.plan_memory(708, shape, 270.0, 0, "auto", "auto", 128.0, None)
+    assert none["field_store"].startswith("none") and none["fields_gb"] == 0 and none["disk_ok"]
+    # store RAM budget is reduced by the fields kept in RAM
+    mid = SIB.plan_memory(202, shape, 75.0, 2, "ram", "auto", 128.0, 500.0)
+    assert mid["store"] == "disk" and SIB.plan_memory(202, shape, 75.0, 0, "ram", "auto", 128.0, 500.0)["store"] == "ram"
+    # bad sibling repo -> exit 2 before any TensorFlow import, record written
+    out = tmp_path / "sib.json"
+    code = SIB.main(["--sibling-repo", str(tmp_path), "--checkpoint", "x", "--export-root", export["root"],
+                     "--subjects-file", os.path.join(export["lists"], "group_N3.txt"), "--config", "s",
+                     "--out", str(out)])
+    rec = json.load(open(out))
+    assert code == 2 and rec["status"] == "error" and "not a brain-group-rad clone" in rec["message"]
+    assert rec["tool"] == "sibling" and rec["n"] == 3 and "tensorflow" not in sys.modules
+
+
+def test_gpu_sampler_and_rss():
+    assert BC.rss_gb() > 0 and BC.peak_rss_gb() >= BC.rss_gb() * 0.5
+    s = BC.GpuSampler(0.05).start()
+    if torch.cuda.is_available():
+        x = torch.ones(64 * 2 ** 20, device="cuda")     # 256 MiB
+        torch.cuda.synchronize()
+        import time
+        time.sleep(1.5)
+        del x
+    m = s.stop()
+    if torch.cuda.is_available() and s.samples:
+        assert m is None or m >= 256     # None: nvidia-smi does not list the pid (e.g. WSL)
+    budget, src = BC.mem_budget_gb({"SLURM_MEM_PER_NODE": "131072"})
+    assert budget == pytest.approx(131072 * 2 ** 20 / 1e9) and src == "SLURM_MEM_PER_NODE"

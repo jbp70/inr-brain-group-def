@@ -10,7 +10,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLURM = sorted(glob.glob(os.path.join(REPO, "slurm", "*.sh")))
 SHELL_SCRIPTS = SLURM + [os.path.join(REPO, "tests", "run_tests_wsl.sh")]
 EXPECTED_SLURM = {"smoke.sh", "probe_memory.sh", "train.sh", "predict_mindboggle.sh", "eval_mindboggle.sh",
-                  "diagnose_folds.sh", "val_parcel_dice.sh"}
+                  "diagnose_folds.sh", "val_parcel_dice.sh", "scaling_bench.sh", "scaling_bench_sibling.sh"}
 # Per script: partition, --time, --mem, --cpus-per-task, GPU job.
 HEADERS = {
     "smoke.sh": ("rtx8000", "01:00:00", "64G", "3", True),
@@ -20,6 +20,8 @@ HEADERS = {
     "eval_mindboggle.sh": ("basic", "12:00:00", "96G", "8", False),
     "diagnose_folds.sh": ("rtx8000", "01:00:00", "64G", "3", True),
     "val_parcel_dice.sh": ("rtx8000", "01:00:00", "64G", "3", True),
+    "scaling_bench.sh": ("rtx8000", "06:00:00", "128G", "3", True),
+    "scaling_bench_sibling.sh": ("rtx8000", "16:00:00", "128G", "3", True),
 }
 # Cluster host names, paths and the user name must not appear in tracked files outside slurm/.
 # Built by concatenation so this file does not contain them literally.
