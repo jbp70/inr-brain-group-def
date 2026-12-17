@@ -26,6 +26,7 @@ Planned (not implemented):
 A new variant subclasses `DeformationModel`, implements `maps(feats, x_mm, subject_chunk)` (and
 `forward_parts` / `invert` if it has more structure than a plain displacement) and registers here.
 """
+import math
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
@@ -132,8 +133,10 @@ class SVFCoarse(DeformationModel):
     Inference-only integration settings (`set_integration`; attributes, not part of the config or
     the state_dict): ``integration_grid`` "coarse" (default, the velocity grid) or "fine" (the
     centred velocity v_i - vbar is upsampled to the template grid with the `sample_features` rule
-    and integrated there; u then lives on the template grid, factor 1), and
-    ``integration_steps`` (None: the checkpoint's ``steps``)."""
+    and integrated there; u then lives on the template grid, factor 1),
+    ``integration_steps`` (None: the checkpoint's ``steps``) and ``velocity_scale`` alpha (1.0:
+    as trained; else exp(alpha (v_i - vbar)) forward and exp(-alpha (v_i - vbar)) in `invert`,
+    on either grid; only without a residual, since r_i is decoded at the unscaled psi_i(x))."""
     name = "svf_coarse"
     exact_center = False
     has_coarse = True
@@ -153,18 +156,33 @@ class SVFCoarse(DeformationModel):
         self.coarse_spacing = tuple(self.factor * s for s in grid.spacing)
         self.integration_grid = "coarse"
         self.integration_steps = None
+        self.velocity_scale = 1.0
 
     # ------------------------------------------------------------------ inference integration
-    def set_integration(self, grid="coarse", steps=None):
+    def set_integration(self, grid="coarse", steps=None, velocity_scale=1.0):
         """Inference integration settings: ``grid`` "coarse" (the velocity grid, as trained) or
-        "fine" (the template grid), ``steps`` squaring steps (None: the checkpoint's ``steps``).
-        Cached integrations of other settings stay in ``feats.cache`` under their own keys."""
+        "fine" (the template grid), ``steps`` squaring steps (None: the checkpoint's ``steps``),
+        ``velocity_scale`` alpha > 0 multiplying the centred velocity before integration (1.0: as
+        trained; != 1 is rejected for models with a residual). Cached integrations of other
+        settings stay in ``feats.cache`` under their own keys. A rejected call changes nothing."""
         if grid not in ("coarse", "fine"):
             raise ValueError("integration grid must be 'coarse' or 'fine', got {!r}".format(grid))
         if steps is not None and (isinstance(steps, bool) or not isinstance(steps, int) or steps < 0):
             raise ValueError("integration steps must be None or an int >= 0, got {!r}".format(steps))
+        if (isinstance(velocity_scale, bool) or not isinstance(velocity_scale, (int, float))
+                or not math.isfinite(velocity_scale) or velocity_scale <= 0):
+            raise ValueError("velocity scale must be a finite number > 0, got {!r}".format(velocity_scale))
+        if float(velocity_scale) != 1.0 and self.residual:
+            raise ValueError("velocity scale {!r} is not defined for svf_coarse with a residual: the residual r_i is "
+                             "decoded at the unscaled psi_i(x) and trained to complement it, so scaling v alone "
+                             "has no defined meaning (use a model without a residual, or scale 1)".format(velocity_scale))
         self.integration_grid = grid
         self.integration_steps = steps
+        self.velocity_scale = float(velocity_scale)
+
+    def _scaled(self, v):
+        """alpha * v (``v`` itself for alpha 1, no multiply)."""
+        return v if self.velocity_scale == 1.0 else v * self.velocity_scale
 
     def _int_steps(self):
         return self.steps if self.integration_steps is None else int(self.integration_steps)
@@ -176,7 +194,7 @@ class SVFCoarse(DeformationModel):
         return self.coarse_spacing if self.integration_grid == "coarse" else tuple(self.grid.spacing)
 
     def _default_integration(self):
-        return self.integration_grid == "coarse" and self.integration_steps is None
+        return self.integration_grid == "coarse" and self.integration_steps is None and self.velocity_scale == 1.0
 
     def integration_info(self):
         """The inference integration settings (predict.json ``svf_integration``)."""
@@ -216,13 +234,15 @@ class SVFCoarse(DeformationModel):
         in ``feats.cache`` under ("u", device, grad mode): one integration per group and grad mode.
 
         With non-default `set_integration` settings the key is ("u", grid, steps, device, grad
-        mode); "fine" returns u on the template grid [N, 3, X, Y, Z] (preallocated, filled per
-        subject chunk)."""
+        mode), with a velocity scale != 1 ("u", grid, steps, scale, device, grad mode); "fine"
+        returns u on the template grid [N, 3, X, Y, Z] (preallocated, filled per subject chunk)."""
         device = torch.device(device)
         if self._default_integration():
             key = ("u", device, torch.is_grad_enabled())
-        else:
+        elif self.velocity_scale == 1.0:
             key = ("u", self.integration_grid, self._int_steps(), device, torch.is_grad_enabled())
+        else:
+            key = ("u", self.integration_grid, self._int_steps(), self.velocity_scale, device, torch.is_grad_enabled())
         if key in feats.cache:
             return feats.cache[key]
         v = self._velocity(feats)
@@ -234,15 +254,15 @@ class SVFCoarse(DeformationModel):
         ckpt = self.training and torch.is_grad_enabled()
         vb = vbar.to(device)
         if self.integration_grid == "coarse":
-            us = [SVF.integrate_svf(v[s:s + step].to(device) - vb, self.coarse_spacing, self._int_steps(),
-                                    checkpoint=ckpt) for s in range(0, n, step)]
+            us = [SVF.integrate_svf(self._scaled(v[s:s + step].to(device) - vb), self.coarse_spacing,
+                                    self._int_steps(), checkpoint=ckpt) for s in range(0, n, step)]
             u = us[0] if len(us) == 1 else torch.cat(us, dim=0)
         else:
             dt = torch.float64 if v.dtype == torch.float64 else torch.float32
             u = torch.empty((n, 3) + self.grid.shape, dtype=dt, device=device)
             for s in range(0, n, step):
-                u[s:s + step] = SVF.integrate_svf(self._upsample(v[s:s + step].to(device) - vb), self.grid.spacing,
-                                                  self._int_steps(), checkpoint=ckpt)
+                u[s:s + step] = SVF.integrate_svf(self._upsample(self._scaled(v[s:s + step].to(device) - vb)),
+                                                  self.grid.spacing, self._int_steps(), checkpoint=ckpt)
         feats.cache[key] = u
         return u
 
@@ -307,7 +327,7 @@ class SVFCoarse(DeformationModel):
                 return inv, stats
             dev = fwd_mm.device
             vbar = self._vbar(feats)
-            v = self._velocity(feats)[i:i + 1].to(dev) - vbar.to(dev)
+            v = self._scaled(self._velocity(feats)[i:i + 1].to(dev) - vbar.to(dev))
             if self.integration_grid == "coarse":
                 w = SVF.integrate_svf(-v, self.coarse_spacing, self._int_steps())
                 x = voxel_center_points(self.grid, device=dev, dtype=w.dtype)

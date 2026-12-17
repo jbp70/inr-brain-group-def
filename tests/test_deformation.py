@@ -5,7 +5,7 @@ import torch
 
 from inrgroup import deformation, svf
 from inrgroup import fields as FL
-from inrgroup.coords import Grid, coarse_shape, sample_volume, voxel_center_points
+from inrgroup.coords import Grid, coarse_shape, sample_features, sample_volume, voxel_center_points
 from inrgroup.decoders import FiLMSiren
 from inrgroup.deformation import DEFORMATION_MODELS, CenteredDisplacement, DeformationModel, SVFCoarse
 from inrgroup.encoder import GroupFeatures
@@ -516,8 +516,106 @@ def test_svf_set_integration_rejects_bad_settings():
         with pytest.raises(ValueError):
             d.set_integration(*bad)
     assert (d.integration_grid, d.integration_steps) == ("coarse", None)
+    for scale in (0, 0.0, -1.0, float("nan"), float("inf"), True, "1.3", None):
+        with pytest.raises(ValueError):
+            d.set_integration("fine", 8, scale)
+    assert (d.integration_grid, d.integration_steps, d.velocity_scale) == ("coarse", None, 1.0)
     d.set_integration("fine", 0)
     assert d.integration_info() == {"grid": "fine", "steps": 0, "checkpoint_steps": 7, "factor": 2}
+    d.set_integration("coarse", None, 1.3)
+    assert d.velocity_scale == 1.3 and not d._default_integration()
+    d.set_integration("coarse", None, 1)
+    assert d.velocity_scale == 1.0 and isinstance(d.velocity_scale, float) and d._default_integration()
+    # With a residual, a scale != 1 is rejected (the residual is decoded at the unscaled psi_i(x)).
+    model = _svf_model("cpu", residual=True)
+    r = model.deformation
+    with pytest.raises(ValueError, match="residual"):
+        r.set_integration("fine", 8, 1.3)
+    assert (r.integration_grid, r.integration_steps, r.velocity_scale) == ("coarse", None, 1.0)
+    r.set_integration("fine", None, 1.0)
+    assert r.velocity_scale == 1.0 and r.integration_grid == "fine"
+
+
+def _scaled_reference(model, feats, alpha, grid_kind):
+    """Dense fwd [N, X, Y, Z, 3] and inverses [N, X, Y, Z, 3] (mm) of exp(+-alpha (v - vbar)) by
+    direct integration: on the coarse grid sampled at the voxel centres, or upsampled to the
+    template grid and integrated there."""
+    d = model.deformation
+    v = feats.velocity
+    vb = svf.velocity_mean(v)
+    c = (v - vb) * alpha
+    x = voxel_center_points(model.grid, device=v.device, dtype=v.dtype)
+    n, shape = int(v.shape[0]), model.grid.shape
+    out = []
+    for sign in (1.0, -1.0):
+        if grid_kind == "coarse":
+            u = svf.integrate_svf(sign * c, d.coarse_spacing, d.steps)
+            f = sample_features([u], (d.factor,), x, model.grid)
+        else:
+            u = svf.integrate_svf(d._upsample(sign * c), model.grid.spacing, d.steps)
+            f = u.permute(0, 2, 3, 4, 1)
+        out.append(f.reshape((n,) + shape + (3,)).float())
+    return out
+
+
+@pytest.mark.parametrize("grid_kind", ["coarse", "fine"])
+def test_svf_velocity_scale(device, grid_kind):
+    """alpha 1 reproduces the default exactly; alpha 1.3 integrates exp(+-1.3 (v - vbar))."""
+    model, feats = _svf_group(device, residual=False)
+    d = model.deformation
+    d.set_integration(grid_kind)
+    fwd1, reg1 = _dense_reg(model, feats)
+    inv1 = _inverses(model, feats, fwd1, reg1)
+    d.set_integration(grid_kind, None, 1.0)
+    feats.cache.clear()
+    fwd1b, _ = _dense_reg(model, feats)
+    assert reg1 is None and torch.equal(fwd1b, fwd1)
+    for (a, sa), (b, sb) in zip(_inverses(model, feats, fwd1b, None), inv1):
+        assert torch.equal(a, b) and sa == sb
+    d.set_integration(grid_kind, None, 1.3)
+    fwd, _ = _dense_reg(model, feats)
+    ref_fwd, ref_inv = _scaled_reference(model, feats, 1.3, grid_kind)
+    err_f = torch.max(torch.abs(fwd - ref_fwd)).item()
+    inv = _inverses(model, feats, fwd, None)
+    err_i = max(torch.max(torch.abs(e - ref_inv[i])).item() for i, (e, _) in enumerate(inv))
+    print("\nalpha 1.3 (%s): max |fwd - ref| %.3g, max |inv - ref| %.3g mm; max |fwd| %.3g vs %.3g at alpha 1"
+          % (grid_kind, err_f, err_i, fwd.abs().max().item(), fwd1.abs().max().item()))
+    assert err_f <= 1e-6 and err_i <= 1e-6
+    assert fwd.abs().max().item() > 1.2 * fwd1.abs().max().item()
+
+
+def test_svf_velocity_scale_linear_without_integration(device):
+    """With steps 0 (psi = id + alpha (v - vbar)) the field scales exactly with alpha."""
+    model, feats = _svf_group(device, residual=False, amp_vox=1.0, steps=0, dtype=torch.float64)
+    x = _points(500, device).double()
+    with torch.no_grad():
+        d1 = model.maps(feats, x) - x
+        model.deformation.set_integration("coarse", None, 1.3)
+        d13 = model.maps(feats, x) - x
+    assert d1.abs().max().item() > 0.5
+    assert torch.max(torch.abs(d13 - 1.3 * d1)).item() <= 1e-10
+
+
+def test_svf_velocity_scale_cache(device, monkeypatch):
+    model, feats = _svf_group(device, residual=False)
+    count = []
+    orig = svf.integrate_svf
+    monkeypatch.setattr(svf, "integrate_svf", lambda *a, **k: count.append(1) or orig(*a, **k))
+    x = _points(300, device)
+    d = model.deformation
+    with torch.no_grad():
+        u1 = d.coarse(feats, x.device)
+        d.set_integration("coarse", None, 1.3)
+        u13 = d.coarse(feats, x.device)
+        assert len(count) == 2 and not torch.equal(u1, u13)
+        d.set_integration("fine", None, 1.3)
+        d.coarse(feats, x.device)
+        assert len(count) == 3
+        d.set_integration()
+        assert d.coarse(feats, x.device) is u1 and len(count) == 3
+    dev = x.device
+    assert ("u", dev, False) in feats.cache and ("u", "coarse", 7, 1.3, dev, False) in feats.cache
+    assert ("u", "fine", 7, 1.3, dev, False) in feats.cache
 
 
 def test_svf_fine_zero_velocity_is_identity(device):
