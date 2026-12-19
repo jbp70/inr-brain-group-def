@@ -142,6 +142,62 @@ def test_probe_bad_cascade_flags_exit_2(tmp_path, bad):
     assert "alloc_MiB" not in res.stdout
 
 
+# Pair-map fold term (pair-fold design 7): (flags, expected label); tiny lattices.
+_PF = "--lambda-pair-fold 1 --pair-fold-pairs 4 --pair-fold-patches 2 --pair-fold-patch-size 5"
+PAIR_FOLD_VARIANTS = {
+    "svf2_nores": ("--svf-factor 2 --svf-residual 0 " + _PF, "svf2_nores+pf4"),
+    "v2_full": (CASCADE_VARIANTS["v2_full"][0] + " " + _PF, "V2x2:full+pf4"),
+    "v2_detach": (CASCADE_VARIANTS["v2_detach"][0] + " " + _PF, "V2x2:detach+pf4"),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(PAIR_FOLD_VARIANTS))
+def test_probe_tiny_pair_fold(device, tmp_path, variant):
+    """The pair-map fold term runs in the probe child for single-pass svf_coarse and V2 full /
+    detach: records with the pair fields, pairs used = min(4, n), the +pf4 label."""
+    flags, label = PAIR_FOLD_VARIANTS[variant]
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + flags.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["lambda_pair_fold"] == 1.0 and r["pair_fold_pairs"] == 4
+        assert r["pair_fold_pairs_used"] == min(4, r["n"])
+        assert r["pair_fold_patches"] == 2 and r["pair_fold_patch_size"] == 5 and r["pair_fold_chunk"] == 4
+        assert r["svf_residual"] is False
+        assert r["cascade"] == ("none" if variant == "svf2_nores" else "recursive")
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    assert label in res.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    ["--svf-residual", "0", "--lambda-pair-fold", "-1"],
+    ["--svf-residual", "0", "--lambda-pair-fold", "nan"],
+    ["--svf-residual", "0", "--lambda-pair-fold", "inf"],
+    ["--svf-residual", "0", "--pair-fold-pairs", "0"],
+    ["--svf-residual", "0", "--pair-fold-patches", "0"],
+    ["--svf-residual", "0", "--pair-fold-chunk", "0"],
+    ["--svf-residual", "0", "--pair-fold-patch-size", "2"],
+    ["--deformation", "centered_disp", "--lambda-pair-fold", "1"],
+    ["--lambda-pair-fold", "1"],                                        # probe default --svf-residual 1
+    ["--svf-residual", "0", "--svf-steps", "0", "--lambda-pair-fold", "1"],
+    ["--svf-residual", "0", "--svf-factor", "1", "--lambda-pair-fold", "1"],
+    ["--svf-residual", "0", "--cascade", "frozen", "--lambda-pair-fold", "1"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_pair_fold_flags_exit_2(tmp_path, bad):
+    """Pair-fold flags the child cannot build exit 2 in the parent, before any child."""
+    out = tmp_path / "probe.json"
+    res = _probe(["--deformation", "svf_coarse"] + bad + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+
+
 def _probe_module():
     spec = importlib.util.spec_from_file_location("probe_memory_mod", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
@@ -160,6 +216,11 @@ def test_probe_constants_and_tables():
            "peak_allocated_mib": 28369.0, "peak_reserved_mib": 30000.0, "step_s": 1.8, "status": "ok"}
     assert pm._deform_label(old) == "svf2_nores"
     assert pm._deform_label(dict(old, deformation=None)) == "centered_disp"
+    assert pm._deform_label(dict(old, lambda_pair_fold=0.0, pair_fold_pairs=16)) == "svf2_nores"
+    assert pm._deform_label(dict(old, lambda_pair_fold=1.0, pair_fold_pairs=32, pair_fold_pairs_used=16)) == \
+        "svf2_nores+pf32"
+    assert pm._deform_label(dict(old, cascade="recursive", passes=2, recursive_grad="full", lambda_pair_fold=1.0,
+                                 pair_fold_pairs=8)) == "V2x2:full+pf8"
     plain = pm.table([old])
     assert "frozen_s" not in plain and plain.splitlines()[0].startswith("deformation   mlp")
     v1 = dict(old, cascade="frozen", stage1_residual=True, passes=2, frozen_s=1.25, frozen_peak_mib=9000.0)

@@ -33,6 +33,14 @@
 #   v1_f1_res         --cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4
 #   v2_full           --cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0
 #   v2_detach         --cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0
+# Pair-map fold term variants (pair-fold design 7; base variant's flags + --lambda-pair-fold 1
+# --pair-fold-pairs M, 16 patches of 9^3 per pair, chunk 4):
+#   svf2_nores_pf16   svf2_nores + 16 pairs
+#   svf2_nores_pf32   svf2_nores + 32 pairs
+#   v2_full_pf8       v2_full + 8 pairs
+#   v2_full_pf16      v2_full + 16 pairs
+#   v2_full_pf32      v2_full + 32 pairs
+#   v2_detach_pf16    v2_detach + 16 pairs
 # (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
@@ -40,6 +48,7 @@
 #   N_LIST=16,24,32,40 VARIANTS=ckpt sbatch slurm/probe_memory.sh
 #   VARIANTS="svf2_res svf2_nores svf4_res" N_LIST=24,32,40 P_LIST=48 MLPS=fourier sbatch --time=01:00:00 slurm/probe_memory.sh
 #   VARIANTS="v1_f2_nores v1s1res_f2_nores v1_f2_res v1_f1_nores v1_f1_res v2_full v2_detach" N_LIST=4,8,16,24,32 P_LIST=48 MLPS=fourier sbatch --time=02:00:00 slurm/probe_memory.sh
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores svf2_nores_pf16 svf2_nores_pf32 v2_full v2_full_pf8 v2_full_pf16 v2_full_pf32" N_LIST=16,24,32 P_LIST=48 MLPS=fourier sbatch --time=01:30:00 --mem=64G slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -81,6 +90,12 @@ variant_flags() {
         v1_f1_res) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade frozen --svf-factor 1 --svf-residual 1 --fullres-chunk 4" ;;
         v2_full) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad full --svf-factor 2 --svf-residual 0" ;;
         v2_detach) echo "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad detach --svf-factor 2 --svf-residual 0" ;;
+        svf2_nores_pf16) echo "$(variant_flags svf2_nores) --lambda-pair-fold 1 --pair-fold-pairs 16" ;;
+        svf2_nores_pf32) echo "$(variant_flags svf2_nores) --lambda-pair-fold 1 --pair-fold-pairs 32" ;;
+        v2_full_pf8) echo "$(variant_flags v2_full) --lambda-pair-fold 1 --pair-fold-pairs 8" ;;
+        v2_full_pf16) echo "$(variant_flags v2_full) --lambda-pair-fold 1 --pair-fold-pairs 16" ;;
+        v2_full_pf32) echo "$(variant_flags v2_full) --lambda-pair-fold 1 --pair-fold-pairs 32" ;;
+        v2_detach_pf16) echo "$(variant_flags v2_detach) --lambda-pair-fold 1 --pair-fold-pairs 16" ;;
         *) return 1 ;;
     esac
 }

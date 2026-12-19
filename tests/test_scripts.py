@@ -140,6 +140,37 @@ def test_probe_memory_cascade_variants():
                and "--time=02:00:00" in ln for ln in header)
 
 
+PROBE_PAIR_FOLD_VARIANTS = {    # pair-fold design 7: variant -> (base variant, pairs M)
+    "svf2_nores_pf16": ("svf2_nores", 16), "svf2_nores_pf32": ("svf2_nores", 32),
+    "v2_full_pf8": ("v2_full", 8), "v2_full_pf16": ("v2_full", 16), "v2_full_pf32": ("v2_full", 32),
+    "v2_detach_pf16": ("v2_detach", 16),
+}
+
+
+def test_probe_memory_pair_fold_variants():
+    """Every pair-fold variant of slurm/probe_memory.sh is its base variant's flags plus
+    ' --lambda-pair-fold 1 --pair-fold-pairs M'; the header documents each and has the one-job
+    submit line."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = sorted(set(PROBE_PAIR_FOLD_VARIANTS) | {b for b, _ in PROBE_PAIR_FOLD_VARIANTS.values()})
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    for v, (base, m) in PROBE_PAIR_FOLD_VARIANTS.items():
+        assert got[base] != "UNKNOWN", base
+        assert got[v] == got[base] + " --lambda-pair-fold 1 --pair-fold-pairs %d" % m, v
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    for v in PROBE_PAIR_FOLD_VARIANTS:
+        assert any(ln.split()[1:2] == [v] for ln in header), v
+    submit = ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores svf2_nores_pf16 svf2_nores_pf32 '
+              'v2_full v2_full_pf8 v2_full_pf16 v2_full_pf32" N_LIST=16,24,32 P_LIST=48 MLPS=fourier '
+              'sbatch --time=01:30:00 --mem=64G slurm/probe_memory.sh')
+    assert any(submit in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:

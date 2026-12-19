@@ -5,7 +5,9 @@
         [--grid 160,224,192] [--device cuda] [--memory-fraction F] \
         [--deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 1 --lambda-smooth-coarse 4] \
         [--cascade none|frozen|recursive --stage1-residual 0|1 --passes 2 --recursive-grad full|detach \
-         --fullres-chunk 4] --out probe.json
+         --fullres-chunk 4] \
+        [--lambda-pair-fold 1 --pair-fold-pairs 16 --pair-fold-patches 16 --pair-fold-patch-size 9 \
+         --pair-fold-chunk 4] --out probe.json
 
 The parent process launches one subprocess per configuration (``--single``), so an OOM cannot
 poison later configurations; for a given (MLP, P) the N sweep stops after the first OOM. Each
@@ -25,9 +27,18 @@ memory nor the op count. --cascade recursive runs the probed model --passes time
 fullres_chunk and, for frozen, frozen_s (median wall time of the frozen pre-warp over the timed
 steps) and frozen_peak_mib (peak allocated during the frozen phase of the first timed step);
 peak_allocated_mib / peak_reserved_mib stay the maxima over all steps.
+
+Pair-map fold term (pair-fold design 7): --lambda-pair-fold > 0 adds `inrgroup.pairfold.PairFoldTerm`
+to the trainer (uniform lattice centres, no foreground mask) with min(--pair-fold-pairs, N) pairs
+of --pair-fold-patches voxel-aligned patches of --pair-fold-patch-size^3 points, in chunks of
+--pair-fold-chunk pairs. Only svf_coarse without the residual (--svf-residual 0; the probe's
+default is 1), --svf-steps >= 1, --svf-factor >= 2, single pass or --cascade recursive. Records gain
+lambda_pair_fold, pair_fold_pairs (requested), pair_fold_pairs_used, pair_fold_patches,
+pair_fold_patch_size and pair_fold_chunk; the label gets '+pf<pairs>' (requested pairs).
 """
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -81,6 +92,11 @@ def build_parser():
     a("--passes", type=int, default=2, help="--cascade recursive: passes K in [2, %d]" % MAX_PASSES)
     a("--recursive-grad", default="full", choices=("full", "detach"))
     a("--fullres-chunk", type=int, default=4, help="subject chunk of the 1 mm head / integration / V2 pre-warp")
+    a("--lambda-pair-fold", type=float, default=0.0, help="pair-map fold term weight (0 = off)")
+    a("--pair-fold-pairs", type=int, default=16, help="pairs per step (the child uses min(pairs, N))")
+    a("--pair-fold-patches", type=int, default=16, help="voxel-aligned patches per pair")
+    a("--pair-fold-patch-size", type=int, default=9)
+    a("--pair-fold-chunk", type=int, default=4, help="pairs per checkpointed chunk")
     a("--device", default="cuda")
     a("--memory-fraction", type=float, default=None)
     a("--timeout", type=float, default=1800.0, help="seconds per configuration")
@@ -100,7 +116,36 @@ def _record(args, mlp, n, patches):
             "cascade": args.cascade, "fullres_chunk": args.fullres_chunk,
             "passes": {"frozen": 2, "recursive": args.passes}.get(args.cascade),
             "recursive_grad": args.recursive_grad if args.cascade == "recursive" else None,
-            "stage1_residual": bool(args.stage1_residual) if args.cascade == "frozen" else None}
+            "stage1_residual": bool(args.stage1_residual) if args.cascade == "frozen" else None,
+            "lambda_pair_fold": args.lambda_pair_fold, "pair_fold_pairs": args.pair_fold_pairs,
+            "pair_fold_patches": args.pair_fold_patches, "pair_fold_patch_size": args.pair_fold_patch_size,
+            "pair_fold_chunk": args.pair_fold_chunk}
+
+
+def _pair_fold_errors(args):
+    """Messages for pair-map fold flags the child cannot build (checked in the parent, exit 2)."""
+    errs = []
+    w = args.lambda_pair_fold
+    if not math.isfinite(w) or w < 0:
+        errs.append("--lambda-pair-fold must be finite and >= 0, got %r" % w)
+    for name in ("pair_fold_pairs", "pair_fold_patches", "pair_fold_chunk"):
+        if getattr(args, name) < 1:
+            errs.append("--%s must be >= 1, got %d" % (name.replace("_", "-"), getattr(args, name)))
+    if args.pair_fold_patch_size < 3:
+        errs.append("--pair-fold-patch-size must be >= 3, got %d" % args.pair_fold_patch_size)
+    if not (math.isfinite(w) and w > 0):
+        return errs
+    if args.deformation != "svf_coarse":
+        errs.append("--lambda-pair-fold needs --deformation svf_coarse, got %s" % args.deformation)
+    if args.svf_residual:
+        errs.append("--lambda-pair-fold needs --svf-residual 0")
+    if args.svf_steps < 1:
+        errs.append("--lambda-pair-fold needs --svf-steps >= 1, got %d" % args.svf_steps)
+    if args.svf_factor < 2:
+        errs.append("--lambda-pair-fold needs --svf-factor >= 2, got %d" % args.svf_factor)
+    if args.cascade == "frozen":
+        errs.append("--lambda-pair-fold does not support --cascade frozen")
+    return errs
 
 
 def _cascade_errors(args):
@@ -187,9 +232,20 @@ def single(args):
                             fullres_chunk=args.fullres_chunk).to(device)
         runtime, frozen = (None, None) if args.cascade == "none" else _cascade_runtime(args, model, device)
         sampler = PatchSampler(model.grid, args.patches, args.patch_size, 1.0, None, 0.0, seed=0)
-        loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse)
-        trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
-                          steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime)
+        if args.lambda_pair_fold > 0:
+            from inrgroup import pairfold
+            rec["pair_fold_pairs_used"] = m_used = min(args.pair_fold_pairs, args.n)
+            loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse,
+                                  lambda_pair_fold=args.lambda_pair_fold, pair_fold_pairs=m_used,
+                                  pair_fold_patches=args.pair_fold_patches,
+                                  pair_fold_patch_size=args.pair_fold_patch_size, pair_fold_chunk=args.pair_fold_chunk)
+            term = pairfold.PairFoldTerm(model.grid, loss_cfg, seed=0, fg_mask=None, fg_fraction=0.0)
+            trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0, steps=max(1, args.steps),
+                              amp=args.amp, flip_prob=0.5, cascade=runtime, pair_fold=term)
+        else:
+            loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse)
+            trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
+                              steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime)
         gen = torch.Generator(device=device).manual_seed(0)
         shape = (args.n,) + tuple(args.grid)
         images = torch.rand((args.n, 1) + tuple(args.grid), generator=gen, device=device)
@@ -241,7 +297,9 @@ def _run_child(args, mlp, n, patches):
            "--svf-residual", str(int(args.svf_residual)), "--lambda-smooth-coarse", repr(float(args.lambda_smooth_coarse)),
            "--cascade", args.cascade, "--stage1-residual", str(int(args.stage1_residual)),
            "--passes", str(args.passes), "--recursive-grad", args.recursive_grad,
-           "--fullres-chunk", str(args.fullres_chunk)]
+           "--fullres-chunk", str(args.fullres_chunk), "--lambda-pair-fold", repr(float(args.lambda_pair_fold)),
+           "--pair-fold-pairs", str(args.pair_fold_pairs), "--pair-fold-patches", str(args.pair_fold_patches),
+           "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk)]
     for k in ("enc_widths", "feature_scales"):
         if getattr(args, k) is not None:
             cmd += ["--" + k.replace("_", "-"), ",".join(str(v) for v in getattr(args, k))]
@@ -279,15 +337,17 @@ def _fmt(v, f="%.0f"):
 def _deform_label(r):
     """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
     cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
-    V2x<K>:<grad> (recursive). Older records read as plain."""
+    V2x<K>:<grad> (recursive). With the pair-map fold term on, '+pf<pairs>' (requested pairs) is
+    appended. Older records read as plain (and as weight 0)."""
     cascade = r.get("cascade") or "none"
+    pf = "+pf%s" % r.get("pair_fold_pairs") if (r.get("lambda_pair_fold") or 0) > 0 else ""
     if cascade == "recursive":
-        return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full")
+        return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full") + pf
     d = r.get("deformation") or "centered_disp"
     label = d if d != "svf_coarse" else "svf%s_%s" % (r.get("svf_factor"), "res" if r.get("svf_residual") else "nores")
     if cascade == "frozen":
-        return ("V1s1res:" if r.get("stage1_residual") else "V1:") + label
-    return label
+        return ("V1s1res:" if r.get("stage1_residual") else "V1:") + label + pf
+    return label + pf
 
 
 def table(records):
@@ -309,7 +369,7 @@ def table(records):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    errs = _cascade_errors(args)
+    errs = _cascade_errors(args) + _pair_fold_errors(args)
     if errs:
         parser.error("; ".join(errs))
     if args.single:

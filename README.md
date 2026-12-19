@@ -100,6 +100,36 @@ Optional validation keys (off by default; each also has `_identity`):
 
 The existing keys are bit-for-bit unchanged with these flags on. best.pt stays on `val/pair_dice`.
 
+#### Pair-map fold term
+
+An optional training penalty on folding of the subject-space pair maps (off by default; with
+weight 0 training is unchanged). Each step draws `--pair-fold-pairs` ordered pairs (i, j) of the
+group and, per pair, `--pair-fold-patches` voxel-aligned lattices of k^3 points in subject j's
+space (spacing = grid spacing, centres from the run's foreground mask as the main patches). At
+each point it evaluates the pair map u_ij = compose(inv_j, fwd_i) (inverse exp(-v_j) of every pass,
+pass 1 first, then the forward of every pass, last pass first, as the evaluator composes them),
+takes det J by central differences at the interior lattice points and applies the fold form
+(hinge or barrier, as `--fold-form`) at the points with image_j > 0. The training maps use the
+coarse integration of the model (no fine 1 mm integration) and no re-centring.
+
+| Flag | Meaning |
+|---|---|
+| `--lambda-pair-fold W` | weight (default 0 = off) |
+| `--pair-fold-form hinge\|barrier` | fold form (default `hinge`) |
+| `--pair-fold-tau T` | hinge threshold / barrier margin (default 0.05) |
+| `--pair-fold-delta D` | barrier: start of the linear part, 0 < D < T (default 0.02) |
+| `--pair-fold-pairs M` | pairs per step, <= `--group-size` (default 16) |
+| `--pair-fold-patches P` | lattices per pair (default 16) |
+| `--pair-fold-patch-size k` | lattice size, >= 3 (default 9) |
+| `--pair-fold-chunk C` | pairs per checkpointed chunk (default 4; a memory knob) |
+
+Supported models: `--deformation svf_coarse` without the residual (`--svf-residual 0`),
+`--svf-steps` >= 1, `--svf-factor` >= 2, single pass or `--cascade recursive`; `--cascade frozen`,
+residual models and other settings exit 2 before anything is written. Training records add
+`loss_pair_fold` (masked mean penalty), `pair_fold_frac` (det J <= 0), `pair_neardet_frac`
+(det J <= tau), `pair_inv_fold_frac` (folds of the inverse chain alone), `pair_logdet_std`
+(std of log det J over the positive dets) and `pair_det_points` (masked det points of the step).
+
 #### Cascades (coarse-to-fine)
 
 ```bash
@@ -163,6 +193,16 @@ column appears when a record has it. `slurm/probe_memory.sh` variants: `v1_f2_no
 `v1s1res_f2_nores`, `v1_f2_res`, `v1_f1_nores`, `v1_f1_res`, `v2_full`, `v2_detach` (all
 `--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4`; the
 header lists the flags).
+
+Pair-map fold term: `--lambda-pair-fold W --pair-fold-pairs M --pair-fold-patches P
+--pair-fold-patch-size k --pair-fold-chunk C` (defaults 0, 16, 16, 9, 4) add the term to the probed
+trainer (uniform lattice centres, min(M, N) pairs); only svf_coarse with `--svf-residual 0` (the
+probe's default is 1), `--svf-steps` >= 1, `--svf-factor` >= 2, single pass or `--cascade
+recursive` (else exit 2). Records add `lambda_pair_fold`, `pair_fold_pairs`,
+`pair_fold_pairs_used`, `pair_fold_patches`, `pair_fold_patch_size`, `pair_fold_chunk`; labels get
+`+pf<M>` (e.g. `V2x2:full+pf16`). `slurm/probe_memory.sh` variants: `svf2_nores_pf16`,
+`svf2_nores_pf32`, `v2_full_pf8`, `v2_full_pf16`, `v2_full_pf32`, `v2_detach_pf16` (the base
+variant's flags plus `--lambda-pair-fold 1 --pair-fold-pairs M`).
 
 ### Fold diagnostic
 
