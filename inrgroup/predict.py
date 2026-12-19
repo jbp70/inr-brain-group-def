@@ -155,6 +155,47 @@ def load_group(subjects, grid_shape=None, spacing=1.0):
     return images, labels, aff
 
 
+def load_images_checked(subjects, grid_shape=None, spacing=1.0):
+    """images float32 [N, X, Y, Z] and the affine of the subjects, with `load_group`'s grid rules
+    for the images (the first image defines shape and affine; ``grid_shape`` / ``spacing``
+    checks); the label files are only checked from their headers (shape, affine within 1e-3,
+    no data read; `read_labels` reads them later). Raises GridError."""
+    import nibabel as nib
+    ref = nib.load(subjects[0]["image"])
+    shape = tuple(int(v) for v in ref.shape[:3])
+    aff = np.asarray(ref.affine, np.float64)
+    if grid_shape is not None and shape != tuple(int(v) for v in grid_shape):
+        raise GridError("image grid %s differs from the checkpoint's grid_shape %s" % (shape, tuple(grid_shape)))
+    sp = spacing_of(aff)
+    want = (float(spacing),) * 3 if isinstance(spacing, (int, float)) else tuple(float(v) for v in spacing)
+    if not np.allclose(sp, want, atol=GRID_ATOL):
+        raise GridError("image spacing %s differs from %s mm" % (sp, want))
+    images = np.empty((len(subjects),) + shape, np.float32)
+    for k, s in enumerate(subjects):
+        for what, key in (("image", "image"), ("labels", "labels")):
+            x = nib.load(s[key])
+            if tuple(x.shape[:3]) != shape or not np.allclose(x.affine, aff, atol=GRID_ATOL):
+                raise GridError("%s of %s is not on the common grid %s" % (what, s["subject"], shape))
+            if key == "image":
+                images[k] = np.asanyarray(x.dataobj).reshape(shape).astype(np.float32)
+    return images, aff
+
+
+def read_labels(subject, shape, affine):
+    """Labels int32 [X, Y, Z] of one subject (dict with 'labels' and 'subject') with `load_group`'s
+    label rules (common grid ``shape`` / ``affine`` within 1e-3, int32 range, rounded). Raises
+    GridError."""
+    import nibabel as nib
+    shape = tuple(int(v) for v in shape)
+    x = nib.load(subject["labels"])
+    if tuple(x.shape[:3]) != shape or not np.allclose(x.affine, affine, atol=GRID_ATOL):
+        raise GridError("labels of %s is not on the common grid %s" % (subject["subject"], shape))
+    arr = np.asanyarray(x.dataobj).reshape(shape)
+    if arr.size and (float(arr.min()) < np.iinfo(np.int32).min or float(arr.max()) > np.iinfo(np.int32).max):
+        raise GridError("labels of %s do not fit int32" % subject["subject"])
+    return np.rint(arr).astype(np.int32)
+
+
 # ------------------------------------------------------------------ export
 def _majority_vote_slabs(labels, device, slab):
     """Majority vote of labels int32 [N, X, Y, Z] (CPU tensor) in x-slabs on ``device``."""
@@ -177,6 +218,12 @@ def _plan_recenter(deformation, fwd, grid, device, rounds):
     group mean is not finite."""
     t = time.time()
     m0 = RC.group_mean(fwd, device)
+    return _plan_from_mean(deformation, m0, grid, device, rounds, t)
+
+
+def _plan_from_mean(deformation, m0, grid, device, rounds, t):
+    """`_plan_recenter` from the group mean m0 [X, Y, Z, 3] float64 (``t``: the start time for
+    the log and ``plan_s``)."""
     if not bool(torch.isfinite(m0).all()):
         log.warning("re-centring skipped: the group mean of the forward fields is not finite")
         return None, {"rounds": rounds, "status": "skipped_nonfinite"}
@@ -481,16 +528,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         del f, img, lab, inv, moved, moved_seg
     timing.update(inverse_s=t_inv, warp_s=t_warp)
     if rc is not None:
-        amask = 2 * count >= n      # the evaluator's atlas mask: >= 50 % of the moved images > 0
-        by_round = [RC.centrality(m, amask) for m in rc.means]
-        written = RC.centrality(written_sum / n, amask)
-        rc_rec = {"rounds": rc_rec["rounds"], "status": "ok", "method": RC.METHOD,
-                  "integration_steps": RC.RECENTER_STEPS, "centrality_by_round": by_round,
-                  "centrality_written": written, "atlas_mask_voxels": int(amask.sum()),
-                  "max_abs_w_mm": rc.max_abs_w_mm, "timing_s": {"plan_s": rc_rec["plan_s"], "apply_s": t_rc}}
-        log.info("re-centred fields: centrality (atlas mask) mean %.4g / max %.4g mm (before %.4g / %.4g mm)",
-                 written["mean_mm"], written["max_mm"], by_round[0]["mean_mm"], by_round[0]["max_mm"])
-        del written_sum, count, amask, rc
+        rc_rec = _recenter_record(rc, rc_rec, written_sum, count, n, t_rc)
+        del written_sum, count, rc
     t = time.time()
     atlas = (atlas_sum / n).float().cpu().numpy()
     del atlas_sum
@@ -501,13 +540,39 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     write_nifti(os.path.join(out, "atlas_seg.nii.gz"), atlas_seg.astype(np.int32), affine)
     timing["write_s"] = t_write + time.time() - t
 
-    summary = _inverse_summary(per_subject)
-    mem = compat.gpu_memory_stats(device)
     two_pass = None
     if prior is not None:
         two_pass = dict(prior.record, convention=TWO_PASS_CONVENTION, compose_s=compose_s)
+    record = _export_record(meta, deformation, subjects, per_subject, grid, opt, device, timing, nonfinite, rc_rec,
+                            two_pass)
+    _write_json(record, done)
+    return record
+
+
+def _recenter_record(rc, rc_rec, written_sum, count, n, t_rc):
+    """The ``recenter`` record (status ok) of a `RecenterPlan` ``rc`` after the export loop:
+    ``written_sum`` float64 sum of the written forward fields, ``count`` int32 number of moved
+    images > 0 per voxel (the evaluator's atlas mask is 2 count >= n), ``rc_rec`` the partial record
+    of `_plan_recenter` (rounds, plan_s), ``t_rc`` the seconds spent applying the plan."""
+    amask = 2 * count >= n      # the evaluator's atlas mask: >= 50 % of the moved images > 0
+    by_round = [RC.centrality(m, amask) for m in rc.means]
+    written = RC.centrality(written_sum / n, amask)
+    out = {"rounds": rc_rec["rounds"], "status": "ok", "method": RC.METHOD,
+           "integration_steps": RC.RECENTER_STEPS, "centrality_by_round": by_round,
+           "centrality_written": written, "atlas_mask_voxels": int(amask.sum()),
+           "max_abs_w_mm": rc.max_abs_w_mm, "timing_s": {"plan_s": rc_rec["plan_s"], "apply_s": t_rc}}
+    log.info("re-centred fields: centrality (atlas mask) mean %.4g / max %.4g mm (before %.4g / %.4g mm)",
+             written["mean_mm"], written["max_mm"], by_round[0]["mean_mm"], by_round[0]["max_mm"])
+    return out
+
+
+def _export_record(meta, deformation, subjects, per_subject, grid, opt, device, timing, nonfinite, rc_rec, two_pass):
+    """The predict.json record: ``meta`` + the export keys (GPU peak read now)."""
+    summary = _inverse_summary(per_subject)
+    mem = compat.gpu_memory_stats(device)
     record = dict(meta or {})
-    record.update(convention=CONVENTION, deformation=getattr(deformation, "name", None), n=n, subjects=[p["subject"] for p in per_subject],
+    record.update(convention=CONVENTION, deformation=getattr(deformation, "name", None), n=len(subjects),
+                  subjects=[p["subject"] for p in per_subject],
                   subject_dirs=[s["dir"] for s in subjects], grid_shape=list(grid.shape),
                   spacing=list(grid.spacing), options=asdict(opt), device=str(device),
                   timing_s=dict(record.get("timing_s", {}), **timing), gpu_peak=mem,
@@ -516,7 +581,6 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                   svf_integration=deformation.integration_info() if hasattr(deformation, "integration_info") else None,
                   svf_velocity_scale=getattr(deformation, "velocity_scale", None), two_pass=two_pass,
                   git_sha=git_sha(), torch=torch.__version__)
-    _write_json(record, done)
     return record
 
 
