@@ -1,4 +1,6 @@
-"""Pair-map fold term (inrgroup/pairfold.py, pair-fold design 3-4, 12), part 1.
+"""Pair-map fold term (inrgroup/pairfold.py, pair-fold design 3-5, 12).
+
+Part 1, the term itself:
 
 T1  PairFoldSampler: seeds equal to train's, pairs, voxel-centre lattices, flip mirroring; the
     existing RNG streams (main patches, flips, compute_losses pairs, global RNG) are untouched (AC 1).
@@ -13,8 +15,23 @@ T4  det J at the lattice interior vs the np.gradient rule (float32 1e-4, float64
 T7  Guards: training-integration checks (single pass, train_forward(with_fields), the term),
     frozen cascades, check_supported rules; T7c return types of the term.
 
+Part 2, training with the term (Trainer(pair_fold=...), design 5.1, 12; AC 5-9):
+T5a Trainer.train_step with the term checkpointed (chunk 1 / 3) vs no checkpointing anywhere,
+    float64, single pass and V2 full / detach, hinge and barrier.
+T5b Gradient of loss_pair_fold vs an independent dense float64 reference (own integration of
+    exp(+-v), dense composition, np.gradient det rule, masked penalty).
+T5c Central finite differences of the step's total on 3 scalars (hinge tau 5).
+T6  Weight 0: a Trainer without the kwarg = one with pair_fold=None; with the term on every
+    existing loss key of the step equals the weight-0 value (NFR2).
+T7  Trainer rejections (term / weight mismatch, unsupported models); T7b one SVFCoarse.coarse
+    call per pass with the term, the records hold the forward's own u.
+T8  Behaviour (cpu): 30 steps with the term halve the fixed step-0 penalty and reduce folding.
+The T5 / T8 models are `_svf(vel_std=0.5)` on the phantom group (|u| > 2 mm, pair maps fold),
+terms built with fg_mask = union of images > 0 and fg_fraction 1.
+
 The composition tests use the cascade suite's `_FieldNet` (prescribed smooth ~3 mm velocity
 fields, so points leave the grid and border clamping is exercised)."""
+import math
 import types
 
 import numpy as np
@@ -22,16 +39,21 @@ import pytest
 import torch
 
 from inrgroup import cascade as C
+from inrgroup import compat
 from inrgroup import fields as FL
+from inrgroup import losses as LS
 from inrgroup import pairfold as PF
 from inrgroup import recenter as RC
 from inrgroup import svf as SVF
 from inrgroup import train as T
+from inrgroup import validate as V
 from inrgroup.coords import Grid, mm_to_vox, sample_features_points, voxel_center_points
+from inrgroup.deformation import SVFCoarse
 from inrgroup.losses import LossConfig, jacobian_det_patches, pair_index
+from inrgroup.model import ModelConfig, build_model
 from inrgroup.sampling import PatchSampler
-from tests.test_cascade import (FREQS, N, ODD, SHAPE, _cfg, _compose64, _dense64, _FieldNet, _fields, _group,
-                                _leaves_grid, _max, _svf)
+from tests.test_cascade import (FREQS, MODEL, N, N_CLASSES, ODD, PATCH_SIZE, PATCHES, SHAPE, _cfg, _compose64,
+                                _dense64, _FieldNet, _fields, _grads, _group, _leaves_grid, _max, _svf)
 from tests.test_coords import _sibling_fields
 
 M, PP, K = 3, 4, 5                 # pairs, patches per pair and patch size of the composition tests
@@ -473,3 +495,404 @@ def test_t7_check_supported():
     for cfg, mode, loss_cfg, n, match in cases:
         with pytest.raises(ValueError, match=match):
             PF.check_supported(cfg, mode, loss_cfg=loss_cfg, group_size=n)
+
+
+# ================================================================== part 2: training with the term
+SIM = dict(lambda_dice_tmpl=1e-6, lambda_dice_pair=1e-6, lambda_ncc_tmpl=1e-6, lambda_ncc_pair=1e-6)
+FORMS = {"hinge": dict(pair_fold_form="hinge", pair_fold_tau=5.0),
+         "barrier": dict(pair_fold_form="barrier", pair_fold_tau=2.0, pair_fold_delta=0.5)}
+MODES = ["single", "full", "detach"]
+LOSS0 = LossConfig(ncc_window=5, lambda_smooth_coarse=1.0)
+OMIT = object()
+FD_PARAMS = ("encoder.vel_head.conv.weight", "encoder.stem.weight", "encoder.dec.1.conv.weight")
+
+
+def _pf_loss(form="hinge", chunk=3, weight=1.0, **kw):
+    """T5 loss: similarity weights 1e-6, coarse smoothness 1, the term on M pairs x 8 patches of 5^3."""
+    d = dict(ncc_window=5, lambda_smooth_coarse=1.0, lambda_pair_fold=weight, pair_fold_pairs=M,
+             pair_fold_patches=8, pair_fold_patch_size=5, pair_fold_chunk=chunk)
+    d.update(SIM)
+    d.update(FORMS[form])
+    d.update(kw)
+    return LossConfig(**d)
+
+
+def _term(grid, loss_cfg, images):
+    """The term with lattice centres in the union foreground of the (phantom) group."""
+    return PF.PairFoldTerm(grid, loss_cfg, seed=0, fg_mask=(images[:, 0] > 0).any(0), fg_fraction=1.0)
+
+
+def _trainer(device, mode, loss_cfg, images, shape=SHAPE, dtype=torch.float64, lr=1e-3, pair_fold="auto",
+             vel_std=0.5):
+    """Trainer of a fresh `_svf(shape, vel_std)` (the same weights on every call), set up like
+    tests/test_cascade.py `_v2_trainer`: mode "single" or a 2-pass recursive cascade ("full" /
+    "detach"). ``pair_fold``: "auto" = a term iff lambda_pair_fold > 0, OMIT = no kwarg, else as given."""
+    model = _svf(shape, vel_std=vel_std).to(device=device, dtype=dtype)
+    sampler = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, None, 0.0, seed=0)
+    cmask = torch.ones((1, 1) + tuple(model.deformation.coarse_grid_shape), dtype=torch.bool, device=device)
+    rt = None if mode == "single" else C.CascadeRuntime(
+        "recursive", model, passes=2, recursive_grad=mode, fullres_chunk=N,
+        lambda_smooth_coarse=loss_cfg.lambda_smooth_coarse)
+    kw = {}
+    if isinstance(pair_fold, str):
+        kw["pair_fold"] = _term(model.grid, loss_cfg, images) if loss_cfg.lambda_pair_fold > 0 else None
+    elif pair_fold is not OMIT:
+        kw["pair_fold"] = pair_fold
+    return T.Trainer(model, loss_cfg, sampler, device, lr=lr, warmup=0, steps=1000, clip=0.0, amp=False, seed=0,
+                     flip_prob=0.0, n_classes=N_CLASSES, coarse_mask=cmask, cascade=rt, **kw)
+
+
+def _capture(monkeypatch, grad_of=None):
+    """Wrap PairFoldTerm.__call__; every call appends {term, images, step, flips, fields, out} and,
+    while grad_of[0] is a tensor, ``grad`` = torch.autograd.grad of loss_pair_fold alone w.r.t. it."""
+    calls, real = [], PF.PairFoldTerm.__call__
+
+    def wrapped(term, images, step, flips, pass_fields):
+        out = real(term, images, step, flips, pass_fields)
+        e = dict(term=term, images=images, step=step, flips=flips, fields=list(pass_fields), out=out)
+        if grad_of is not None and grad_of[0] is not None:
+            e["grad"] = torch.autograd.grad(out["loss_pair_fold"], grad_of[0], retain_graph=True)[0]
+        calls.append(e)
+        return out
+
+    monkeypatch.setattr(PF.PairFoldTerm, "__call__", wrapped)
+    return calls
+
+
+def _lattice_det(term, images, fields, step=0, flips=NOFLIP):
+    """(det [M, P' (k - 2)^3], mask image_j > 0) of the term's lattices at a step (no grad)."""
+    dev = images.device
+    with torch.no_grad():
+        i, j = term.sampler.pairs(step, int(images.shape[0]))
+        pts, ps = term.sampler.lattices(step, flips, dev, fields[-1].u.dtype)
+        d, _ = PF.pair_displacements(pts, i.to(dev), j.to(dev), fields, term.grid)
+        m = int(pts.shape[0])
+        det = jacobian_det_patches(d, ps, term.h).reshape(m, -1)
+        mask = torch.stack([_gather(images[int(j[k]), 0], _inner(pts[k], ps), term.grid) > 0 for k in range(m)])
+    return det, mask
+
+
+def _assert_active(term, images, fields, out, loss_cfg, step=0, flips=NOFLIP):
+    """T5 activity: max |u| >= 2 mm per pass, >= 50 det points, neardet > 0.5, a masked det <= 0
+    (hinge) / < delta (barrier). Returns (min masked det, max |u| per pass)."""
+    um = [_max(r.u.detach()) for r in fields]
+    assert all(v >= 2.0 for v in um), um
+    stats = {k: float(v.detach()) for k, v in out.items()}
+    assert stats["pair_det_points"] >= 50 and stats["pair_neardet_frac"] > 0.5, stats
+    det, mask = _lattice_det(term, images, fields, step, flips)
+    assert int(mask.sum()) == int(stats["pair_det_points"])
+    lo = float(det[mask].min())
+    if loss_cfg.pair_fold_form == "hinge":
+        assert lo <= 0, lo
+    else:
+        assert lo < loss_cfg.pair_fold_delta, lo
+    return lo, um
+
+
+# ------------------------------------------------------------------ T5a: checkpointing
+@pytest.mark.parametrize("shape", [SHAPE, ODD], ids=["even", "odd"])
+@pytest.mark.parametrize("form", ["hinge", "barrier"])
+@pytest.mark.parametrize("mode", MODES)
+def test_t5a_checkpointed_equals_plain(device, mode, form, shape, monkeypatch):
+    """Trainer.train_step with the term in chunks of 1 / 3 pairs, each one checkpoint (and the
+    nested per-squaring checkpoints) vs the same step without any checkpointing, float64."""
+    images, labels = _group(shape, dtype=torch.float64, device=device)
+    holder = [None]
+    seen = _capture(monkeypatch, holder)
+    real = compat.checkpoint
+    monkeypatch.setattr(compat, "checkpoint", lambda fn, *args: fn(*args))
+    plain = _trainer(device, mode, _pf_loss(form, chunk=3), images, shape)
+    holder[0] = plain.model.encoder.vel_head.conv.weight
+    out_ref = plain.train_step(images, labels, 0)
+    holder[0] = None
+    ref = _grads(plain.model)
+    e = seen[-1]
+    lo, um = _assert_active(e["term"], e["images"], e["fields"], e["out"], plain.loss_cfg)
+    scale = max(_max(g) for g in ref.values())
+    g_pf = _max(e["grad"])
+    assert g_pf > 1e-3 * scale, (g_pf, scale)
+    calls = []
+
+    def counting(fn, *args):
+        calls.append(getattr(fn, "__name__", repr(fn)))
+        return real(fn, *args)
+
+    monkeypatch.setattr(compat, "checkpoint", counting)
+    worst_rel = worst_abs = 0.0
+    for chunk in (1, 3):
+        del calls[:]
+        tr = _trainer(device, mode, _pf_loss(form, chunk=chunk), images, shape)
+        out = tr.train_step(images, labels, 0)
+        got = _grads(tr.model)
+        assert calls.count("_chunk") == (M if chunk == 1 else 1), calls
+        assert "_square" in calls, calls
+        assert out["nonfinite"] == 0 and out_ref["nonfinite"] == 0
+        for key in PF.KEYS + ("total",):
+            assert abs(out[key] - out_ref[key]) <= 1e-11 * max(1.0, abs(out_ref[key])), key
+        assert set(got) == set(ref)
+        for k in ref:
+            diff = _max(got[k] - ref[k])
+            worst_abs = max(worst_abs, diff)
+            if _max(ref[k]) > 1e-8 * scale:       # relative difference of the non-negligible gradients
+                worst_rel = max(worst_rel, diff / _max(ref[k]))
+            assert diff <= 1e-10 * _max(ref[k]) + 1e-12, (chunk, k)
+    print("\nT5a %s %s %s %s: loss_pair_fold %.6g, %d det points, min det %.3f, max|u| %s, |grad pf| / max grad "
+          "%.3g, worst rel diff %.2e, worst abs %.2e" % (
+              device.type, mode, form, shape, out_ref["loss_pair_fold"], out_ref["pair_det_points"], lo,
+              ["%.2f" % v for v in um], g_pf / scale, worst_rel, worst_abs))
+
+
+# ------------------------------------------------------------------ T5b: dense float64 reference
+def _dense_reference(term, images, fields, step=0, flips=NOFLIP):
+    """(loss, masked count) of the term's pairs and lattices from an independent dense float64
+    evaluation: own integration of exp(+-(v_k - vbar_k)), dense fwd_i (pass K first) and inv_j
+    (pass 1 first) at all voxel centres, u_ij = compose(inv_j, fwd_i), np.gradient det rule,
+    masked penalty."""
+    grid = term.grid
+    ds, es = [], []
+    for r in fields:
+        c = r.velocity - r.vbar
+        ds.append(_dense64(SVF.integrate_svf(c, r.spacing, r.steps), r.factor, grid))
+        es.append(_dense64(SVF.integrate_svf(-c, r.spacing, r.steps), r.factor, grid))
+    fwd = ds[-1]
+    for k in range(len(fields) - 2, -1, -1):
+        fwd = _compose64(fwd, ds[k])
+    inv = es[0]
+    for k in range(1, len(fields)):
+        inv = _compose64(inv, es[k])
+    i, j = term.sampler.pairs(step, int(images.shape[0]))
+    pts, ps = term.sampler.lattices(step, flips, images.device, torch.float64)
+    pen, count = 0.0, 0
+    for m in range(int(pts.shape[0])):
+        jj, ii = int(j[m]), int(i[m])
+        inner = _inner(pts[m], ps)
+        det = _gather(_det64(_compose64(inv[jj], fwd[ii])), inner, grid)
+        mask = (_gather(images[jj, 0], inner, grid) > 0).to(det.dtype)
+        pen = pen + (LS.fold_elementwise(det, term.form, term.tau, term.delta) * mask).sum()
+        count += int(mask.sum())
+    return pen / max(1, count), count
+
+
+@pytest.mark.parametrize("shape", [SHAPE, ODD], ids=["even", "odd"])
+@pytest.mark.parametrize("form", ["hinge", "barrier"])
+@pytest.mark.parametrize("mode", ["single", "full"])
+def test_t5b_gradient_equals_dense_reference(device, mode, form, shape):
+    images, _ = _group(shape, dtype=torch.float64, device=device)
+    cfg = _pf_loss(form)
+    model = _svf(shape, vel_std=0.5).to(device=device, dtype=torch.float64)
+    model.train()
+    term = _term(model.grid, cfg, images)
+    x, _ = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, None, 0.0, seed=0).sample(0, device=device)
+    if mode == "single":
+        feats = model.encode(images)
+        fields = [PF.single_pass_fields(model.deformation, feats, model.maps_parts(feats, x))]
+    else:
+        rt = C.CascadeRuntime("recursive", model, passes=2, recursive_grad="full", fullres_chunk=N)
+        fields = rt.train_forward(images, x, False, with_fields=True)[4]
+    out = term(images, 0, NOFLIP, fields)
+    lo, um = _assert_active(term, images, fields, out, cfg)
+    ref_loss, count = _dense_reference(term, images, fields)
+    assert count == int(float(out["pair_det_points"]))
+    names, params = zip(*model.named_parameters())
+    g = torch.autograd.grad(out["loss_pair_fold"], params, retain_graph=True, allow_unused=True)
+    g_ref = torch.autograd.grad(ref_loss, params, retain_graph=True, allow_unused=True)
+    g = [torch.zeros_like(p) if v is None else v for p, v in zip(params, g)]
+    g_ref = [torch.zeros_like(p) if v is None else v for p, v in zip(params, g_ref)]
+    loss, loss_ref = float(out["loss_pair_fold"].detach()), float(ref_loss.detach())
+    ref_norm = math.sqrt(sum(float((v * v).sum()) for v in g_ref))
+    scale = max(_max(b) for b in g_ref)
+    worst = max(_max(a - b) / _max(b) for a, b in zip(g, g_ref) if _max(b) > 1e-8 * scale)
+    worst_abs = max(_max(a - b) for a, b in zip(g, g_ref))
+    print("\nT5b %s %s %s %s: loss %.12g vs reference %.12g, %d det points, min det %.3f, |g_ref| %.4g, "
+          "worst rel diff per param %.2e, worst abs %.2e" % (device.type, mode, form, shape, loss, loss_ref, count,
+                                                             lo, ref_norm, worst, worst_abs))
+    assert ref_norm > 0
+    assert abs(loss - loss_ref) <= 1e-10 * abs(loss_ref)
+    for name, a, b in zip(names, g, g_ref):
+        assert _max(a - b) <= 1e-9 * _max(b) + 1e-12, name
+
+
+# ------------------------------------------------------------------ T5c: finite differences
+@pytest.mark.parametrize("mode", ["single", "full"])
+def test_t5c_finite_differences(device, mode):
+    """Central FD (h 1e-6) of the step's total on 3 scalars, hinge tau 5 (every det point active), lr 0."""
+    images, labels = _group(dtype=torch.float64, device=device)
+    tr = _trainer(device, mode, _pf_loss("hinge"), images, lr=0.0)
+    out = tr.train_step(images, labels, 0)
+    assert out["loss_pair_fold"] > 0 and out["pair_det_points"] >= 50 and out["nonfinite"] == 0
+    grads = _grads(tr.model)
+    params = dict(tr.model.named_parameters())
+    h = 1e-6
+    worst = 0.0
+    for name in FD_PARAMS:
+        p, g = params[name], grads[name].reshape(-1)
+        idx = int(torch.argmax(torch.abs(g)))
+        orig = float(p.detach().reshape(-1)[idx])
+        vals = []
+        for sign in (1.0, -1.0):
+            with torch.no_grad():
+                p.view(-1)[idx] = orig + sign * h
+            vals.append(tr.train_step(images, labels, 0)["total"])
+        with torch.no_grad():
+            p.view(-1)[idx] = orig
+        fd = (vals[0] - vals[1]) / (2 * h)
+        rel = abs(fd - float(g[idx])) / abs(float(g[idx]))
+        worst = max(worst, rel)
+        print("\nT5c FD %s %s %s[%d]: analytic %.10g, central FD %.10g, rel %.2e" % (
+            device.type, mode, name, idx, float(g[idx]), fd, rel))
+        assert abs(float(g[idx])) > 1e-6 * max(_max(v) for v in grads.values())
+        assert rel <= 1e-5, (name, rel)
+    again = tr.train_step(images, labels, 0)
+    assert abs(again["total"] - out["total"]) <= 1e-12 * abs(out["total"])
+    assert again["loss_pair_fold"] == pytest.approx(out["loss_pair_fold"], rel=1e-12)
+
+
+# ------------------------------------------------------------------ T6: weight 0
+@pytest.mark.parametrize("mode", ["single", "full"])
+def test_t6_weight_zero_and_existing_keys(device, mode):
+    """A Trainer without the kwarg = one with pair_fold=None (outputs, parameters, gradients;
+    bitwise on cpu, cuda backward atomics within 1e-6); with the term on, every existing key of
+    the step equals the weight-0 value bitwise, only total and grad_norm differ (NFR2)."""
+    images, labels = _group(device=device)
+    a = _trainer(device, mode, LOSS0, images, dtype=torch.float32, pair_fold=OMIT)
+    b = _trainer(device, mode, LOSS0, images, dtype=torch.float32, pair_fold=None)
+    assert a.pair_fold is None and b.pair_fold is None
+    # cpu: bitwise over 2 steps. cuda: the grid_sample backward accumulates with atomics, so the
+    # gradients of two identical runs differ in the last bits (and Adam's normalised update turns that
+    # noise on ~zero gradients into different parameters): step 0 only, forward values bitwise.
+    exact = device.type == "cpu"
+    for step in range(2 if exact else 1):
+        oa, ob = a.train_step(images, labels, step), b.train_step(images, labels, step)
+        assert set(oa) == set(ob)
+        assert not any(k in PF.KEYS or k.startswith("pair_") for k in oa), sorted(oa)
+        for k in oa:
+            if exact or k != "grad_norm":
+                assert oa[k] == ob[k], (step, k)
+            else:
+                assert oa[k] == pytest.approx(ob[k], rel=1e-5), (step, k)
+        scale = max(_max(q.grad) for q in b.model.parameters())
+        for (k, p), q in zip(a.model.named_parameters(), b.model.parameters()):
+            if exact:
+                assert torch.equal(p, q) and torch.equal(p.grad, q.grad), k
+            else:
+                assert _max(p.grad - q.grad) <= 1e-5 * scale, (k, _max(p.grad - q.grad) / scale)
+    off = _trainer(device, mode, LOSS0, images, dtype=torch.float32)
+    on_cfg = LossConfig.from_dict(dict(LOSS0.to_dict(), lambda_pair_fold=1.0, pair_fold_pairs=M,
+                                       pair_fold_patches=8, pair_fold_patch_size=5))
+    on = _trainer(device, mode, on_cfg, images, dtype=torch.float32)
+    assert off.pair_fold is None and isinstance(on.pair_fold, PF.PairFoldTerm)
+    o0, o1 = off.train_step(images, labels, 0), on.train_step(images, labels, 0)
+    assert set(o1) == set(o0) | set(PF.KEYS)
+    for k in o0:
+        if k not in ("total", "grad_norm"):
+            assert o1[k] == o0[k], k
+    assert o1["total"] != o0["total"] and o1["loss_pair_fold"] > 0
+    assert o1["total"] == pytest.approx(o0["total"] + o1["loss_pair_fold"], rel=1e-6)
+
+
+# ------------------------------------------------------------------ T7: Trainer rejections, reuse
+def test_t7_trainer_rejections(device):
+    images, _ = _group(device=device)
+    cfg1 = _pf_loss()
+    model = _svf().to(device)
+    sampler = PatchSampler(model.grid, PATCHES, PATCH_SIZE, 1.0, None, 0.0, seed=0)
+    term = _term(model.grid, cfg1, images)
+    with pytest.raises(ValueError, match="pair_fold given but lambda_pair_fold is 0"):
+        T.Trainer(model, LOSS0, sampler, device, pair_fold=term)
+    for kw in ({}, dict(pair_fold=None)):
+        with pytest.raises(ValueError, match="lambda_pair_fold > 0 needs a pairfold.PairFoldTerm"):
+            T.Trainer(model, cfg1, sampler, device, **kw)
+    assert T.Trainer(model, cfg1, sampler, device, pair_fold=term).pair_fold is term
+    rt = C.CascadeRuntime("recursive", model, passes=2, recursive_grad="full")
+    assert T.Trainer(model, cfg1, sampler, device, pair_fold=term, cascade=rt).pair_fold is term
+    centered = build_model(ModelConfig(grid_shape=SHAPE, **MODEL)).to(device)
+    residual = _svf(residual=True).to(device)
+    frozen = C.CascadeRuntime("frozen", model, frozen=C.FrozenStage(_svf(seed=3).to(device)))
+    for mdl, kw, match in ((centered, {}, "svf_coarse"), (residual, {}, "without a residual"),
+                           (model, dict(cascade=frozen), "frozen")):
+        with pytest.raises(ValueError, match=match):
+            T.Trainer(mdl, cfg1, sampler, device, pair_fold=term, **kw)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_t7b_one_coarse_call_per_pass(device, mode, monkeypatch):
+    """With the term on, SVFCoarse.coarse runs once per pass (as with the term off) and the records
+    hold the very tensors it returned (single pass: parts.coarse_disp). On cuda the Trainer gets
+    torch.device("cuda") like train.run, not the tensors' "cuda:0"."""
+    dev = torch.device("cuda") if device.type == "cuda" else device
+    images, labels = _group(device=device)
+    returned, parts_seen = [], []
+    real_coarse, real_parts = SVFCoarse.coarse, SVFCoarse.forward_parts
+
+    def coarse(self, feats, device, subject_chunk=None):
+        u = real_coarse(self, feats, device, subject_chunk)
+        returned.append(u)
+        return u
+
+    def forward_parts(self, feats, x_mm, subject_chunk=None):
+        p = real_parts(self, feats, x_mm, subject_chunk)
+        parts_seen.append(p)
+        return p
+
+    monkeypatch.setattr(SVFCoarse, "coarse", coarse)
+    monkeypatch.setattr(SVFCoarse, "forward_parts", forward_parts)
+    seen = _capture(monkeypatch)
+    passes = 1 if mode == "single" else 2
+    off = _trainer(dev, mode, LOSS0, images, dtype=torch.float32)
+    off.train_step(images, labels, 0)
+    n_off = len(returned)
+    del returned[:], parts_seen[:]
+    on = _trainer(dev, mode, _pf_loss("hinge"), images, dtype=torch.float32)
+    out = on.train_step(images, labels, 0)
+    assert n_off == passes and len(returned) == passes, (n_off, len(returned))
+    assert len(seen) == 1 and out["nonfinite"] == 0
+    recs = seen[0]["fields"]
+    assert len(recs) == passes and len({id(u) for u in returned}) == passes
+    for k in range(passes):
+        assert recs[k].u is returned[k], k
+        assert recs[k].deformation is on.model.deformation
+    if mode == "single":
+        assert len(parts_seen) == 1 and recs[0].u is parts_seen[0].coarse_disp
+
+
+# ------------------------------------------------------------------ T8: behaviour
+def _fixed_eval(model, term, images, labels):
+    """The term on the step-0 pairs / lattices (flips of step 0: none with flip_prob 0) in eval mode
+    without grad, and the dense spair_fold_pct (validate.subject_pair_metrics) of the group."""
+    flips = T.flip_axes_for_step(0, 0, 0.0)
+    dims = [2 + a for a in range(3) if flips[a]]
+    imgs = torch.flip(images, dims) if dims else images
+    model.eval()
+    try:
+        with torch.no_grad():
+            feats = model.encode(imgs)
+            dfm = model.deformation
+            rec = PF.PassFields(feats.velocity, dfm._vbar(feats), dfm.coarse(feats, imgs.device), dfm.factor,
+                                tuple(dfm.coarse_spacing), dfm.steps, dfm)
+            out = {k: float(v) for k, v in term(imgs, 0, flips, [rec]).items()}
+            fwd = FL.dense_maps(model, feats, model.grid, device=imgs.device)
+            inv = torch.stack([dfm.invert(feats, i, fwd[i], None, model.grid)[0] for i in range(int(imgs.shape[0]))])
+            dense = V.subject_pair_metrics(imgs, labels, fwd, inv, model.grid, n_classes=N_CLASSES)
+    finally:
+        model.train()
+    return out, dense["spair_fold_pct"]
+
+
+def test_t8_term_reduces_pair_folding():
+    """cpu, single pass: 30 steps of hinge tau 0.05 x 10 (similarity 1e-6, no smoothness) at least
+    halve the fixed step-0 penalty and reduce its fold fraction."""
+    device = torch.device("cpu")
+    images, labels = _group()
+    cfg = _pf_loss("hinge", weight=10.0, pair_fold_tau=0.05, lambda_smooth_coarse=0.0)
+    tr = _trainer(device, "single", cfg, images, dtype=torch.float32, lr=1e-2)
+    before, dense0 = _fixed_eval(tr.model, tr.pair_fold, images, labels)
+    assert before["pair_det_points"] >= 50 and before["pair_fold_frac"] > 0, before
+    for step in range(30):
+        assert tr.train_step(images, labels, step)["nonfinite"] == 0
+    after, dense1 = _fixed_eval(tr.model, tr.pair_fold, images, labels)
+    print("\nT8: loss_pair_fold %.5g -> %.5g, pair_fold_frac %.4f -> %.4f, neardet %.4f -> %.4f; dense "
+          "spair_fold_pct %.3f -> %.3f" % (before["loss_pair_fold"], after["loss_pair_fold"],
+                                           before["pair_fold_frac"], after["pair_fold_frac"],
+                                           before["pair_neardet_frac"], after["pair_neardet_frac"], dense0, dense1))
+    assert after["loss_pair_fold"] <= 0.5 * before["loss_pair_fold"]
+    assert after["pair_fold_frac"] < before["pair_fold_frac"]

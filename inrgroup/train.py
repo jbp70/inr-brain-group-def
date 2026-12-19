@@ -25,6 +25,16 @@ groups pre-warped by a frozen stage 1 (--stage1-checkpoint, embedded in every ch
 needs the same mode / passes / grad mode (else exit 2). --init-from CKPT initialises a fresh run
 from any checkpoint's weights (strict for the same ModelConfig, else by name and shape).
 --val-subject-pairs / --val-parcels SET add validation keys; --val-at-start validates at step 0.
+
+Pair-map fold term (pair-fold design 4, 5; `inrgroup.pairfold`): --lambda-pair-fold W > 0 adds
+W x the fold penalty (--pair-fold-form hinge | barrier, --pair-fold-tau, --pair-fold-delta) of the
+subject-space pair maps compose(inv_j, fwd_i), evaluated at voxel-aligned lattices in subject j's
+space for --pair-fold-pairs sampled pairs (--pair-fold-patches patches of --pair-fold-patch-size^3
+points each, --pair-fold-chunk pairs per activation checkpoint). Supported: svf_coarse without a
+residual (--svf-residual 0, --svf-steps >= 1, --svf-factor >= 2), single pass or --cascade
+recursive; other models exit 2 at startup. Train records add loss_pair_fold, pair_fold_frac,
+pair_neardet_frac, pair_inv_fold_frac, pair_logdet_std and pair_det_points. Weight 0 (default)
+builds nothing and leaves training unchanged.
 """
 import argparse
 import json
@@ -42,6 +52,7 @@ import torch.nn.functional as F
 
 from . import cascade as CC
 from . import compat
+from . import pairfold
 from .coords import Grid, coarse_shape, sample_volume
 from .deformation import DEFORMATION_MODELS
 from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatchSampler, GroupDataset,
@@ -87,11 +98,19 @@ class Trainer:
 
     def __init__(self, model, loss_cfg, sampler, device, lr=1e-4, weight_decay=0.0, warmup=500, steps=20000,
                  clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999), coarse_mask=None,
-                 cascade=None):
+                 cascade=None, pair_fold=None):
         self.model = model
         # cascade.CascadeRuntime or None. Its frozen stage is a separate model, so the optimizer
         # below (over model.parameters()) never sees it.
         self.cascade = cascade
+        # pairfold.PairFoldTerm or None: built exactly when loss_cfg.lambda_pair_fold > 0 (design 5.1)
+        if loss_cfg.lambda_pair_fold > 0 and pair_fold is None:
+            raise ValueError("lambda_pair_fold > 0 needs a pairfold.PairFoldTerm (pair_fold=...)")
+        if pair_fold is not None and loss_cfg.lambda_pair_fold == 0:
+            raise ValueError("pair_fold given but lambda_pair_fold is 0")
+        if pair_fold is not None:
+            pairfold.check_supported(model.cfg, "none" if cascade is None else cascade.mode, loss_cfg=loss_cfg)
+        self.pair_fold = pair_fold
         self.loss_cfg = loss_cfg
         self.sampler = sampler
         self.device = torch.device(device)
@@ -125,7 +144,11 @@ class Trainer:
         self.optimizer.zero_grad(set_to_none=True)
         if self.cascade is not None:         # cascade: the composed map of all stages at the points
             x, patch_shape = self.sampler.sample(step, flips, device=self.device)
-            phi, parts, extra, cstats = self.cascade.train_forward(images, x, self.amp)
+            if self.pair_fold is None:
+                phi, parts, extra, cstats = self.cascade.train_forward(images, x, self.amp)
+            else:                            # plus the per-pass records of the pair-map fold term
+                phi, parts, extra, cstats, pass_fields = self.cascade.train_forward(images, x, self.amp,
+                                                                                    with_fields=True)
             coarse_mask = None
             if self.coarse_mask is not None:  # the flipped group sees the mirrored template
                 coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
@@ -136,6 +159,8 @@ class Trainer:
             if model.deformation.has_coarse:     # the parts feed the parts-aware regularisers (design 5.4)
                 parts = model.maps_parts(feats, x)
                 phi = parts.maps
+                if self.pair_fold is not None:   # u = parts.coarse_disp: no second integration
+                    pass_fields = [pairfold.single_pass_fields(model.deformation, feats, parts)]
                 if self.coarse_mask is not None:  # the flipped group sees the mirrored template
                     coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
             else:                                # centered_disp: the original graph, unchanged
@@ -150,6 +175,11 @@ class Trainer:
             for key, term in extra.items():
                 losses["total"] = losses["total"] + float(self.loss_cfg.lambda_smooth_coarse) * term
                 losses[key] = term
+        if self.pair_fold is not None:       # pair-map fold term, after the template losses (NFR2)
+            pf = self.pair_fold(images, step, flips, pass_fields)
+            losses["total"] = losses["total"] + float(self.loss_cfg.lambda_pair_fold) * pf["loss_pair_fold"]
+            losses.update(pf)
+            del pass_fields
         total = losses["total"]
         finite = bool(torch.isfinite(total).item())
         grad_norm = float("nan")
@@ -428,6 +458,8 @@ def run(argv=None):
             raise ValueError("--lambda-smooth-coarse > 0 needs a deformation with a coarse field (svf_coarse), "
                              "got --deformation %s" % cfg.deformation)
         check_cascade_args(args, cfg)
+        if loss_cfg.lambda_pair_fold > 0:   # pair-fold design 8.1: model rules only with the term on
+            pairfold.check_supported(cfg, args.cascade, loss_cfg=loss_cfg, group_size=args.group_size)
     except ValueError as e:
         print("error: %s" % e, file=sys.stderr)
         return EXIT_CONFIG_MISMATCH
@@ -445,6 +477,9 @@ def run(argv=None):
         log.warning("--fold-form barrier with the hinge default --fold-tau %g: the barrier's margin zone is "
                     "(%g, %g); the design's barrier uses --fold-tau 0.3", loss_cfg.fold_tau, loss_cfg.fold_delta,
                     loss_cfg.fold_tau)
+    if loss_cfg.pair_fold_form == "barrier" and loss_cfg.pair_fold_tau == LossConfig().pair_fold_tau:
+        log.warning("--pair-fold-form barrier with the hinge default --pair-fold-tau %g: the barrier's margin zone "
+                    "is (%g, %g)", loss_cfg.pair_fold_tau, loss_cfg.pair_fold_delta, loss_cfg.pair_fold_tau)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
     last_path, best_path = os.path.join(ckpt_dir, "last.pt"), os.path.join(ckpt_dir, "best.pt")
@@ -606,6 +641,18 @@ def run(argv=None):
                  "" if diffeo else " (a stage has the INR residual: its inverse is a fixed-point inversion)")
     sampler = PatchSampler(model.grid, args.patches, args.patch_size, args.patch_spacing, fg_mask,
                            args.fg_fraction, args.seed, align=getattr(args, "patch_align", "off"))
+    pair_fold = None
+    if loss_cfg.lambda_pair_fold > 0:
+        pair_fold = pairfold.PairFoldTerm(model.grid, loss_cfg, seed=args.seed, fg_mask=fg_mask,
+                                          fg_fraction=args.fg_fraction)
+        k = int(loss_cfg.pair_fold_patch_size)
+        m, pp = int(loss_cfg.pair_fold_pairs), int(loss_cfg.pair_fold_patches)
+        log.info("pair-map fold term: weight %g, form %s, tau %g%s; %d pairs x %d patches of %d^3 = %d points "
+                 "(%d det points) per step, chunk %d pairs, passes %d", loss_cfg.lambda_pair_fold,
+                 loss_cfg.pair_fold_form, loss_cfg.pair_fold_tau,
+                 ", delta %g" % loss_cfg.pair_fold_delta if loss_cfg.pair_fold_form == "barrier" else "",
+                 m, pp, k, m * pp * k ** 3, m * pp * (k - 2) ** 3, loss_cfg.pair_fold_chunk,
+                 1 if runtime is None else runtime.passes)
     coarse_mask = None
     if svf and fg_mask is not None:
         # coarse voxel q sits on fine voxel f q: its footprint is [f q - f + 1, f q + f - 1] per axis
@@ -615,7 +662,8 @@ def run(argv=None):
         del fg
     trainer = Trainer(model, loss_cfg, sampler, device, lr=args.lr, weight_decay=args.weight_decay,
                       warmup=args.warmup, steps=args.steps, clip=args.clip, amp=args.amp, seed=args.seed,
-                      flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask, cascade=runtime)
+                      flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask, cascade=runtime,
+                      pair_fold=pair_fold)
     step, best = 0, -float("inf")
     resumed = ck is not None
     if ck is not None:

@@ -485,6 +485,107 @@ def test_train_cli_init_from(fine_export, stage1, tmp_path):
     assert rec["mode"] == "partial" and rec["fresh"] == len(fresh) and rec["copied"] == len(p) - len(fresh)
 
 
+# ------------------------------------------------------------------ pair-map fold term (pair-fold design 5.3, 8.1, 12)
+PF_ARGS = ["--lambda-pair-fold", "10", "--pair-fold-pairs", "3", "--pair-fold-patches", "4", "--pair-fold-patch-size",
+           "5"]
+PF_KEYS = ("loss_pair_fold", "pair_fold_frac", "pair_neardet_frac", "pair_inv_fold_frac", "pair_logdet_std",
+           "pair_det_points")
+PF_LOSS_KEYS = ("lambda_pair_fold", "pair_fold_form", "pair_fold_tau", "pair_fold_delta", "pair_fold_pairs",
+                "pair_fold_patches", "pair_fold_patch_size", "pair_fold_chunk")
+PF_MODELS = {"single": NORES, "v2_full": ["--cascade", "recursive"] + NORES}
+
+
+@pytest.mark.parametrize("name", ["single", "v2_full"])
+def test_train_cli_pair_fold(fine_export, tmp_path, name):
+    """T9: single-pass svf_coarse and V2 train with the term; the train records carry its keys,
+    config.json / the checkpoint its 8 LossConfig keys; one INFO line; validation with subject pairs."""
+    run = tmp_path / name
+    res = _train(fine_export, run, "--steps", "2", "--val-every", "2", "--val-subject-pairs", *PF_MODELS[name],
+                 *PF_ARGS)
+    _ok(res)
+    passes = 1 if name == "single" else 2
+    line = ("pair-map fold term: weight 10, form hinge, tau 0.05; 3 pairs x 4 patches of 5^3 = 1500 points "
+            "(324 det points) per step, chunk 4 pairs, passes %d" % passes)
+    assert res.stderr.count(line) == 1, res.stderr[-3000:]
+    assert "--pair-fold-form barrier" not in res.stderr
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0
+        for k in PF_KEYS:
+            assert math.isfinite(r[k]), k
+        assert r["pair_det_points"] > 0 and r["loss_pair_fold"] >= 0
+        assert 0 <= r["pair_fold_frac"] <= r["pair_neardet_frac"] <= 1
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [2] and math.isfinite(val[0]["val/spair_fold_pct"])
+    for c in (_config(run)["loss_config"], _ck(run)["loss_config"]):
+        assert all(k in c for k in PF_LOSS_KEYS)
+        assert c["lambda_pair_fold"] == 10.0 and c["pair_fold_pairs"] == 3 and c["pair_fold_patch_size"] == 5
+
+
+@pytest.mark.parametrize("name", ["single", "v2_full"])
+def test_train_pair_fold_resume_is_exact(fine_export, tmp_path, name):
+    """T9: with the term, --max-steps-this-run 2 then the same command == one uninterrupted run."""
+    args = ["--steps", "4", "--val-every", "0", "--ckpt-every", "100"] + PF_MODELS[name] + PF_ARGS
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total",) + PF_KEYS:
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+
+
+def test_train_cli_pair_fold_startup_errors(fine_export, stage1, tmp_path):
+    """Design 8.1: every rule exits 2 before anything is written; barrier with the hinge default
+    tau warns and runs; at weight 0 the model rules do not apply."""
+    on = ["--lambda-pair-fold", "1"]
+    cases = [
+        (on, "svf_coarse"),                                                    # centered_disp
+        (on + SVF + ["--lambda-smooth-coarse", "1"], "without a residual"),    # --svf-residual 1
+        (on + NORES + ["--svf-steps", "0"], "--svf-steps"),
+        (on + NORES + ["--svf-factor", "1"], "--svf-factor"),
+        (on + NORES + ["--cascade", "frozen", "--stage1-checkpoint", stage1["nores"]], "frozen"),
+        (on + NORES + ["--pair-fold-pairs", "4"], "exceeds --group-size 3"),
+        (on + NORES + ["--pair-fold-patch-size", "31"], "does not fit"),
+        (on + NORES + ["--pair-fold-form", "bogus"], "pair_fold_form"),
+        (on + NORES + ["--pair-fold-form", "barrier", "--pair-fold-delta", "0.05"], "pair_fold_delta"),
+        (["--lambda-pair-fold", "-1"] + NORES, "loss weights must be >= 0"),
+        (["--lambda-pair-fold", "nan"] + NORES, "lambda_pair_fold must be finite"),
+        (on + NORES + ["--pair-fold-pairs", "0"], "pair_fold_pairs"),
+        (on + NORES + ["--pair-fold-patches", "0"], "pair_fold_patches"),
+        (on + NORES + ["--pair-fold-patch-size", "2"], "pair_fold_patch_size"),
+        (on + NORES + ["--pair-fold-chunk", "0"], "pair_fold_chunk"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra
+    run = tmp_path / "barrier"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *NORES, *on, "--pair-fold-form", "barrier",
+                 "--pair-fold-pairs", "3", "--pair-fold-patches", "2", "--pair-fold-patch-size", "5")
+    _ok(res)
+    assert res.stderr.count("--pair-fold-form barrier with the hinge default --pair-fold-tau 0.05") == 1
+    assert "form barrier, tau 0.05, delta 0.02" in res.stderr
+    assert "loss_pair_fold" in _records(run, "train")[0]
+    # Weight 0: no model rule applies (centered_disp with out-of-range pair-fold sizes trains as before).
+    run = tmp_path / "off"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", "--pair-fold-pairs", "4",
+                 "--pair-fold-patch-size", "31")
+    _ok(res)
+    assert "pair-map fold term" not in res.stderr
+    assert not any(k in _records(run, "train")[0] for k in PF_KEYS)
+
+
 def test_train_cli_val_at_start_plain(fine_export, tmp_path):
     """--val-at-start (any model): a step-0 val record without best.pt; ignored on resume."""
     run = tmp_path / "run"
