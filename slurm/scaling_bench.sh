@@ -7,7 +7,7 @@
 #SBATCH --gpus=1
 #SBATCH --cpus-per-task=3
 #SBATCH --mem=128G
-#SBATCH --time=06:00:00
+#SBATCH --time=12:00:00
 #SBATCH --output=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.out
 #SBATCH --error=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg/inr_runs/logs/%x-%j.err
 #
@@ -26,11 +26,20 @@
 #   x3b_fine_rc2_predict x3b best.pt (INR residual), predict path, fine, --recenter 2 (optional; only at X3B_SIZES,
 #                        default 101: its 136 MB / subject of feature grids go to the host above ~N 100 and are
 #                        copied to the GPU for every point chunk, the known slow STORE_DEVICE=cpu decode)
+#   v2_fine_rc2          V2 best.pt (recursive cascade, K 2), export path --fields-only (the streamed exporter,
+#                        fields only: the same timing definition as x2_fine_rc2), fine, --recenter 2
+#   x2_fine_rc2_export   x2 best.pt, full streamed export (predict --stream-export: fwd, inv, moved, moved_seg per
+#                        subject, atlas, atlas_seg) written to EXPORT_DIR on node-local disk, sized and deleted
+#                        after every N (~160 MB / subject compressed, ~220 MB raw: ~110-160 GB at N 708)
+#   v2_fine_rc2_export   as x2_fine_rc2_export with the V2 checkpoint
 #
 # Environment overrides: REPO (frozen copy of this repo, required in practice), SIF, EXPORT (npy_v3),
 # LISTS (subject lists; created with `scaling_bench.py lists` if group_N<n>.txt is missing), SIZES
-# (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_predict"),
-# X2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu), OUT, EXTRA.
+# (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 v2_fine_rc2
+# x2_fine_rc2_export v2_fine_rc2_export"), X2_CKPT, V2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2),
+# EXPORT_REPS (1: reps of the two *_export configurations), EXPORT_DIR (default $TMPDIR/export, removed after every
+# export run), LABEL_SET (train18), WRITE_WORKERS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu),
+# OUT, EXTRA (e.g. "--no-pin-store" for a pageable cpu store).
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
@@ -38,11 +47,15 @@ SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/pt_nv.sif}
 EXPORT=${EXPORT:-$PROJ/data/npy_v3}
 LISTS=${LISTS:-$PROJ/inr_runs/results/scaling_bench/lists}
 SIZES=${SIZES:-"101 202 404 708"}
-CONFIGS=${CONFIGS:-"x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_predict"}
+CONFIGS=${CONFIGS:-"x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 v2_fine_rc2 x2_fine_rc2_export v2_fine_rc2_export"}
 X2_CKPT=${X2_CKPT:-$PROJ/inr_runs/results/x2_svf2_nores/ckpt/best.pt}
+V2_CKPT=${V2_CKPT:-$PROJ/inr_runs/results/v2_k2_full_n32/ckpt/best.pt}
 X3B_CKPT=${X3B_CKPT:-$PROJ/inr_runs/results/x3b_svf2_res_s8/ckpt/best.pt}
 X3B_SIZES=${X3B_SIZES:-101}
 REPS=${REPS:-2}
+EXPORT_REPS=${EXPORT_REPS:-1}
+LABEL_SET=${LABEL_SET:-train18}
+WRITE_WORKERS=${WRITE_WORKERS:-2}
 ENC_CHUNK=${ENC_CHUNK:-8}
 FIELD_CHUNK=${FIELD_CHUNK:-4}
 STORE=${STORE:-auto}
@@ -55,6 +68,7 @@ OUT=${OUT:-$PROJ/inr_runs/results/scaling_bench/ours_$JOB}
 export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
 export PYTHONDONTWRITEBYTECODE=1
 export TMPDIR=/scratch/$JOB
+EXPORT_DIR=${EXPORT_DIR:-$TMPDIR/export}
 mkdir -p "$TMPDIR" "$OUT" "$LISTS"
 echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO")"
 echo "export $EXPORT  lists $LISTS  sizes $SIZES  configs $CONFIGS  reps $REPS  out $OUT  alloc $PYTORCH_CUDA_ALLOC_CONF"
@@ -80,8 +94,18 @@ for cfg in $CONFIGS; do
         x2_2pass_fine_rc2)    CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2 --two-pass) ;;
         x2_fine_rc2_predict)  CK=$X2_CKPT;  A=(--path predict --svf-integration-grid fine --recenter 2) ;;
         x3b_fine_rc2_predict) CK=$X3B_CKPT; A=(--path predict --svf-integration-grid fine --recenter 2 --subject-chunk 16) ;;
+        v2_fine_rc2)          CK=$V2_CKPT;  A=(--path export --fields-only --svf-integration-grid fine --recenter 2) ;;
+        x2_fine_rc2_export)   CK=$X2_CKPT;  A=(--path export --svf-integration-grid fine --recenter 2
+                                               --export-dir "$EXPORT_DIR" --label-set "$LABEL_SET"
+                                               --write-workers "$WRITE_WORKERS") ;;
+        v2_fine_rc2_export)   CK=$V2_CKPT;  A=(--path export --svf-integration-grid fine --recenter 2
+                                               --export-dir "$EXPORT_DIR" --label-set "$LABEL_SET"
+                                               --write-workers "$WRITE_WORKERS") ;;
         *) echo "unknown configuration $cfg"; fails=$((fails + 1)); continue ;;
     esac
+    exp=0
+    R=$REPS
+    case $cfg in *_export) exp=1; R=$EXPORT_REPS ;; esac
     [ -f "$CK" ] || { echo "missing checkpoint $CK for $cfg"; fails=$((fails + 1)); continue; }
     stop=0
     sizes=$SIZES
@@ -93,12 +117,14 @@ for cfg in $CONFIGS; do
             continue
         fi
         echo "################ $cfg N $n  $(date)"
+        [ "$exp" = 1 ] && df -h "$TMPDIR"
         # shellcheck disable=SC2086
         run scripts/scaling_bench.py run --checkpoint "$CK" --export-root "$EXPORT" \
             --subjects-file "$LISTS/group_N$n.txt" --config "$cfg" "${A[@]}" --encoder-chunk "$ENC_CHUNK" \
-            --field-chunk "$FIELD_CHUNK" --store-device "$STORE" --reps "$REPS" $EXTRA --out "$rec.json"
+            --field-chunk "$FIELD_CHUNK" --store-device "$STORE" --reps "$R" $EXTRA --out "$rec.json"
         rc=$?
         echo "$rc" > "$rec.rc"
+        [ "$exp" = 1 ] && rm -rf "$EXPORT_DIR"
         echo "################ $cfg N $n finished rc $rc  $(date)"
         if [ "$rc" != 0 ]; then
             fails=$((fails + 1))

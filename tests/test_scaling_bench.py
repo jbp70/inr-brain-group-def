@@ -17,7 +17,7 @@ from inrgroup import fields as FL
 from inrgroup import stream as ST
 from inrgroup.model import ModelConfig, build_model
 from inrgroup.synthetic import write_npy_export
-from tests.test_export import _small_checkpoint, _small_svf_checkpoint, _small_svf_nores_checkpoint
+from tests.test_export import _cascade_checkpoint, _small_checkpoint, _small_svf_checkpoint, _small_svf_nores_checkpoint
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO, "scripts")
@@ -48,6 +48,7 @@ def export(tmp_path_factory):
     _small_svf_nores_checkpoint(cks["nores"], SHAPE, coarse_mm=1.5)
     _small_svf_checkpoint(cks["res"], SHAPE)
     _small_checkpoint(cks["cd"], SHAPE)
+    cks["v2k2"] = _cascade_checkpoint(str(d / "v2k2.pt"), cks["nores"], "recursive", 2)
     lists = str(d / "lists")
     BC.write_group_lists(root, lists, sizes=(3, 5, 7), seed=1)
     return {"root": root, "ckpt": cks, "lists": lists}
@@ -300,7 +301,9 @@ def test_svf_field_stream_equals_dense_maps_and_invert(grid_mode, device):
 def _opt(device, **kw):
     o = dict(device=torch.device(device), store=torch.device(device), encoder_chunk=2, field_chunk=2,
              point_chunk=4000, subject_chunk=2, inverse_iters=50, inverse_tol=1e-4, recenter=0, two_pass=False,
-             on_fields=None)
+             on_fields=None, pin_store=True, fields_only=False, mode="single", runtime=None, write_workers=2,
+             export_dir=None, keep_export=False, config="t", checkpoint=None, rep=0, case_keys=None,
+             label_paths=None)
     o.update(kw)
     return types.SimpleNamespace(**o)
 
@@ -339,6 +342,151 @@ def test_stream_path_equals_predict_path(two_pass, recenter, grid_mode, device):
     assert ("fwd_fields_final" in ps) == bool(recenter)
     pp = set(out["predict"][2])
     assert {"encode", "dense_maps", "inverse"} <= pp and ("pass1" in pp) == two_pass
+
+
+@pytest.mark.parametrize("two_pass,recenter,grid_mode", [(False, 0, "coarse"), (False, 2, "fine"), (True, 2, "fine")])
+def test_export_fields_only_equals_predict_path(two_pass, recenter, grid_mode, device):
+    """--path export --fields-only gives bench_predict's final fields bit for bit (the streamed
+    exporter calls the same primitives; chunks aligned to the subject chunk)."""
+    model = _model("nores").to(device)
+    model.deformation.set_integration(grid_mode)
+    images = torch.rand((5,) + SHAPE, generator=torch.Generator().manual_seed(4)).numpy()
+    images[:, :2] = 0.0
+    ref, got = {}, {}
+    rp = SB.bench_predict(model, images, _opt(device, recenter=recenter, two_pass=two_pass, on_fields=_collect(ref)),
+                          SB.Phases(device))
+    ph = SB.Phases(device)
+    stages = [model, model] if two_pass else [model]
+    re_ = SB.bench_export(stages, images, _opt(device, recenter=recenter, two_pass=two_pass, fields_only=True,
+                                               mode="two_pass" if two_pass else "single", on_fields=_collect(got)), ph)
+    assert sorted(got) == sorted(ref) == list(range(5))
+    for i in range(5):
+        for k in range(2):
+            assert torch.equal(got[i][k], ref[i][k]), (i, k)
+    assert re_["nonfinite"] == rp["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert ("centrality" in re_) == bool(recenter) and "untimed_s" not in re_
+    if recenter:
+        assert re_["centrality"] == rp["centrality"]
+    names = set(ph.data)
+    assert {"encode_pass1", "final"} <= names and ("encode_pass2" in names) == two_pass
+    assert ("recenter_mean" in names) == bool(recenter) and "write_wait" not in names
+    st = re_["stream"]
+    assert st["passes"] == (2 if two_pass else 1) and st["pinned"] is False and st["field_chunk"] == 2
+    assert st["timing_s"]["final_s"] > 0
+
+
+def test_run_cli_export_cascade_fields_only(export, tmp_path):
+    out = tmp_path / "v2.json"
+    res = _run_cli(export, export["ckpt"]["v2k2"], 5, out, ["--path", "export", "--fields-only", "--svf-integration-grid",
+                                                            "fine", "--recenter", "2", "--reps", "2"])
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    rec = json.load(open(out))
+    assert rec["status"] == "ok" and rec["export_mode"] == "cascade"
+    assert rec["cascade"]["mode"] == "recursive" and rec["cascade"]["passes"] == 2
+    assert all(s["grid"] == "fine" for s in rec["cascade"]["svf_integration"])
+    assert rec["estimate"]["passes"] == 2 and "vote_planes" not in rec["estimate"]["gpu_gb"]
+    for r in rec["reps"]:
+        assert r["nonfinite"] == {"fwd": 0, "inv": 0} and r["total_s"] > 0
+        assert {"encode_pass1", "encode_pass2", "recenter_mean", "recenter_plan", "final"} <= set(r["phases"])
+        assert r["stream"]["passes"] == 2 and r["centrality"]["predicted_after"]["mean_mm"] >= 0
+        assert "export_bytes" not in r
+    assert rec["definition"] == SB.DEFINITION
+
+
+def test_run_cli_full_export(export, tmp_path):
+    exp = tmp_path / "exp"
+    out = tmp_path / "x2.json"
+    res = _run_cli(export, export["ckpt"]["nores"], 3, out, ["--path", "export", "--svf-integration-grid", "fine",
+                                                             "--recenter", "2", "--export-dir", str(exp), "--reps", "1"])
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    rec = json.load(open(out))
+    assert rec["status"] == "ok" and rec["definition"] == SB.EXPORT_DEFINITION and rec["label_set"] == "train18"
+    r = rec["reps"][0]
+    assert r["export_bytes"] > 0 and r["export_files"] == 4 * 3 + 3 and r["kept"] is False
+    assert r["export_mb_per_subject"] == pytest.approx(r["export_bytes"] / 1e6 / 3)
+    assert r["untimed_s"] >= 0 and r["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert {"encode_pass1", "final", "atlas", "write_wait"} <= set(r["phases"])
+    assert r["stream"]["write_workers"] == 2 and r["stream"]["vote_labels"] >= 2
+    assert r["recenter"]["status"] == "ok" and r["inverse_summary"]["residual_mean_mm"] >= 0
+    assert os.path.isdir(str(exp)) and os.listdir(str(exp)) == []
+    assert rec["estimate"]["gpu_gb"]["vote_planes"] > 0 and rec["estimate"]["host_gb"]["writer_queue"] > 0
+    # V2 cascade with --keep-export: the predict layout (4 files per subject, atlas, atlas_seg, predict.json)
+    out2 = tmp_path / "v2.json"
+    res = _run_cli(export, export["ckpt"]["v2k2"], 3, out2, ["--path", "export", "--export-dir", str(exp), "--reps",
+                                                             "1", "--keep-export", "--write-workers", "0"])
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    r = json.load(open(out2))["reps"][0]
+    folder = os.path.join(str(exp), "t_N3_rep0")
+    assert r["kept"] is True and r["export_dir"] == folder
+    files = sorted(os.listdir(folder))
+    keys = BC.read_group_list(os.path.join(export["lists"], "group_N3.txt"))
+    want = sorted([k.replace("/", "_") + s for k in keys for s in ("_fwd.nii.gz", "_inv.nii.gz", "_moved.nii.gz",
+                                                                   "_moved_seg.nii.gz")]
+                  + ["atlas.nii.gz", "atlas_seg.nii.gz", "predict.json"])
+    assert files == want
+    pj = json.load(open(os.path.join(folder, "predict.json")))
+    assert pj["cascade"]["passes"] == 2 and pj["stream"]["write_workers"] == 0 and pj["n"] == 3
+    # a label set the manifest does not list -> bad input
+    res = _run_cli(export, export["ckpt"]["nores"], 3, tmp_path / "bad.json",
+                   ["--path", "export", "--export-dir", str(exp), "--label-set", "nope", "--reps", "1"])
+    assert res.returncode == 2 and "labels_nope.npy" in res.stderr
+
+
+def test_run_cli_cascade_rejections(export, tmp_path):
+    out = tmp_path / "rej.json"
+    for path in ("stream", "predict"):
+        res = _run_cli(export, export["ckpt"]["v2k2"], 3, out, ["--path", path, "--reps", "1"])
+        assert res.returncode == 2 and "use --path export --fields-only" in res.stderr, res.stderr[-2000:]
+        assert json.load(open(out))["status"] == "error"
+    res = _run_cli(export, export["ckpt"]["v2k2"], 3, out, ["--path", "export", "--fields-only", "--two-pass"])
+    assert res.returncode == 2 and "--two-pass" in res.stderr
+    for ck in ("res", "cd"):
+        res = _run_cli(export, export["ckpt"][ck], 3, out, ["--path", "export", "--fields-only", "--reps", "1"])
+        assert res.returncode == 2 and "--path export runs the streamed exporter" in res.stderr
+    res = _run_cli(export, export["ckpt"]["nores"], 3, out, ["--path", "stream", "--fields-only"])
+    assert res.returncode == 2 and "--fields-only needs --path export" in res.stderr
+
+
+def test_estimate_export_numbers():
+    model = build_model(ModelConfig(deformation="svf_coarse", svf_residual=False)).eval()
+    model.deformation.set_integration("fine")
+    vox = 160 * 224 * 192
+    for fo in (False, True):
+        for k in (1, 2):
+            e = {n: SB.estimate(model, n, "export", store="cpu", passes=k, fields_only=fo) for n in (101, 202, 404, 708)}
+            host = [e[n]["host_total_gb"] for n in (101, 202, 404, 708)]
+            slope = (host[3] - host[0]) / (708 - 101)
+            for n, h in zip((202, 404), host[1:3]):
+                assert h == pytest.approx(host[0] + slope * (n - 101), rel=1e-9)
+            per = e[101]["per_subject_mb"]
+            assert slope * 1e3 == pytest.approx(per["image"] + k * per["velocity"] + per["store_streamed_peak"], rel=1e-6)
+            assert len({round(e[n]["gpu_total_gb"], 12) for n in e}) == 1     # GPU independent of N
+            assert e[101]["passes"] == k
+        assert ("vote_planes" in e[101]["gpu_gb"]) != fo
+    full = SB.estimate(model, 708, "export", store="cpu", passes=2)
+    assert full["gpu_gb"]["vote_planes"] == pytest.approx(SB.DEFAULT_N_LABELS * vox * 2 / 1e9)
+    assert full["per_subject_mb"]["velocity"] == pytest.approx(3 * 4 * 80 * 112 * 96 / 1e6)
+    assert SB.estimate(model, 708, "export", two_pass=True)["passes"] == 2
+    cuda = SB.estimate(model, 708, "export", store="cuda", passes=2)
+    assert cuda["gpu_gb"]["velocities"] == pytest.approx(full["host_gb"]["velocities"])
+    assert "velocities" not in cuda["host_gb"] and cuda["gpu_total_gb"] > full["gpu_total_gb"]
+    res = subprocess.run([sys.executable, SCRIPT, "estimate", "--sizes", "101", "708"], cwd=REPO,
+                         capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+    assert res.returncode == 0 and " export " in res.stdout and "export_f" in res.stdout and "K=2" in res.stdout
+
+
+def test_resolve_cases_label_set(export):
+    keys = BC.read_group_list(os.path.join(export["lists"], "group_N3.txt"))
+    plain = BC.resolve_cases(export["root"], keys)
+    assert all(len(c) == 3 for c in plain)
+    for ls in ("train18", "synthfine"):
+        cases = BC.resolve_cases(export["root"], keys, label_set=ls)
+        assert [c[:3] for c in cases] == plain
+        for c in cases:
+            assert c[3].endswith(os.path.join(c[0].split("/")[1], "labels_%s.npy" % ls)) and os.path.isfile(c[3])
+    assert BC.load_images(cases, SHAPE).shape == (3,) + SHAPE      # 4-tuples are accepted
+    with pytest.raises(ValueError, match="labels_nope.npy"):
+        BC.resolve_cases(export["root"], keys, label_set="nope")
 
 
 # ------------------------------------------------------------------ CLI records, OOM, summary

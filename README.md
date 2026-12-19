@@ -244,10 +244,11 @@ labels (`_identity`), per label (mean and counts over all pairs / subjects) and 
 ```bash
 python scripts/scaling_bench.py lists --export-root $EXPORT --out-dir $LISTS [--sizes 101 202 404 708] [--seed 0]
 python scripts/scaling_bench.py run --checkpoint $RUNS/x2_svf2_nores/ckpt/best.pt --export-root $EXPORT \
-    --subjects-file $LISTS/group_N101.txt --config x2_fine_rc2 [--path stream|predict] \
-    [--svf-integration-grid fine] [--recenter 2] [--two-pass] [--reps 2] --out $OUT/ours_x2_fine_rc2_N101.json
+    --subjects-file $LISTS/group_N101.txt --config x2_fine_rc2 [--path stream|predict|export] [--fields-only] \
+    [--svf-integration-grid fine] [--recenter 2] [--two-pass] [--reps 2] [--export-dir DIR] [--keep-export] \
+    [--label-set train18] [--write-workers 2] [--no-pin-store] --out $OUT/ours_x2_fine_rc2_N101.json
 python scripts/scaling_bench.py summarize --dir $OUT      # summary.md / summary.json
-python scripts/scaling_bench.py estimate [--checkpoint CKPT] [--sizes ...]   # memory estimates per N
+python scripts/scaling_bench.py estimate [--checkpoint CKPT] [--sizes ...] [--n-labels 19]   # memory estimates per N
 ```
 
 Nested, deterministic groups of the export's train split (sorted cases, one seeded permutation,
@@ -258,10 +259,27 @@ wall time, torch GPU peaks, host RSS; per process: host peak RSS and the nvidia-
 Out-of-memory is a result (status `oom_gpu` / `oom_host`, exit 3). `--path predict` runs the
 `inrgroup.predict` code; `--path stream` (svf_coarse without a residual) uses `inrgroup/stream.py`,
 which releases encoder activations after use and integrates and drops the fields per subject chunk,
-so nothing of size N x field is kept. `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
+so nothing of size N x field is kept. `--path export` runs the streamed exporter of
+`predict --stream-export` (`inrgroup/stream_export.py`; svf_coarse without a residual, plain,
+`--two-pass` and recursive / frozen cascade checkpoints, which `stream` and `predict` refuse with
+exit 2). With `--fields-only` it times the same definition (final fwd + inv per subject, checked
+and dropped; bit-identical to `--path predict`'s fields). Without it the full export (fwd, inv,
+moved, moved_seg per subject, atlas, atlas_seg, predict.json; labels `labels_<--label-set>.npy`
+read per subject) is written to `<--export-dir>/<config>_N<n>_rep<r>` (default `$TMPDIR`), timed
+until the last file is closed, sized (`export_bytes`, `export_mb_per_subject`) and deleted unless
+`--keep-export`; the record keeps the exporter's `stream` info per rep (pinned store, phase
+timings, writer busy seconds). `--no-pin-store` makes the cpu store of `stream` / `export`
+pageable. `estimate` lists the export path for K 1 / 2 passes (`export` full, `export_f`
+fields only). `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
 times the sibling's model on the same lists, importing its code read only. SLURM:
 `slurm/scaling_bench.sh` (ours), `slurm/scaling_bench_sibling.sh` (sibling);
 `tests/check_sibling_wrapper_tf.py <brain-group-rad>` checks the wrapper in a TF environment.
+`slurm/scaling_bench.sh` configurations: `x2_coarse`, `x2_fine_rc2`, `x2_2pass_fine_rc2` (stream
+path), `v2_fine_rc2` (V2 checkpoint `V2_CKPT`, export `--fields-only`), `x2_fine_rc2_export` and
+`v2_fine_rc2_export` (full exports to `EXPORT_DIR`, default `$TMPDIR/export` on node-local disk,
+removed after every N; ~160 MB per subject compressed, so ~110 GB at N 708; `EXPORT_REPS` 1,
+`LABEL_SET` train18, `WRITE_WORKERS` 2), plus `x2_fine_rc2_predict` / `x3b_fine_rc2_predict` on
+request; time limit 12 h.
 
 ### Export (predict)
 

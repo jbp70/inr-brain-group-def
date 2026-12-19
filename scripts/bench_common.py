@@ -114,9 +114,12 @@ def read_group_list(path):
     return [k for k in keys if k]
 
 
-def resolve_cases(export_root, keys, split=None):
+def resolve_cases(export_root, keys, split=None, label_set=None):
     """[(key, image path, shape string)] of ``keys`` via the manifest (rows of ``split`` if given);
-    ValueError for an unknown or duplicated key."""
+    with ``label_set`` the tuples gain the label path
+    ``<export_root>/<dataset>/<subject_dir>/labels_<label_set>.npy``, which must be listed in the
+    row's ``labels_l1`` (as inrgroup.dataio.case_files). ValueError for an unknown or duplicated
+    key or a missing label set."""
     rows = read_manifest(os.path.join(export_root, MANIFEST_NAME))
     by = {}
     for r in rows:
@@ -133,7 +136,15 @@ def resolve_cases(export_root, keys, split=None):
         image = (r.get("image_l1") or "").strip()
         if not image:
             raise ValueError("case %s has no image_l1" % k)
-        out.append((k, os.path.join(export_root, r["dataset"], r["subject_dir"], image), r.get("shape_l1")))
+        d = os.path.join(export_root, r["dataset"], r["subject_dir"])
+        case = (k, os.path.join(d, image), r.get("shape_l1"))
+        if label_set is not None:
+            want = "labels_%s.npy" % label_set
+            names = [v.strip() for v in (r.get("labels_l1") or "").split(";") if v.strip()]
+            if want not in names:
+                raise ValueError("case %s has no %s (labels_l1 = %r)" % (k, want, r.get("labels_l1")))
+            case = case + (os.path.join(d, want),)
+        out.append(case)
     return out
 
 
@@ -146,7 +157,8 @@ def load_images(cases, shape=None):
         raise ValueError("images are %s, expected %s" % (shp, tuple(shape)))
     del first
     out = np.empty((len(cases),) + shp, np.float32)
-    for i, (key, path, _) in enumerate(cases):
+    for i, case in enumerate(cases):
+        key, path = case[0], case[1]
         a = np.load(path)
         if tuple(a.shape) != shp:
             raise ValueError("image of %s is %s, expected %s" % (key, tuple(a.shape), shp))

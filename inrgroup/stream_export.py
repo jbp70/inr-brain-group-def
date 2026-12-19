@@ -246,7 +246,8 @@ def export_streamed(stages, images, read_labels, subjects, affine, grid, out, op
 
     ``fields_only``: no labels, moved images, atlas, writes or predict.json; ``on_fields(i, fwd,
     inv)`` receives each final (re-centred) pair on the device; returns {nonfinite, centrality
-    (before / predicted_after with --recenter, else None), timing_s}."""
+    (before / predicted_after with --recenter, else None), timing_s, pinned, store_device, passes,
+    gpu_peak_by_phase}."""
     opt = opt or PR.ExportOptions()
     sopt = sopt or StreamOptions()
     grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
@@ -496,7 +497,9 @@ def export_streamed(stages, images, read_labels, subjects, affine, grid, out, op
                 if cuda:
                     torch.cuda.empty_cache()
                 return {"nonfinite": nonfinite, "centrality": centrality,
-                        "timing_s": dict({k + "_s": v for k, v in phase_s.items()}, **sub_t)}
+                        "timing_s": dict({k + "_s": v for k, v in phase_s.items()}, **sub_t),
+                        "pinned": bool(encode_info[0].get("pinned", False)), "store_device": str(store),
+                        "passes": kk, "gpu_peak_by_phase": phase_peak if cuda else None}
             with phase("atlas"):
                 rec_rc = rc_rec
                 if rc is not None:
