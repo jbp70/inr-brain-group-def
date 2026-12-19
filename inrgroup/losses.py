@@ -26,6 +26,10 @@ displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
   `smoothness_grid` of the coarse displacement grid ``reg.coarse_disp`` (forward differences
   divided by the coarse spacing); ``smooth_coarse_fg`` the same over the foreground coarse mask
   (no gradient). ``reg=None`` is the original code path.
+* Pair-map fold term (``lambda_pair_fold``, default 0 = off; pair-fold design 4): the fold form
+  (hinge / barrier, its own ``pair_fold_form`` / ``pair_fold_tau`` / ``pair_fold_delta``) of det J
+  of the subject-space pair maps T_i o T_j^-1 at voxel-aligned lattices of sampled pairs; computed
+  by `inrgroup.pairfold`, not by `compute_losses`. `fold_elementwise` is its unreduced fold form.
 """
 import math
 from dataclasses import asdict, dataclass, fields
@@ -228,6 +232,21 @@ def fold_barrier(det, tau=0.3, delta=0.02):
     return torch.where(det >= tau, zero, torch.where(det >= delta, inner, outer)).mean()
 
 
+def fold_elementwise(det, form, tau, delta):
+    """The fold form per element, without the mean: "hinge" relu(tau - det) (`fold_penalty`),
+    "barrier" the margin log-barrier of `fold_barrier`; ``delta`` is unused for the hinge."""
+    if form == "hinge":
+        return F.relu(float(tau) - det)
+    if form == "barrier":
+        tau, delta = float(tau), float(delta)
+        zc = det.clamp(min=delta)
+        zero = torch.zeros_like(det)
+        inner = torch.log(tau / zc)
+        outer = math.log(tau / delta) + (delta - det) / delta
+        return torch.where(det >= tau, zero, torch.where(det >= delta, inner, outer))
+    raise ValueError("fold form must be one of {}, got {!r}".format(FOLD_FORMS, form))
+
+
 # ------------------------------------------------------------------ total
 @dataclass
 class LossConfig:
@@ -245,10 +264,19 @@ class LossConfig:
     fold_form: str = "hinge"           # "hinge" | "barrier" (design 5.3)
     fold_delta: float = 0.02           # barrier: linear below delta (0 < delta < fold_tau)
     lambda_smooth_coarse: float = 0.0  # smoothness of the coarse displacement grid (svf_coarse, design 5.4)
+    # pair-map fold term (inrgroup.pairfold, pair-fold design 4.1); weight 0 = off
+    lambda_pair_fold: float = 0.0
+    pair_fold_form: str = "hinge"      # "hinge" | "barrier"
+    pair_fold_tau: float = 0.05
+    pair_fold_delta: float = 0.02      # barrier: linear below delta (0 < delta < pair_fold_tau)
+    pair_fold_pairs: int = 16          # sampled pairs (i, j) per step
+    pair_fold_patches: int = 16        # voxel-aligned patches per pair
+    pair_fold_patch_size: int = 9      # k (>= 3: the det needs interior points)
+    pair_fold_chunk: int = 4           # pairs per checkpointed chunk (memory knob)
 
     def __post_init__(self):
         weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
-                   self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse]
+                   self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse, self.lambda_pair_fold]
         if any(float(v) < 0 for v in weights):
             raise ValueError("loss weights must be >= 0")
         if not any(float(v) > 0 for v in weights[:4]):
@@ -263,6 +291,28 @@ class LossConfig:
             if not 0 < float(self.fold_delta) < float(self.fold_tau):
                 raise ValueError("the barrier fold penalty needs 0 < fold_delta < fold_tau, got {} / {}".format(
                     self.fold_delta, self.fold_tau))
+        self._check_pair_fold()
+
+    def _check_pair_fold(self):
+        if not math.isfinite(float(self.lambda_pair_fold)):
+            raise ValueError("lambda_pair_fold must be finite, got {}".format(self.lambda_pair_fold))
+        if self.pair_fold_form not in FOLD_FORMS:
+            raise ValueError("pair_fold_form must be one of {}, got {!r}".format(FOLD_FORMS, self.pair_fold_form))
+        if not math.isfinite(float(self.pair_fold_tau)):
+            raise ValueError("pair_fold_tau must be finite, got {}".format(self.pair_fold_tau))
+        if self.pair_fold_form == "barrier":
+            if not float(self.pair_fold_tau) > 0:
+                raise ValueError("the barrier pair fold penalty needs pair_fold_tau > 0, got {}".format(
+                    self.pair_fold_tau))
+            if not 0 < float(self.pair_fold_delta) < float(self.pair_fold_tau):
+                raise ValueError("the barrier pair fold penalty needs 0 < pair_fold_delta < pair_fold_tau, got "
+                                 "{} / {}".format(self.pair_fold_delta, self.pair_fold_tau))
+        for name, low in (("pair_fold_pairs", 1), ("pair_fold_patches", 1), ("pair_fold_patch_size", 3),
+                          ("pair_fold_chunk", 1)):
+            v = getattr(self, name)
+            ok = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and int(v) == v
+            if not ok or int(v) < low:
+                raise ValueError("{} must be an int >= {}, got {!r}".format(name, low, v))
 
     def to_dict(self):
         return asdict(self)

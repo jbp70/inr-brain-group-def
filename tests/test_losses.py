@@ -7,9 +7,9 @@ from scipy import ndimage
 
 from inrgroup.coords import Grid
 from inrgroup.deformation import DeformationParts
-from inrgroup.losses import (LossConfig, compute_losses, fold_barrier, fold_penalty, jacobian_det_patches, pair_dice,
-                             pair_index, pair_lncc, patch_lncc, smoothness_grid, smoothness_patches, soft_dice_points,
-                             template_dice_loo, template_lncc_loo)
+from inrgroup.losses import (LossConfig, compute_losses, fold_barrier, fold_elementwise, fold_penalty,
+                             jacobian_det_patches, pair_dice, pair_index, pair_lncc, patch_lncc, smoothness_grid,
+                             smoothness_patches, soft_dice_points, template_dice_loo, template_lncc_loo)
 from inrgroup.sampling import PatchSampler
 
 GRID = Grid((16, 18, 14), 1.0)
@@ -506,3 +506,64 @@ def test_compute_losses_residual_regularisers(device):
     assert out["fold_frac"].item() == 1.0 and out["neardet_frac_full"].item() == 1.0
     sim = sum(out[key] for key in ("loss_dice_tmpl", "loss_dice_pair", "loss_ncc_tmpl", "loss_ncc_pair"))
     assert torch.allclose(out["total"], sim)
+
+
+# ------------------------------------------------------------------ pair-map fold term config (pair-fold design 4.1)
+PAIR_FOLD_DEFAULTS = dict(lambda_pair_fold=0.0, pair_fold_form="hinge", pair_fold_tau=0.05, pair_fold_delta=0.02,
+                          pair_fold_pairs=16, pair_fold_patches=16, pair_fold_patch_size=9, pair_fold_chunk=4)
+
+
+def test_pair_fold_config_defaults_and_round_trip():
+    cfg = LossConfig()
+    for key, value in PAIR_FOLD_DEFAULTS.items():
+        assert getattr(cfg, key) == value, key
+    names = list(cfg.to_dict())
+    assert names[names.index("lambda_smooth_coarse") + 1:] == list(PAIR_FOLD_DEFAULTS)
+    cfg = LossConfig(lambda_pair_fold=10.0, pair_fold_form="barrier", pair_fold_tau=0.3, pair_fold_delta=0.05,
+                     pair_fold_pairs=3, pair_fold_patches=8, pair_fold_patch_size=5, pair_fold_chunk=1)
+    assert LossConfig.from_dict(cfg.to_dict()) == cfg
+    old = LossConfig().to_dict()                              # a loss_config of a pre-pair-fold checkpoint
+    for key in PAIR_FOLD_DEFAULTS:
+        del old[key]
+    assert LossConfig.from_dict(old) == LossConfig()
+
+
+@pytest.mark.parametrize("bad, match", [
+    (dict(lambda_pair_fold=-1.0), "loss weights"), (dict(lambda_pair_fold=float("nan")), "lambda_pair_fold"),
+    (dict(lambda_pair_fold=float("inf")), "lambda_pair_fold"), (dict(pair_fold_form="bogus"), "pair_fold_form"),
+    (dict(pair_fold_tau=float("nan")), "pair_fold_tau"),
+    (dict(pair_fold_form="barrier", pair_fold_tau=0.3, pair_fold_delta=0.3), "pair_fold_delta"),
+    (dict(pair_fold_form="barrier", pair_fold_tau=0.3, pair_fold_delta=0.5), "pair_fold_delta"),
+    (dict(pair_fold_form="barrier", pair_fold_tau=0.3, pair_fold_delta=0.0), "pair_fold_delta"),
+    (dict(pair_fold_form="barrier", pair_fold_tau=0.0, pair_fold_delta=-0.1), "pair_fold_tau"),
+    (dict(pair_fold_pairs=0), "pair_fold_pairs"), (dict(pair_fold_patches=0), "pair_fold_patches"),
+    (dict(pair_fold_patch_size=2), "pair_fold_patch_size"), (dict(pair_fold_chunk=0), "pair_fold_chunk"),
+    (dict(pair_fold_pairs=True), "pair_fold_pairs"), (dict(pair_fold_patches=2.5), "pair_fold_patches"),
+    (dict(pair_fold_chunk="4"), "pair_fold_chunk")])
+def test_pair_fold_config_rejections(bad, match):
+    with pytest.raises(ValueError, match=match):
+        LossConfig(**bad)
+
+
+def test_pair_fold_config_accepts():
+    LossConfig(pair_fold_tau=0.0, pair_fold_delta=0.5)        # hinge ignores pair_fold_delta
+    LossConfig(pair_fold_tau=-1.0, pair_fold_delta=-3.0)
+    LossConfig(pair_fold_form="barrier", pair_fold_tau=0.3, pair_fold_delta=0.02, pair_fold_patch_size=3)
+    LossConfig(lambda_pair_fold=1e6, pair_fold_pairs=1, pair_fold_patches=1, pair_fold_chunk=1)
+
+
+def test_fold_elementwise_equals_fold_forms(device):
+    det = torch.tensor([-2.0, -0.3, 0.0, 0.005, 0.02, 0.03, 0.05, 0.1, 0.29, 0.3, 0.31, 1.0, 2.5],
+                       dtype=torch.float64, device=device)
+    det = torch.cat([det, torch.linspace(-1.0, 1.5, 101, dtype=torch.float64, device=device)])
+    for dt in (torch.float64, torch.float32):
+        z = det.to(dt)
+        for tau in (0.05, 0.3, 1.0):
+            assert torch.equal(fold_elementwise(z, "hinge", tau, 0.02).mean(), fold_penalty(z, tau))
+        e = fold_elementwise(z, "barrier", 0.3, 0.02)
+        assert e.shape == z.shape
+        assert torch.equal(e.mean(), fold_barrier(z, 0.3, 0.02))
+        assert bool(((z < 0.02) & (e > 0)).any()) and bool(((z >= 0.02) & (z < 0.3) & (e > 0)).any())
+        assert bool((e[z >= 0.3] == 0).all())
+    with pytest.raises(ValueError, match="fold form"):
+        fold_elementwise(det, "bogus", 0.3, 0.02)

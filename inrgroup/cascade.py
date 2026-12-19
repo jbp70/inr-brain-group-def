@@ -400,14 +400,21 @@ class CascadeRuntime:
         return [self.model] * self.passes
 
     # -------------------------------------------------------------- training
-    def train_forward(self, images, x, amp):
+    def train_forward(self, images, x, amp, with_fields=False):
         """Composed maps of the training step at the shared points x [K, 3]: returns (phi
         [N, K, 3], parts `DeformationParts` (maps phi, the last stage's reg_disp / coarse_disp /
         coarse_spacing), extra_losses {name: tensor}, stats {name: float}). ``images``: the
-        (flipped) group [N, 1, X, Y, Z] on the device."""
+        (flipped) group [N, 1, X, Y, Z] on the device.
+
+        ``with_fields`` (recursive only; CascadeError for "frozen"): also return the per-pass
+        `pairfold.PassFields` records (pass 1 first) as a fifth element, for the pair-map fold
+        term; ValueError with non-default `set_integration` settings."""
         if self.mode == "frozen":
+            if with_fields:
+                raise CascadeError("with_fields needs --cascade recursive (the pair-map fold term does not support "
+                                   "frozen cascades)")
             return self._train_frozen(images, x, amp)
-        return self._train_recursive(images, x, amp)
+        return self._train_recursive(images, x, amp, keep_fields=with_fields)
 
     def _train_frozen(self, images, x, amp):
         model = self.model
@@ -420,9 +427,14 @@ class CascadeRuntime:
                  "pass2_disp_mm": _mean_norm(p2.coarse_disp, 1)}
         return phi, parts, {}, stats
 
-    def _train_recursive(self, images, x, amp):
+    def _train_recursive(self, images, x, amp, keep_fields=False):
         model = self.model
         dfm = model.deformation
+        if keep_fields:
+            from . import pairfold as PF        # lazy: pairfold must not depend on cascade
+            if not dfm._default_integration():
+                raise ValueError(PF._INTEGRATION_MSG)
+            records = []
         grid = model.grid
         f = dfm._int_factor()
         k_last = self.passes
@@ -436,6 +448,9 @@ class CascadeRuntime:
                 feats = model.encode(inp, amp=amp)
                 u = dfm.coarse(feats, images.device)
                 us.append(u)
+                if keep_fields:
+                    records.append(PF.PassFields(feats.velocity, dfm._vbar(feats), u, dfm.factor,
+                                                 tuple(dfm.coarse_spacing), dfm.steps, dfm))
                 if k < k_last:
                     if track and self.lambda_smooth_coarse > 0:
                         extra["loss_smooth_coarse_pass%d" % k] = compat.checkpoint(LS.smoothness_grid, u,
@@ -447,6 +462,8 @@ class CascadeRuntime:
         phi = chain_points(us, f, x, grid)
         parts = DeformationParts(phi, None, us[-1], dfm._int_spacing())
         stats["prewarp_nonfinite"] = nonfinite
+        if keep_fields:
+            return phi, parts, extra, stats, records
         return phi, parts, extra, stats
 
     # -------------------------------------------------------------- dense (validation, tools)
