@@ -82,26 +82,35 @@ def test_predict_mindboggle_env_overrides(tmp_path):
     (tmp_path / "bgr" / "evaluation").mkdir(parents=True)
     (tmp_path / "bgr" / "evaluation" / "evaluate.py").write_text("")
     skip = {"RECENTER", "SVF_INTEGRATION", "SVF_INTEGRATION_STEPS", "SVF_VELOCITY_SCALE", "TWO_PASS", "EXTRA",
-            "SLURM_JOB_ID", "OUT", "REPO"}
+            "SLURM_JOB_ID", "OUT", "REPO", "STREAM_EXPORT", "FIELD_CHUNK", "WRITE_WORKERS", "COMPARE_TO"}
     base = {k: v for k, v in os.environ.items() if k not in skip}
     base.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), CKPT=str(tmp_path / "ck.pt"),
                 BGR_REPO=str(tmp_path / "bgr"), OUT=str(tmp_path / "out"), REPO=REPO, NAME="t")
     flags = ["--recenter 2", "--svf-integration-grid fine", "--svf-integration-steps 8", "--svf-velocity-scale 1.3",
              "--two-pass"]
-    lines = []
+    lines, all_calls = [], []
     for k, extra in enumerate(({}, {"RECENTER": "2", "SVF_INTEGRATION": "fine", "SVF_INTEGRATION_STEPS": "8",
-                                    "SVF_VELOCITY_SCALE": "1.3", "TWO_PASS": "1"})):
+                                    "SVF_VELOCITY_SCALE": "1.3", "TWO_PASS": "1"},
+                               {"STREAM_EXPORT": "1", "FIELD_CHUNK": "2", "WRITE_WORKERS": "3"},
+                               {"COMPARE_TO": str(tmp_path / "ref")})):
         log = tmp_path / ("calls%d.log" % k)
         env = dict(base, LOG=str(log), **extra)
         res = subprocess.run(["bash", os.path.join(REPO, "slurm", "predict_mindboggle.sh")], env=env,
                              capture_output=True, text=True, timeout=120)
         assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
         calls = log.read_text().splitlines()
-        assert len(calls) == 3 and "inrgroup.predict" in calls[0], calls
+        assert len(calls) == (4 if "COMPARE_TO" in extra else 3) and "inrgroup.predict" in calls[0], calls
         lines.append(calls[0])
-    assert not any(f.split()[0] in lines[0] for f in flags)
+        all_calls.append(calls)
+    assert not any(f.split()[0] in lines[0] for f in flags + ["--stream-export", "--field-chunk", "--write-workers"])
     assert all(f in lines[1] for f in flags)
     assert lines[1].replace(" " + " ".join(flags), "") == lines[0]
+    assert lines[2] == lines[0] + " --stream-export --field-chunk 2 --write-workers 3"
+    assert lines[3] == lines[0]
+    cmp_call = all_calls[3][1]
+    assert "scripts/compare_exports.py %s %s --out %s" % (tmp_path / "ref", tmp_path / "out",
+                                                         tmp_path / "out" / "compare.json") in cmp_call
+    assert "check-convention" in all_calls[3][2]
 
 
 _PROBE_SVF = "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4"

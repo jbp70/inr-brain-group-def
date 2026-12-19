@@ -41,6 +41,15 @@
 # images in host RAM (about +15-20 GB at N 101, within --mem=96G) with the GPU peak of a single
 # pass; it doubles the encode / decode / inverse compute (a few minutes at N 101), while the NIfTI
 # writes, which dominate the run time, happen once.
+# STREAM_EXPORT (1 = --stream-export: bounded-memory export, svf_coarse without a residual, plain /
+# TWO_PASS / cascades; same files and statistics as the default export at the same settings; also
+# sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True unless set), FIELD_CHUNK (--field-chunk C,
+# subjects per streamed chunk; empty = 4) and WRITE_WORKERS (--write-workers W, background NIfTI
+# writer threads; empty = 2) add their flags only when set. Streamed memory: the GPU peak does not
+# depend on N with STORE_DEVICE=cpu; host RAM ~ N x (27.5 MB image + 10.3 MB velocity per pass +
+# 73 MB transient encoder store during an encode). COMPARE_TO (an earlier export folder) runs
+# scripts/compare_exports.py "$COMPARE_TO" "$OUT" after the predict (non-blocking; record in
+# $OUT/compare.json; exact equality needs the same GPU model and chunk settings).
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
@@ -62,6 +71,10 @@ SVF_INTEGRATION=${SVF_INTEGRATION:-}
 SVF_INTEGRATION_STEPS=${SVF_INTEGRATION_STEPS:-}
 SVF_VELOCITY_SCALE=${SVF_VELOCITY_SCALE:-}
 TWO_PASS=${TWO_PASS:-0}
+STREAM_EXPORT=${STREAM_EXPORT:-0}
+FIELD_CHUNK=${FIELD_CHUNK:-}
+WRITE_WORKERS=${WRITE_WORKERS:-}
+COMPARE_TO=${COMPARE_TO:-}
 EXTRA=${EXTRA:-}
 JOB=${SLURM_JOB_ID:-manual}
 export PYTHONDONTWRITEBYTECODE=1 BGR_REPO
@@ -70,7 +83,7 @@ export TMPDIR=/scratch/$JOB
 [ -f "$BGR_REPO/evaluation/evaluate.py" ] || { echo "missing $BGR_REPO/evaluation/evaluate.py"; exit 2; }
 mkdir -p "$TMPDIR" "$OUT"
 echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1)  evaluator $(git -C "$BGR_REPO" log --oneline -1)"
-echo "checkpoint $CKPT  name $NAME  out $OUT  recenter ${RECENTER:-off}  svf integration ${SVF_INTEGRATION:-default} steps ${SVF_INTEGRATION_STEPS:-default}  velocity scale ${SVF_VELOCITY_SCALE:-1}  two-pass $TWO_PASS"
+echo "checkpoint $CKPT  name $NAME  out $OUT  recenter ${RECENTER:-off}  svf integration ${SVF_INTEGRATION:-default} steps ${SVF_INTEGRATION_STEPS:-default}  velocity scale ${SVF_VELOCITY_SCALE:-1}  two-pass $TWO_PASS  stream-export $STREAM_EXPORT"
 nvidia-smi --query-gpu=name,memory.total --format=csv,noheader
 run() {
     singularity exec --nv -B /autofs -B /scratch "$SIF" bash -c 'cd "$1" && shift && python "$@"' \
@@ -93,9 +106,21 @@ ARGS=(-m inrgroup.predict --checkpoint "$CKPT" --processed-dir "$PROCESSED" ${SE
 [ -n "$SVF_INTEGRATION_STEPS" ] && ARGS+=(--svf-integration-steps "$SVF_INTEGRATION_STEPS")
 [ -n "$SVF_VELOCITY_SCALE" ] && ARGS+=(--svf-velocity-scale "$SVF_VELOCITY_SCALE")
 [ "$TWO_PASS" = "1" ] && ARGS+=(--two-pass)
+if [ "$STREAM_EXPORT" = "1" ]; then
+    ARGS+=(--stream-export)
+    export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}
+fi
+[ -n "$FIELD_CHUNK" ] && ARGS+=(--field-chunk "$FIELD_CHUNK")
+[ -n "$WRITE_WORKERS" ] && ARGS+=(--write-workers "$WRITE_WORKERS")
 # shellcheck disable=SC2206
 ARGS+=($EXTRA)
 run "${ARGS[@]}" || exit $?
+if [ -n "$COMPARE_TO" ]; then
+    echo "=== 1b compare with $COMPARE_TO (non-blocking) ==="
+    CMP_RC=0
+    run scripts/compare_exports.py "$COMPARE_TO" "$OUT" --out "$OUT/compare.json" || CMP_RC=$?
+    echo "compare_exports rc $CMP_RC (0 identical, 1 different, 2 bad input; see $OUT/compare.json)"
+fi
 FWD="$OUT/{subject_dir}_fwd.nii.gz"
 INV="$OUT/{subject_dir}_inv.nii.gz"
 MOVED="$OUT/{subject_dir}_moved.nii.gz"

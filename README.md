@@ -271,7 +271,8 @@ python -m inrgroup.predict --checkpoint $RUNS/v0_fourier_n16/ckpt/best.pt \
     [--subjects-file F] [--encoder-chunk 8] [--store-device cuda|cpu] [--point-chunk 131072] \
     [--subject-chunk 32] [--inverse-iters 50] [--inverse-tol 1e-4] [--device cuda] [--overwrite] \
     [--recenter 0] [--svf-integration-grid coarse|fine] [--svf-integration-steps T] \
-    [--svf-velocity-scale 1.0] [--two-pass]
+    [--svf-velocity-scale 1.0] [--two-pass] [--stream-export] [--field-chunk 4] [--write-workers 2] \
+    [--no-pin-store]
 ```
 
 All subjects are registered as one group. Their images must share shape and affine, the shape
@@ -326,6 +327,27 @@ of passes 1..K-1). Plain checkpoints write no `cascade` key. For K >= 3, predict
 forward incrementally (one composed pair kept on the host), while training and validation compose
 point-exactly through the per-pass fields; K = 2 is the same in all three.
 `scripts/diagnose_folds.py` exits 2 for cascade checkpoints.
+
+`--stream-export` (opt-in; without it the export is unchanged) writes the same files and the same
+predict.json statistics with memory bounded for large groups (`inrgroup/stream_export.py`). It
+supports `svf_coarse` without a residual and with >= 1 integration step: plain checkpoints,
+`--two-pass`, recursive cascades and frozen cascades whose two stages both qualify, with
+`--recenter`, `--svf-integration-grid fine` and `--svf-velocity-scale`. At the same device, store
+device and `--encoder-chunk` / `--point-chunk` / `--subject-chunk` the outputs are bit-identical
+to the default export (`scripts/compare_exports.py A B [--atol 0]` checks two folders). Only the
+velocities of every pass and their group mean are kept per subject; the dense fields are
+recomputed per chunk of `--field-chunk` subjects (once per later-pass encode, once for the
+re-centring mean, once for the final pass), the moved images that feed a later pass are generated
+per encoder chunk, labels are read per subject, the atlas is a float64 running sum and atlas_seg
+comes from per-label count planes on the device. With `--store-device cpu` the GPU peak does not
+depend on N (the encoder store is then pinned host memory unless `--no-pin-store`; under WSL
+pinned memory is capped at about 1 GB per process, so use `--no-pin-store` there); host RAM grows
+by about 27.5 MB (image) + 10.3 MB per pass (velocity) per subject at 1 mm, plus the encoder store
+(~73 MB per subject) while an encode runs. `--write-workers W` writes the NIfTI files on W
+background threads (0 = synchronous; at most 2 W subjects queued). Residual and `centered_disp`
+models, residual stages, `--svf-integration-steps 0` and `--encoder-chunk 0` exit 2 before
+anything is written. predict.json then also holds `stream` (settings, whether the store was
+pinned, sweeps, vote planes, per-phase seconds and GPU peaks, writer seconds, host peak RSS).
 
 Output layout (the MultiMorph layout of the sibling evaluator):
 
