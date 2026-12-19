@@ -112,6 +112,8 @@ def _model(kind, shape=SHAPE, seed=0, vel_scale=0.2):
     kw = dict(grid_shape=shape, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8, hidden=16, layers=2)
     if kind == "nores":
         kw.update(deformation="svf_coarse", svf_residual=False)
+    elif kind == "nores_f1":
+        kw.update(deformation="svf_coarse", svf_residual=False, svf_factor=1)
     elif kind == "res":
         kw.update(deformation="svf_coarse", svf_residual=True)
     elif kind == "cd4":
@@ -125,7 +127,7 @@ def _model(kind, shape=SHAPE, seed=0, vel_scale=0.2):
     return model
 
 
-@pytest.mark.parametrize("kind", ["nores", "res", "cd", "cd4"])
+@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res", "cd", "cd4"])
 def test_encode_streamed_bit_identical(kind, device):
     model = _model(kind).to(device)
     x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(2))
@@ -143,6 +145,102 @@ def test_encode_streamed_bit_identical(kind, device):
         ST.encode_streamed(model, x[:, :, :-1], 2)
     with pytest.raises(ValueError):
         ST.encode_streamed(model, x, 0)
+
+
+def _assert_feats_equal(got, ref):
+    assert len(got.grids) == len(ref.grids) and got.factors == ref.factors
+    for a, b in zip(got.grids + got.means, ref.grids + ref.means):
+        assert a.device == b.device and torch.equal(a, b)
+    assert got.velocity_factor == ref.velocity_factor
+    assert got.velocity.device == ref.velocity.device and torch.equal(got.velocity, ref.velocity)
+
+
+@pytest.mark.parametrize("kind", ["nores", "nores_f1"])
+def test_encode_streamed_pinned_and_provider_cuda(kind):
+    """cpu store from cuda: pinned non-blocking and pageable copies, tensor input and an image
+    provider, all bit-identical to model.encode; a cuda store is never pinned."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    dev = torch.device("cuda")
+    model = _model(kind).to(dev)
+    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(7))
+    for c in (2, 3):
+        with torch.no_grad():
+            ref = model.encode(x, chunk=c, store_device="cpu")
+        for pin in (True, False):
+            for src in ("tensor", "provider"):
+                info = {}
+                if src == "tensor":
+                    got = ST.encode_streamed(model, x, c, "cpu", pin_memory=pin, info=info)
+                else:
+                    got = ST.encode_streamed(model, lambda i0, i1: x[i0:i1], c, "cpu", n=5, pin_memory=pin,
+                                             info=info)
+                assert info == {"pinned": pin, "chunks": -(-5 // c)}, (c, pin, src)
+                _assert_feats_equal(got, ref)
+        info = {}
+        got = ST.encode_streamed(model, x, c, "cpu", info=info)    # default: pinned
+        assert info["pinned"] is True
+        _assert_feats_equal(got, ref)
+    info = {}
+    with torch.no_grad():
+        ref = model.encode(x, chunk=2, store_device=dev)
+    got = ST.encode_streamed(model, lambda i0, i1: x[i0:i1].to(dev), 2, dev, n=5, pin_memory=True, info=info)
+    assert info["pinned"] is False
+    _assert_feats_equal(got, ref)
+
+
+def test_encode_streamed_provider_cpu():
+    model = _model("nores")
+    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(8))
+    ref = ST.encode_streamed(model, x, 2)
+    calls = []
+
+    def provider(i0, i1):
+        calls.append((i0, i1))
+        return x[i0:i1]
+
+    info = {}
+    got = ST.encode_streamed(model, provider, 2, n=5, info=info)
+    _assert_feats_equal(got, ref)
+    assert info == {"pinned": False, "chunks": 3} and calls == [(0, 2), (2, 4), (4, 5)]
+    with pytest.raises(ValueError, match="required"):
+        ST.encode_streamed(model, provider, 2)
+    with pytest.raises(ValueError, match="provider returned"):
+        ST.encode_streamed(model, lambda i0, i1: x[i0:i1, :, :-1], 2, n=5)
+    with pytest.raises(ValueError, match="provider returned"):
+        ST.encode_streamed(model, lambda i0, i1: x[:1], 2, n=5)
+    with pytest.raises(ValueError, match="provider returned"):
+        ST.encode_streamed(model, lambda i0, i1: x[i0:i1].numpy(), 2, n=5)
+    with pytest.raises(ValueError, match="does not match"):
+        ST.encode_streamed(model, x, 2, n=4)
+
+
+@pytest.mark.parametrize("grid_mode", ["coarse", "fine"])
+@pytest.mark.parametrize("scale", [1.0, 1.3])
+def test_subset_features_equals_full_group(grid_mode, scale, device):
+    model = _model("nores").to(device)
+    d = model.deformation
+    d.set_integration(grid_mode, velocity_scale=scale)
+    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(9))
+    feats = ST.encode_streamed(model, x, 2)
+    m = types.SimpleNamespace(deformation=d)
+    kw = dict(point_chunk=4000, subject_chunk=2, device=device, out_device=device, with_parts=True)
+    full = FL.dense_maps(m, feats, model.grid, **kw)[0]
+    assert float(full.abs().max()) > 0.5
+    for i0, i1 in ((0, 2), (2, 5)):
+        sub = ST.subset_features(d, feats, i0, i1)
+        assert sub.n_subjects == i1 - i0
+        got = FL.dense_maps(m, sub, model.grid, **kw)[0]
+        assert torch.equal(got, full[i0:i1]), (i0, i1)
+        for j in range(i1 - i0):
+            e1, s1 = d.invert(sub, j, got[j], None, model.grid)
+            e2, s2 = d.invert(feats, i0 + j, full[i0 + j], None, model.grid)
+            assert torch.equal(e1, e2) and s1 == s2, (i0, j)
+    with pytest.raises(ValueError, match="out of range"):
+        ST.subset_features(d, feats, 3, 6)
+    res = _model("res").to(device)
+    with pytest.raises(ValueError, match="without a residual"):
+        ST.subset_features(res.deformation, ST.encode_streamed(res, x, 2), 0, 2)
 
 
 def test_encode_streamed_store_per_subject_cuda():
