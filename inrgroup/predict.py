@@ -35,6 +35,11 @@ composed fields and the svf integration flags apply to every stage; --two-pass,
 --svf-velocity-scale != 1 and --svf-integration-steps 0 exit 2, as does a missing or corrupt
 embedded frozen stage. predict.json then also holds ``cascade`` (absent for plain checkpoints).
 
+--stream-export (svf_coarse without a residual: plain, --two-pass, cascades) runs
+`inrgroup.stream_export.export_streamed` instead of steps 2-5: the same files and statistics at
+the same settings, with memory bounded per subject chunk (--field-chunk) and background NIfTI
+writes (--write-workers); predict.json then also holds ``stream``.
+
 Fields are [X, Y, Z, 3] float32 displacements in mm, convention
 '--components xyz --signs +++ --units mm' of the sibling evaluator (python -m evaluation).
 """
@@ -613,6 +618,14 @@ def build_parser():
     a("--two-pass", action="store_true",
       help="register the group, rerun the model on the pass-1 moved images and compose: fwd = T1 o T2, "
            "inv = T2^-1 o T1^-1 (re-centring, if any, on the composed fields)")
+    a("--stream-export", action="store_true",
+      help="bounded-memory export (inrgroup/stream_export.py) for svf_coarse without a residual: plain, --two-pass "
+           "and cascades; the same files and statistics as the default export at the same settings")
+    a("--field-chunk", type=int, default=4, help="subjects per streamed chunk (--stream-export only)")
+    a("--write-workers", type=int, default=2,
+      help="background NIfTI writer threads, 0 = synchronous writes (--stream-export only)")
+    a("--no-pin-store", action="store_true",
+      help="--stream-export with --store-device cpu: pageable instead of pinned host store")
     return p
 
 
@@ -677,11 +690,60 @@ def _cascade_record(runtime, stages, fp):
             "pass_records": [fp.record] + list(fp.passes)}
 
 
+def _run_streamed(args, cfg, model, runtime, stages, step, device, store, out, timing, t):
+    """The --stream-export branch of `run` (after the checkpoint, cascade and integration
+    handling): rejections exit 2 before anything is written; same ``meta`` as the default path."""
+    from . import stream_export as SE
+    mode = "cascade" if stages is not None else ("two_pass" if args.two_pass else "single")
+    st_list = list(stages) if stages is not None else ([model, model] if args.two_pass else [model])
+    msg = SE.streamable_message(st_list)
+    if msg is None and args.encoder_chunk < 1:
+        msg = "--stream-export needs --encoder-chunk >= 1, got %d" % args.encoder_chunk
+    if msg:
+        print("error: " + msg, file=sys.stderr)
+        return EXIT_BAD_INPUT
+    try:
+        subjects = find_subjects(args.processed_dir, args.label_name, args.subjects_file)
+        images, affine = load_images_checked(subjects, cfg.grid_shape, cfg.spacing)
+    except (GridError, ValueError, FileNotFoundError) as e:
+        print("error: %s" % e, file=sys.stderr)
+        return EXIT_BAD_INPUT
+    lo, hi = float(images.min()), float(images.max())
+    if lo < 0.0 or hi > 1.5:
+        log.warning("image intensities in [%.3f, %.3f], outside [0, 1.5] (training used [0, 1])", lo, hi)
+    timing["load_s"] = time.time() - t
+    log.info("%d subjects on %s, checkpoint step %s, device %s (streamed export, %s)", len(subjects), cfg.grid_shape,
+             step, device, mode)
+    opt = ExportOptions(point_chunk=args.point_chunk, subject_chunk=args.subject_chunk,
+                        inverse_iters=args.inverse_iters, inverse_tol=args.inverse_tol, device=str(device),
+                        recenter=args.recenter)
+    meta = {"checkpoint": os.path.abspath(args.checkpoint), "checkpoint_step": step,
+            "model_config": cfg.to_dict(), "processed_dir": os.path.abspath(args.processed_dir),
+            "label_name": args.label_name, "subjects_file": args.subjects_file, "encoder_chunk": args.encoder_chunk,
+            "store_device": str(store), "gpu_peak_encode": None, "timing_s": timing}
+    sopt = SE.StreamOptions(field_chunk=args.field_chunk, write_workers=args.write_workers,
+                            pin_store=not args.no_pin_store)
+    shape = images.shape[1:]
+    try:
+        rec = SE.export_streamed(st_list, images, lambda i: read_labels(subjects[i], shape, affine), subjects, affine,
+                                 model.grid, out, opt, sopt, meta, args.encoder_chunk, store, mode, runtime=runtime)
+    except GridError as e:
+        print("error: %s" % e, file=sys.stderr)
+        return EXIT_BAD_INPUT
+    log.info("wrote %s (%d subjects, streamed); inverse residual mean %.4f mm, max %.4f mm", out, rec["n"],
+             rec["inverse"]["summary"]["residual_mean_mm"], rec["inverse"]["summary"]["residual_max_mm"])
+    return 0
+
+
 def run(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.recenter < 0:
         parser.error("--recenter must be >= 0, got %d" % args.recenter)
+    if args.field_chunk < 1:
+        parser.error("--field-chunk (--stream-export) must be >= 1, got %d" % args.field_chunk)
+    if args.write_workers < 0:
+        parser.error("--write-workers (--stream-export) must be >= 0, got %d" % args.write_workers)
     if args.svf_integration_steps is not None and args.svf_integration_steps < 0:
         parser.error("--svf-integration-steps must be >= 0, got %d" % args.svf_integration_steps)
     if not math.isfinite(args.svf_velocity_scale) or args.svf_velocity_scale <= 0:
@@ -752,6 +814,8 @@ def run(argv=None):
                  "" if runtime.mode == "frozen" else ", gradients %s" % runtime.recursive_grad,
                  CC.diffeomorphic_by_construction([s.cfg for s in stages]),
                  [s.deformation.integration_info() for s in stages])
+    if args.stream_export:
+        return _run_streamed(args, cfg, model, runtime, stages, step, device, store, out, timing, t)
     try:
         subjects = find_subjects(args.processed_dir, args.label_name, args.subjects_file)
         images, labels, affine = load_group(subjects, cfg.grid_shape, cfg.spacing)
