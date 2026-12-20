@@ -614,7 +614,8 @@ def cmd_run(args):
                                                       passes=len(stages), field_chunk=args.field_chunk,
                                                       write_workers=args.write_workers,
                                                       fields_only=not full_export, spill=spill is not None),
-                   spill_requested=bool(args.spill_dir), spill_dir=None if spill is None else spill.path)
+                   spill_requested=bool(args.spill_dir), spill_applied=spill is not None,
+                   spill_dir=None if spill is None else spill.path)
         export_dir = None
         if full_export:
             export_dir = os.path.abspath(args.export_dir or os.environ.get("TMPDIR")
@@ -631,7 +632,8 @@ def cmd_run(args):
                                     checkpoint=os.path.abspath(args.checkpoint), rep=0,
                                     case_keys=[c[0] for c in cases],
                                     label_paths=[c[3] for c in cases] if full_export else None,
-                                    spill_dir=args.spill_dir)
+                                    # the spill applies only where the store went to the host (auto may pick cuda)
+                                    spill_dir=args.spill_dir if store.type == "cpu" else None)
         fn = BENCH[args.path]
         target = stages if args.path == "export" else model
         for r in range(args.reps):

@@ -536,9 +536,24 @@ def test_run_cli_full_export(export, tmp_path):
     r3 = rec3["reps"][0]
     assert r3["stream"]["spill"] is True and r3["stream"]["spill_bytes"] > 0 and rec3["store"]["chosen"] == "cpu"
     assert rec3["spill_dir"].startswith(str(sp)) and os.listdir(str(sp)) == []
+    assert rec3["spill_requested"] is True and rec3["spill_applied"] is True
     assert "disk_gb" in rec3["estimate"] and "images" not in rec3["estimate"]["host_gb"]
     CE = _module("compare_exports")
     assert CE.compare(folder, os.path.join(str(tmp_path / "e3"), "t_N3_rep0"), 0.0)["identical"]
+    if torch.cuda.is_available():
+        # --spill-dir with --store-device auto choosing the cuda store (as slurm/scaling_bench.sh at N <= 404):
+        # the spill is not applied and the export runs normally
+        out4 = tmp_path / "v2a.json"
+        res = _run_cli(export, export["ckpt"]["v2k2"], 3, out4, ["--path", "export", "--device", "cuda",
+                                                                 "--store-device", "auto", "--export-dir",
+                                                                 str(tmp_path / "e4"), "--reps", "1",
+                                                                 "--write-workers", "0", "--spill-dir", str(sp)])
+        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+        rec4 = json.load(open(out4))
+        assert rec4["status"] == "ok" and rec4["store"]["chosen"] == "cuda"
+        assert rec4["spill_requested"] is True and rec4["spill_applied"] is False and rec4["spill_dir"] is None
+        assert rec4["reps"][0]["stream"]["spill"] is False and rec4["reps"][0]["export_bytes"] > 0
+        assert "disk_gb" not in rec4["estimate"]
     # a label set the manifest does not list -> bad input
     res = _run_cli(export, export["ckpt"]["nores"], 3, tmp_path / "bad.json",
                    ["--path", "export", "--export-dir", str(exp), "--label-set", "nope", "--reps", "1"])

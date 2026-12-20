@@ -272,7 +272,8 @@ timings, writer busy seconds, sampled host peaks). The cpu store of `stream` / `
 through a ring of 4 pinned 32 MiB staging buffers and reuses released host chunks;
 `--no-pin-store` uses plain pageable copies (both bit-identical). `--spill-dir DIR` (export, when
 the store is cpu) keeps the images, velocities and encoder store in scratch files under DIR
-instead of host memory. `estimate` lists the export path for K 1 / 2 passes (`export` full,
+instead of host memory; with `--store-device auto` choosing the cuda store the spill is not
+applied (record keys `spill_requested`, `spill_applied`). `estimate` lists the export path for K 1 / 2 passes (`export` full,
 `export_s` full with `--spill-dir`, `export_f` fields only). `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
 times the sibling's model on the same lists, importing its code read only. SLURM:
 `slurm/scaling_bench.sh` (ours), `slurm/scaling_bench_sibling.sh` (sibling);
