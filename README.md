@@ -246,7 +246,7 @@ python scripts/scaling_bench.py lists --export-root $EXPORT --out-dir $LISTS [--
 python scripts/scaling_bench.py run --checkpoint $RUNS/x2_svf2_nores/ckpt/best.pt --export-root $EXPORT \
     --subjects-file $LISTS/group_N101.txt --config x2_fine_rc2 [--path stream|predict|export] [--fields-only] \
     [--svf-integration-grid fine] [--recenter 2] [--two-pass] [--reps 2] [--export-dir DIR] [--keep-export] \
-    [--label-set train18] [--write-workers 2] [--no-pin-store] --out $OUT/ours_x2_fine_rc2_N101.json
+    [--label-set train18] [--write-workers 2] [--no-pin-store] [--spill-dir DIR] --out $OUT/ours_x2_fine_rc2_N101.json
 python scripts/scaling_bench.py summarize --dir $OUT      # summary.md / summary.json
 python scripts/scaling_bench.py estimate [--checkpoint CKPT] [--sizes ...] [--n-labels 19]   # memory estimates per N
 ```
@@ -267,18 +267,23 @@ and dropped; bit-identical to `--path predict`'s fields). Without it the full ex
 moved, moved_seg per subject, atlas, atlas_seg, predict.json; labels `labels_<--label-set>.npy`
 read per subject) is written to `<--export-dir>/<config>_N<n>_rep<r>` (default `$TMPDIR`), timed
 until the last file is closed, sized (`export_bytes`, `export_mb_per_subject`) and deleted unless
-`--keep-export`; the record keeps the exporter's `stream` info per rep (pinned store, phase
-timings, writer busy seconds). `--no-pin-store` makes the cpu store of `stream` / `export`
-pageable. `estimate` lists the export path for K 1 / 2 passes (`export` full, `export_f`
-fields only). `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
+`--keep-export`; the record keeps the exporter's `stream` info per rep (staging, spill, phase
+timings, writer busy seconds, sampled host peaks). The cpu store of `stream` / `export` copies
+through a ring of 4 pinned 32 MiB staging buffers and reuses released host chunks;
+`--no-pin-store` uses plain pageable copies (both bit-identical). `--spill-dir DIR` (export, when
+the store is cpu) keeps the images, velocities and encoder store in scratch files under DIR
+instead of host memory. `estimate` lists the export path for K 1 / 2 passes (`export` full,
+`export_s` full with `--spill-dir`, `export_f` fields only). `scripts/sibling_scaling_bench.py` (Python 3.8, TF 2.10)
 times the sibling's model on the same lists, importing its code read only. SLURM:
 `slurm/scaling_bench.sh` (ours), `slurm/scaling_bench_sibling.sh` (sibling);
 `tests/check_sibling_wrapper_tf.py <brain-group-rad>` checks the wrapper in a TF environment.
 `slurm/scaling_bench.sh` configurations: `x2_coarse`, `x2_fine_rc2`, `x2_2pass_fine_rc2` (stream
-path), `v2_fine_rc2` (V2 checkpoint `V2_CKPT`, export `--fields-only`), `x2_fine_rc2_export` and
+path), `x2_fine_rc2_cpu` / `x2_fine_rc2_cpu_pageable` (stream path with the cpu store at every N,
+staged vs pageable copies), `v2_fine_rc2` (V2 checkpoint `V2_CKPT`, export `--fields-only`), `x2_fine_rc2_export` and
 `v2_fine_rc2_export` (full exports to `EXPORT_DIR`, default `$TMPDIR/export` on node-local disk,
 removed after every N; ~160 MB per subject compressed, so ~110 GB at N 708; `EXPORT_REPS` 1,
-`LABEL_SET` train18, `WRITE_WORKERS` 2), plus `x2_fine_rc2_predict` / `x3b_fine_rc2_predict` on
+`LABEL_SET` train18, `WRITE_WORKERS` 2; `--spill-dir SPILL_DIR`, default `$TMPDIR/spill`, `none`
+= off, which takes effect where the store goes to the host, i.e. at N 708), plus `x2_fine_rc2_predict` / `x3b_fine_rc2_predict` on
 request; time limit 12 h.
 
 ### Export (predict)
@@ -290,7 +295,7 @@ python -m inrgroup.predict --checkpoint $RUNS/v0_fourier_n16/ckpt/best.pt \
     [--subject-chunk 32] [--inverse-iters 50] [--inverse-tol 1e-4] [--device cuda] [--overwrite] \
     [--recenter 0] [--svf-integration-grid coarse|fine] [--svf-integration-steps T] \
     [--svf-velocity-scale 1.0] [--two-pass] [--stream-export] [--field-chunk 4] [--write-workers 2] \
-    [--no-pin-store]
+    [--no-pin-store] [--spill-dir DIR]
 ```
 
 All subjects are registered as one group. Their images must share shape and affine, the shape
@@ -358,14 +363,22 @@ recomputed per chunk of `--field-chunk` subjects (once per later-pass encode, on
 re-centring mean, once for the final pass), the moved images that feed a later pass are generated
 per encoder chunk, labels are read per subject, the atlas is a float64 running sum and atlas_seg
 comes from per-label count planes on the device. With `--store-device cpu` the GPU peak does not
-depend on N (the encoder store is then pinned host memory unless `--no-pin-store`; under WSL
-pinned memory is capped at about 1 GB per process, so use `--no-pin-store` there); host RAM grows
-by about 27.5 MB (image) + 10.3 MB per pass (velocity) per subject at 1 mm, plus the encoder store
-(~73 MB per subject) while an encode runs. `--write-workers W` writes the NIfTI files on W
+depend on N; the store copies then go through a ring of 4 pinned 32 MiB staging buffers
+(`--no-pin-store`: plain pageable copies) and host RAM grows by about 27.5 MB (image) + 10.3 MB
+per pass (velocity) per subject at 1 mm, plus the encoder store (~73 MB per subject) while an
+encode runs. `--spill-dir DIR` (with `--store-device cpu`) moves these into scratch files in a new
+folder under DIR (node-local disk such as `$TMPDIR`; memory-mapped images and velocities,
+encoder-store chunks written and read with file I/O, all unlinked at once and removed at the end),
+so the anonymous host memory does not grow with N either; it needs ~110-120 MB of disk per
+subject and made the encode ~1.4x slower locally. With the default `--store-device cuda` the
+encoder store is on the GPU: predict warns when it is estimated above half of the GPU memory
+(for groups of several hundred subjects use `--store-device cpu --spill-dir $TMPDIR/spill`). `--write-workers W` writes the NIfTI files on W
 background threads (0 = synchronous; at most 2 W subjects queued). Residual and `centered_disp`
 models, residual stages, `--svf-integration-steps 0` and `--encoder-chunk 0` exit 2 before
-anything is written. predict.json then also holds `stream` (settings, whether the store was
-pinned, sweeps, vote planes, per-phase seconds and GPU peaks, writer seconds, host peak RSS).
+anything is written; so does `--spill-dir` with a cuda store (`--spill-dir` without
+`--stream-export` is a usage error). predict.json then also holds `stream` (settings, whether the
+store copies were staged, pinned bytes, spill bytes, sweeps, vote planes, per-phase seconds and GPU
+peaks, writer seconds, host peak RSS and the sampled peaks of anonymous / resident memory).
 
 Output layout (the MultiMorph layout of the sibling evaluator):
 

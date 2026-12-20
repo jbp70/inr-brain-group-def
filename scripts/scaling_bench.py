@@ -5,7 +5,7 @@
     python scripts/scaling_bench.py run --checkpoint CKPT --export-root R --subjects-file D/group_N101.txt \
         --config NAME [--path stream|predict|export] [--fields-only] [--two-pass] [--recenter K] \
         [--svf-integration-grid coarse|fine] [--reps 2] [--export-dir DIR] [--keep-export] [--label-set train18] \
-        [--write-workers 2] [--no-pin-store] --out D/ours_NAME_N101.json
+        [--write-workers 2] [--no-pin-store] [--spill-dir DIR] --out D/ours_NAME_N101.json
     python scripts/scaling_bench.py estimate [--checkpoint CKPT] [--sizes ...] [--n-labels 19]
     python scripts/scaling_bench.py summarize --dir D
 
@@ -44,7 +44,13 @@ Paths (``--path``):
   timed = encode(s) + sweeps + warps + vote + writes until the last file is closed; its size on disk
   is recorded (export_bytes, export_mb_per_subject) and the folder deleted unless --keep-export
   (sizing and deletion not timed). The record keeps the exporter's ``stream`` info per rep (pinned
-  store, phase timings, writer busy seconds).
+  staging, spill, phase timings, writer busy seconds, sampled anonymous / resident host peaks).
+  ``--spill-dir DIR`` (export, cpu store): the images, velocities and encoder store live in
+  scratch files under DIR (node-local disk) instead of host memory.
+
+The cpu store of ``stream`` / ``export`` copies through a ring of 4 pinned 32 MiB staging buffers
+(`stream.StagedCopier`) and reuses released host chunks; ``--no-pin-store`` uses plain blocking
+pageable copies instead (both bit-identical).
 """
 import argparse
 import contextlib
@@ -322,7 +328,8 @@ def bench_export(stages, images, opt, ph):
     eopt = PR.ExportOptions(point_chunk=opt.point_chunk, subject_chunk=opt.subject_chunk,
                             inverse_iters=opt.inverse_iters, inverse_tol=opt.inverse_tol, device=str(dev),
                             recenter=opt.recenter)
-    sopt = SE.StreamOptions(field_chunk=opt.field_chunk, write_workers=opt.write_workers, pin_store=opt.pin_store)
+    sopt = SE.StreamOptions(field_chunk=opt.field_chunk, write_workers=opt.write_workers, pin_store=opt.pin_store,
+                            spill_dir=getattr(opt, "spill_dir", None))
     out = {}
     if opt.fields_only:
         hook = None
@@ -336,7 +343,9 @@ def bench_export(stages, images, opt, ph):
             out["centrality"] = res["centrality"]
         out["stream"] = {"pinned": res["pinned"], "store_device": res["store_device"], "passes": res["passes"],
                          "field_chunk": int(opt.field_chunk), "pin_store": bool(opt.pin_store),
-                         "timing_s": res["timing_s"], "gpu_peak_by_phase": res["gpu_peak_by_phase"]}
+                         "timing_s": res["timing_s"], "gpu_peak_by_phase": res["gpu_peak_by_phase"],
+                         **{k: res[k] for k in ("spill", "spill_bytes", "pinned_bytes", "host_peak_anon_gb",
+                                                "host_peak_rss_sampled_gb")}}
         return out
     folder = os.path.join(opt.export_dir, "%s_N%d_rep%d" % (opt.config, n, opt.rep))
     if os.path.exists(folder):
@@ -373,18 +382,19 @@ BENCH = {"stream": bench_stream, "predict": bench_predict, "export": bench_expor
 
 # ------------------------------------------------------------------ estimates
 def estimate(model, n, path, two_pass=False, store="cpu", passes=1, n_labels=DEFAULT_N_LABELS, field_chunk=4,
-             write_workers=2, fields_only=False):
+             write_workers=2, fields_only=False, spill=False):
     """Approximate memory (GB, 1e9 bytes) of one configuration: host (images, encoder store on
     the host, fields / moved images the path keeps) and GPU (encoder store on the GPU, the svf u
     cache of the predict path; chunk working memory not included for stream / predict).
 
     ``path`` "export" (``passes`` K, 2 with ``two_pass``): host = images + K velocities per subject
-    + the streamed encoder store with ``store`` cpu (transient during each encode; pinned blocks
-    are rounded up to powers of two by PyTorch's host caching allocator) + the writer queue
-    (2 x ``write_workers`` subjects of fwd, inv, moved, moved_seg) + the label prefetch; GPU =
-    chunk working set (``field_chunk`` x K x field x ~3) + ``n_labels`` int16 vote planes + the
-    float64 atlas / written-field sums + the int32 count (none of these with ``fields_only``,
-    which keeps only the float64 re-centring sum), + store and velocities with ``store`` cuda."""
+    + the streamed encoder store with ``store`` cpu (transient during each encode) + the pinned
+    staging ring of the cpu store (128 MiB) + the writer queue (2 x ``write_workers`` subjects of
+    fwd, inv, moved, moved_seg) + the label prefetch; GPU = chunk working set (``field_chunk`` x K
+    x field x ~3) + ``n_labels`` int16 vote planes + the float64 atlas / written-field sums + the
+    int32 count (none of these with ``fields_only``, which keeps only the float64 re-centring sum),
+    + store and velocities with ``store`` cuda. ``spill`` (cpu store): images, velocities and
+    encoder store go to ``disk_gb`` (memory-mapped spill files) instead of the host."""
     grid = model.grid
     img = 4 * int(np.prod(grid.shape))
     vox = int(np.prod(grid.shape))
@@ -413,12 +423,19 @@ def estimate(model, n, path, two_pass=False, store="cpu", passes=1, n_labels=DEF
             gpu["atlas_written_sums"] = vox * 8 * 4
             gpu["count"] = vox * 4
         notes = ["the encoder store is transient (one pass at a time)"]
+        disk = {}
         if store == "cpu":
-            notes.append("pinned store blocks are rounded up to powers of two (host caching allocator; "
-                         "+47 % measured locally at N 4); --no-pin-store avoids it")
-        return {"host_gb": gb(host), "gpu_gb": gb(gpu), "host_total_gb": sum(host.values()) / BC.BYTES_PER_GB,
-                "gpu_total_gb": sum(gpu.values()) / BC.BYTES_PER_GB, "per_subject_mb": per_mb, "passes": k,
-                "notes": notes}
+            host["pinned_staging"] = ST.STAGE_SLOTS * ST.STAGE_SLOT_BYTES
+            if spill:
+                for key in ("images", "velocities", "encoder_store"):
+                    disk[key] = host.pop(key)
+                notes.append("spill: images, velocities and encoder store in memory-mapped files (page cache)")
+        out = {"host_gb": gb(host), "gpu_gb": gb(gpu), "host_total_gb": sum(host.values()) / BC.BYTES_PER_GB,
+               "gpu_total_gb": sum(gpu.values()) / BC.BYTES_PER_GB, "per_subject_mb": per_mb, "passes": k,
+               "notes": notes}
+        if disk:
+            out.update(disk_gb=gb(disk), disk_total_gb=sum(disk.values()) / BC.BYTES_PER_GB)
+        return out
     store_b = sb["streamed_peak"] if path == "stream" else sb["full"]
     host = {"images": n * img}
     gpu = {}
@@ -509,6 +526,9 @@ def cmd_run(args):
     if args.write_workers < 0:
         print("error: --write-workers must be >= 0", file=sys.stderr)
         return BC.EXIT_BAD_INPUT
+    if args.spill_dir and (args.path != "export" or args.store_device == "cuda"):
+        print("error: --spill-dir needs --path export and a cpu store (--store-device auto or cpu)", file=sys.stderr)
+        return BC.EXIT_BAD_INPUT
     full_export = args.path == "export" and not args.fields_only
     settings = {k: v for k, v in vars(args).items() if k != "func"}
     rec = BC.Record(args.out, "ours", args.config, len(keys), settings)
@@ -533,6 +553,7 @@ def cmd_run(args):
             rec.update(gpu_mem_fraction=frac)
     sampler = BC.GpuSampler(args.gpu_sample_interval).start() if device.type == "cuda" else None
     phases = None
+    spill = None
     try:
         rec.update(phase="load_model")
         t = time.time()
@@ -572,10 +593,16 @@ def cmd_run(args):
                        "mode": runtime.mode, "passes": len(stages),
                        "svf_integration": [s.deformation.integration_info() for s in stages]},
                    export_mode=mode if args.path == "export" else None)
+        # the store is chosen from the group size before the images are loaded: with --spill-dir and a cpu store
+        # (auto picks cpu when the store does not fit on the GPU) the images go to a spill file too
+        store, store_rec = choose_store(args.store_device, model, len(keys), args.path, device, args.store_fraction,
+                                        args.gpu_mem_limit_gb)
         rec.update(phase="load_images")
         t = time.time()
+        spill = ST.SpillDir(args.spill_dir) if args.spill_dir and store.type == "cpu" else None
         try:
-            images = BC.load_images(cases, cfg.grid_shape)
+            images = BC.load_images(cases, cfg.grid_shape,
+                                    alloc=None if spill is None else lambda s: spill.array(s, np.float32))
         except ValueError as e:
             rec.finish(BC.STATUS_ERROR, message="bad input: %s" % e, gpu_sampler=sampler)
             print("error: %s" % e, file=sys.stderr)
@@ -583,12 +610,11 @@ def cmd_run(args):
         n = int(images.shape[0])
         rec.update(load_images_s=time.time() - t, images_gb=images.nbytes / BC.BYTES_PER_GB,
                    input_range=[float(images.min()), float(images.max())])
-        store, store_rec = choose_store(args.store_device, model, n, args.path, device, args.store_fraction,
-                                        args.gpu_mem_limit_gb)
         rec.update(store=store_rec, estimate=estimate(model, n, args.path, args.two_pass, store_rec["chosen"],
                                                       passes=len(stages), field_chunk=args.field_chunk,
                                                       write_workers=args.write_workers,
-                                                      fields_only=not full_export))
+                                                      fields_only=not full_export, spill=spill is not None),
+                   spill_requested=bool(args.spill_dir), spill_dir=None if spill is None else spill.path)
         export_dir = None
         if full_export:
             export_dir = os.path.abspath(args.export_dir or os.environ.get("TMPDIR")
@@ -604,7 +630,8 @@ def cmd_run(args):
                                     export_dir=export_dir, keep_export=args.keep_export, config=args.config,
                                     checkpoint=os.path.abspath(args.checkpoint), rep=0,
                                     case_keys=[c[0] for c in cases],
-                                    label_paths=[c[3] for c in cases] if full_export else None)
+                                    label_paths=[c[3] for c in cases] if full_export else None,
+                                    spill_dir=args.spill_dir)
         fn = BENCH[args.path]
         target = stages if args.path == "export" else model
         for r in range(args.reps):
@@ -655,6 +682,9 @@ def cmd_run(args):
                    gpu_sampler=sampler, **failed)
         log.error("unexpected error:\n%s", traceback.format_exc())
         return BC.EXIT_ERROR
+    finally:
+        if spill is not None:
+            spill.close()
 
 
 # ------------------------------------------------------------------ lists / estimate / summarize
@@ -690,11 +720,13 @@ def cmd_estimate(args):
                 for store in ("cuda", "cpu"):
                     if path == "export":    # passes 1 / 2 (two-pass or a K 2 cascade), full export / fields only
                         for fo in (False, True):
-                            e = estimate(model, n, path, store=store, passes=2 if two else 1, n_labels=args.n_labels,
-                                         field_chunk=args.field_chunk, write_workers=args.write_workers,
-                                         fields_only=fo)
-                            rows.append((n, "export_f" if fo else "export", "K=%d" % (2 if two else 1), store,
-                                         e["host_total_gb"], e["gpu_total_gb"]))
+                            for sp in ((False, True) if store == "cpu" and not fo else (False,)):
+                                e = estimate(model, n, path, store=store, passes=2 if two else 1,
+                                             n_labels=args.n_labels, field_chunk=args.field_chunk,
+                                             write_workers=args.write_workers, fields_only=fo, spill=sp)
+                                rows.append((n, "export_f" if fo else ("export_s" if sp else "export"),
+                                             "K=%d" % (2 if two else 1), store, e["host_total_gb"],
+                                             e["gpu_total_gb"]))
                         continue
                     e = estimate(model, n, path, two, store)
                     rows.append((n, path, str(two), store, e["host_total_gb"], e["gpu_total_gb"]))
@@ -704,9 +736,10 @@ def cmd_estimate(args):
     for r in rows:
         print("%5d %8s %8s %6s %10.1f %10.1f" % r)
     if streamable:
-        print("export = full streamed export, export_f = --fields-only; K = passes (two-pass or a K 2 cascade); "
-              "export GPU includes the chunk working set (--field-chunk %d), export host the writer queue "
-              "(--write-workers %d); pinned cpu-store blocks are rounded up to powers of two (not included)"
+        print("export = full streamed export, export_s = the same with --spill-dir (images, velocities and encoder "
+              "store in memory-mapped files on disk, not in host_GB), export_f = --fields-only; K = passes (two-pass "
+              "or a K 2 cascade); export GPU includes the chunk working set (--field-chunk %d), export host the "
+              "writer queue (--write-workers %d) and, with the cpu store, the 128 MiB pinned staging ring"
               % (args.field_chunk, args.write_workers))
     return BC.EXIT_OK
 
@@ -831,7 +864,11 @@ def build_parser():
     a("--label-set", default="train18", help="export: labels_<set>.npy of the npy_v3 cases (moved_seg, atlas_seg)")
     a("--write-workers", type=int, default=2, help="export: background NIfTI writer threads (0 = synchronous)")
     a("--no-pin-store", action="store_true",
-      help="stream / export with a cpu store from cuda: pageable instead of pinned host store")
+      help="stream / export with a cpu store from cuda: plain pageable copies instead of the pinned staging ring")
+    a("--spill-dir", default=None,
+      help="export: when the store is cpu (--store-device cpu, or auto when the store does not fit on the GPU), keep "
+           "the images, velocities and encoder store in scratch files under this folder (node-local disk) instead of "
+           "host memory")
     a("--point-chunk", type=int, default=131072, help="predict: template points per decoder chunk")
     a("--subject-chunk", type=int, default=32, help="predict: subjects per decoder chunk")
     a("--inverse-iters", type=int, default=50)

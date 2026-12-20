@@ -157,11 +157,15 @@ def _assert_feats_equal(got, ref):
 
 
 @pytest.mark.parametrize("kind", ["nores", "nores_f1"])
-def test_encode_streamed_pinned_and_provider_cuda(kind):
-    """cpu store from cuda: pinned non-blocking and pageable copies, tensor input and an image
-    provider, all bit-identical to model.encode; a cuda store is never pinned."""
+def test_encode_streamed_pinned_and_provider_cuda(kind, monkeypatch):
+    """cpu store from cuda: staged pinned copies (a ring of 3 slots of 4 KiB, so every stored
+    chunk is split into many pieces and slots are reused) and pageable copies, tensor input and an
+    image provider, all bit-identical to model.encode; a cuda store is never pinned."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
+    monkeypatch.setattr(ST, "STAGE_MIN_BYTES", 0)
+    monkeypatch.setattr(ST, "STAGE_SLOT_BYTES", 4096)
+    monkeypatch.setattr(ST, "STAGE_SLOTS", 3)
     dev = torch.device("cuda")
     model = _model(kind).to(dev)
     x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(7))
@@ -176,7 +180,9 @@ def test_encode_streamed_pinned_and_provider_cuda(kind):
                 else:
                     got = ST.encode_streamed(model, lambda i0, i1: x[i0:i1], c, "cpu", n=5, pin_memory=pin,
                                              info=info)
-                assert info == {"pinned": pin, "chunks": -(-5 // c)}, (c, pin, src)
+                assert (info["pinned"], info["chunks"], info["spill"]) == (pin, -(-5 // c), False), (c, pin, src)
+                assert (info["pinned_bytes"] > 0) is pin and (info["staged_bytes"] > 0) is pin, (c, pin, src)
+                assert (info["reused_buffers"] > 0) is (c == 2), (c, pin, src)   # chunks 2, 2, 1: chunk 0 reused
                 _assert_feats_equal(got, ref)
         info = {}
         got = ST.encode_streamed(model, x, c, "cpu", info=info)    # default: pinned
@@ -188,6 +194,99 @@ def test_encode_streamed_pinned_and_provider_cuda(kind):
     got = ST.encode_streamed(model, lambda i0, i1: x[i0:i1].to(dev), 2, dev, n=5, pin_memory=True, info=info)
     assert info["pinned"] is False
     _assert_feats_equal(got, ref)
+
+
+@pytest.mark.parametrize("slots", [1, 2, 3])
+def test_staged_copier_roundtrip_cuda(slots, tmp_path):
+    """StagedCopier copies the bytes unchanged in both directions for several dtypes and sizes
+    (not multiples of the slot, smaller than min_bytes, empty), into new and given destinations
+    (incl. a spill file), with host-to-device copies still in flight when slots are reused."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA not available")
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(3)
+    cp = ST.StagedCopier(dev, slot_bytes=1000, slots=slots, min_bytes=64)
+    assert cp.pinned_bytes == 1000 * slots and all(s.is_pinned() for s in cp.slots)
+    spill = ST.SpillDir(str(tmp_path / "spill"))
+    tensors = [torch.randn(3, 5, 7, 11, generator=g), torch.randn(4097, generator=g).double(),
+               torch.randint(-2 ** 31, 2 ** 31 - 1, (333,), generator=g, dtype=torch.int64).to(torch.int32),
+               torch.randint(0, 255, (2, 2501), generator=g, dtype=torch.int64).to(torch.uint8),
+               torch.randn(5, generator=g), torch.zeros(0, 3)]
+    on_dev = [cp.to_device(t) for t in tensors]     # several H2D in flight before the next use of a slot
+    for t, d in zip(tensors, on_dev):
+        assert d.device.type == "cuda" and d.dtype == t.dtype
+        assert torch.equal(d.cpu(), t)
+    for t in tensors:
+        d = t.to(dev) * 1          # a fresh device tensor written by a kernel
+        h = cp.to_host(d)
+        assert h.device.type == "cpu" and torch.equal(h, t)
+        o = spill.new(t.shape, t.dtype)
+        assert cp.to_host(d, o) is o and torch.equal(o, t)
+    for t in tensors:              # explicit file I/O of SpillChunk: device -> file -> device
+        f = spill.open_file()
+        cp.to_file(t.to(dev), f)
+        f.flush()
+        f.seek(0)
+        assert torch.equal(cp.from_file(f, t.shape, t.dtype).cpu(), t)
+        f.seek(0)
+        c = ST.SpillChunk(spill, t.to(dev), cp)
+        assert torch.equal(c.load(dev, cp).cpu(), t) and torch.equal(c.load(dev, cp).cpu(), t)  # read twice
+        assert torch.equal(ST.SpillChunk(spill, t, None).load("cpu"), t)
+        c.close()
+        f.close()
+    with pytest.raises(ValueError, match="destination"):
+        cp.to_host(tensors[0].to(dev), torch.empty(3))
+    assert cp.staged_bytes > 0
+    cp.close()
+    assert cp.slots == [] and cp.pinned_bytes == 1000 * slots
+    spill.close()
+
+
+def test_spill_dir(tmp_path):
+    root = tmp_path / "root"
+    sp = ST.SpillDir(str(root))
+    assert os.path.dirname(sp.path) == str(root) and os.path.basename(sp.path).startswith("inr_spill_")
+    t = sp.new((4, 6), torch.float32)
+    a = sp.array((3, 2), np.int32)
+    assert isinstance(a, np.memmap) and t.dtype == torch.float32 and tuple(t.shape) == (4, 6)
+    assert float(t.abs().sum()) == 0.0
+    t += 2.5
+    a[:] = 7
+    assert float(t.sum()) == 60.0 and int(a.sum()) == 42
+    assert sp.bytes == 4 * 6 * 4 + 3 * 2 * 4 and sp.files == 2
+    if sys.platform.startswith("linux"):
+        assert os.listdir(sp.path) == []    # unlinked at once; the mappings keep the data
+    assert tuple(sp.new((0, 3)).shape) == (0, 3) and sp.files == 2
+    del t, a
+    sp.close()
+    assert not os.path.exists(sp.path) and os.listdir(root) == []
+
+
+@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res"])
+def test_encode_streamed_spill(kind, device, tmp_path, monkeypatch):
+    """A SpillDir store (cpu) gives model.encode's features; the returned velocity / grids are
+    spill files; a cuda store with a spill is refused."""
+    monkeypatch.setattr(ST, "STAGE_MIN_BYTES", 0)
+    monkeypatch.setattr(ST, "STAGE_SLOT_BYTES", 4096)
+    model = _model(kind).to(device)
+    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(9))
+    with torch.no_grad():
+        ref = model.encode(x, chunk=2, store_device="cpu")
+    sp = ST.SpillDir(str(tmp_path / "s"))
+    info = {}
+    got = ST.encode_streamed(model, x, 2, "cpu", info=info, spill=sp)
+    _assert_feats_equal(got, ref)
+    assert info["spill"] is True and info["spill_bytes"] == sp.bytes > 0
+    assert info["pinned"] is (device.type == "cuda")
+    outputs = sum(int(t.numel()) * 4 for t in got.grids + [got.velocity])
+    assert sp.bytes > outputs           # the stored activations were spilled too
+    got2 = ST.encode_streamed(model, x, 3, "cpu", spill=str(tmp_path / "s2"))   # a directory path
+    _assert_feats_equal(got2, model.encode(x, chunk=3, store_device="cpu"))
+    if device.type == "cuda":
+        with pytest.raises(ValueError, match="cpu store"):
+            ST.encode_streamed(model, x, 2, device, spill=sp)
+    del got, got2
+    sp.close()
 
 
 def test_encode_streamed_provider_cpu():
@@ -203,7 +302,7 @@ def test_encode_streamed_provider_cpu():
     info = {}
     got = ST.encode_streamed(model, provider, 2, n=5, info=info)
     _assert_feats_equal(got, ref)
-    assert info == {"pinned": False, "chunks": 3} and calls == [(0, 2), (2, 4), (4, 5)]
+    assert (info["pinned"], info["chunks"], info["pinned_bytes"]) == (False, 3, 0) and calls == [(0, 2), (2, 4), (4, 5)]
     with pytest.raises(ValueError, match="required"):
         ST.encode_streamed(model, provider, 2)
     with pytest.raises(ValueError, match="provider returned"):
@@ -426,6 +525,20 @@ def test_run_cli_full_export(export, tmp_path):
     assert files == want
     pj = json.load(open(os.path.join(folder, "predict.json")))
     assert pj["cascade"]["passes"] == 2 and pj["stream"]["write_workers"] == 0 and pj["n"] == 3
+    # the same with --spill-dir (images in a spill file, cpu store implied): identical arrays
+    out3 = tmp_path / "v2s.json"
+    sp = tmp_path / "spill"
+    res = _run_cli(export, export["ckpt"]["v2k2"], 3, out3, ["--path", "export", "--export-dir", str(tmp_path / "e3"),
+                                                             "--reps", "1", "--keep-export", "--write-workers", "0",
+                                                             "--spill-dir", str(sp)])
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    rec3 = json.load(open(out3))
+    r3 = rec3["reps"][0]
+    assert r3["stream"]["spill"] is True and r3["stream"]["spill_bytes"] > 0 and rec3["store"]["chosen"] == "cpu"
+    assert rec3["spill_dir"].startswith(str(sp)) and os.listdir(str(sp)) == []
+    assert "disk_gb" in rec3["estimate"] and "images" not in rec3["estimate"]["host_gb"]
+    CE = _module("compare_exports")
+    assert CE.compare(folder, os.path.join(str(tmp_path / "e3"), "t_N3_rep0"), 0.0)["identical"]
     # a label set the manifest does not list -> bad input
     res = _run_cli(export, export["ckpt"]["nores"], 3, tmp_path / "bad.json",
                    ["--path", "export", "--export-dir", str(exp), "--label-set", "nope", "--reps", "1"])
@@ -445,6 +558,9 @@ def test_run_cli_cascade_rejections(export, tmp_path):
         assert res.returncode == 2 and "--path export runs the streamed exporter" in res.stderr
     res = _run_cli(export, export["ckpt"]["nores"], 3, out, ["--path", "stream", "--fields-only"])
     assert res.returncode == 2 and "--fields-only needs --path export" in res.stderr
+    for extra in (["--path", "stream"], ["--path", "export", "--store-device", "cuda"]):
+        res = _run_cli(export, export["ckpt"]["nores"], 3, out, extra + ["--spill-dir", str(tmp_path / "s")])
+        assert res.returncode == 2 and "--spill-dir needs --path export" in res.stderr, res.stderr[-2000:]
 
 
 def test_estimate_export_numbers():
@@ -470,9 +586,15 @@ def test_estimate_export_numbers():
     cuda = SB.estimate(model, 708, "export", store="cuda", passes=2)
     assert cuda["gpu_gb"]["velocities"] == pytest.approx(full["host_gb"]["velocities"])
     assert "velocities" not in cuda["host_gb"] and cuda["gpu_total_gb"] > full["gpu_total_gb"]
+    assert full["host_gb"]["pinned_staging"] == pytest.approx(ST.STAGE_SLOTS * ST.STAGE_SLOT_BYTES / 1e9)
+    sp = {n: SB.estimate(model, n, "export", store="cpu", passes=2, spill=True) for n in (101, 708)}
+    assert sp[101]["host_total_gb"] == pytest.approx(sp[708]["host_total_gb"])      # host independent of N
+    assert sp[708]["disk_total_gb"] == pytest.approx(full["host_gb"]["images"] + full["host_gb"]["velocities"]
+                                                     + full["host_gb"]["encoder_store"])
     res = subprocess.run([sys.executable, SCRIPT, "estimate", "--sizes", "101", "708"], cwd=REPO,
                          capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
     assert res.returncode == 0 and " export " in res.stdout and "export_f" in res.stdout and "K=2" in res.stdout
+    assert "export_s" in res.stdout
 
 
 def test_resolve_cases_label_set(export):

@@ -12,6 +12,7 @@ import torch
 
 from inrgroup import fields as FL
 from inrgroup import predict as PR
+from inrgroup import stream as ST
 from inrgroup import stream_export as SE
 from inrgroup.dataio import find_subjects
 from inrgroup.evaluator import find_bgr_repo
@@ -157,10 +158,13 @@ CUDA_CASES = {"nores": ("nores", RC2_FINE), "v2k2": ("v2k2", RC2_FINE), "v1": ("
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
 @pytest.mark.parametrize("store", ["cuda", "cpu"])
 @pytest.mark.parametrize("case", sorted(CUDA_CASES))
-def test_stream_equals_default_cuda(case, store, ckpts, processed, tmp_path):
+def test_stream_equals_default_cuda(case, store, ckpts, processed, tmp_path, monkeypatch):
     ck, flags = CUDA_CASES[case]
+    monkeypatch.setattr(ST, "STAGE_MIN_BYTES", 0)       # stage every store copy through a small ring
+    monkeypatch.setattr(ST, "STAGE_SLOT_BYTES", 8192)
     _, b, _, rb = run_pair(ckpts[ck], flags, processed, tmp_path, case, device="cuda", store=store)
     assert rb["stream"]["pinned"] is (store == "cpu")
+    assert (rb["stream"]["pinned_bytes"] > 0) is (store == "cpu") and rb["stream"]["spill"] is False
     assert rb["gpu_peak"]["peak_allocated_mib"] > 0 and "final" in rb["stream"]["gpu_peak_by_phase"]
     if store == "cpu":   # pageable store: same folder
         c = _run(_args(ckpts[ck], processed, "cuda", "cpu") + ["--out", str(tmp_path / (case + "_C")),
@@ -198,6 +202,70 @@ def test_stream_parser_rejections(extra, ckpts, processed, tmp_path, capsys):
     err = capsys.readouterr().err
     assert "--stream-export" in err and extra[0] in err, err
     assert not os.path.exists(bad)
+
+
+# ------------------------------------------------------------------ disk spill (--spill-dir)
+SPILL_CASES = {"nores_rc2_fine": ("nores", RC2_FINE), "v2k2_rc2_fine": ("v2k2", RC2_FINE),
+               "v1_rc0_coarse": ("v1", [])}
+
+
+@pytest.mark.parametrize("case", sorted(SPILL_CASES))
+def test_stream_spill_equals_default(case, ckpts, processed, tmp_path, device):
+    """--spill-dir (images, velocities and encoder store in memory-mapped files, store cpu) gives
+    the default path's folder; the spill directory is empty and removed afterwards."""
+    ck, flags = SPILL_CASES[case]
+    root = tmp_path / "spill_root"
+    _, _, _, rb = run_pair(ckpts[ck], flags, processed, tmp_path, case, device=device.type, store="cpu",
+                           stream_flags=["--spill-dir", str(root)])
+    st = rb["stream"]
+    assert st["spill"] is True and st["spill_bytes"] > 0 and st["spill_dir"].startswith(str(root))
+    assert os.path.isdir(root) and os.listdir(root) == []
+    if sys.platform.startswith("linux"):
+        assert st["host_peak_anon_gb"] > 0 and st["host_peak_rss_sampled_gb"] >= st["host_peak_anon_gb"]
+
+
+def test_stream_spill_rejections(ckpts, processed, tmp_path, capsys):
+    bad = str(tmp_path / "bad")
+    rc = PR.run(_args(ckpts["nores"], processed, "cpu", "cpu") + ["--out", bad, "--stream-export", "--spill-dir",
+                                                              str(tmp_path / "s")])
+    assert rc == 0      # sanity: cpu store accepted
+    shutil.rmtree(bad)
+    if torch.cuda.is_available():
+        rc = PR.run(_args(ckpts["nores"], processed, "cuda", "cuda") + ["--out", bad, "--stream-export",
+                                                                         "--spill-dir", str(tmp_path / "s")])
+        err = capsys.readouterr().err
+        assert rc == 2 and "--spill-dir needs --store-device cpu" in err, err[-2000:]
+        assert not os.path.exists(bad)
+    with pytest.raises(SystemExit) as e:
+        PR.run(_args(ckpts["nores"], processed) + ["--out", bad, "--spill-dir", str(tmp_path / "s")])
+    assert e.value.code == 2 and "--spill-dir needs --stream-export" in capsys.readouterr().err
+    assert not os.path.exists(bad)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+@pytest.mark.parametrize("ck", ["nores", "v2k2", "v1"])
+@pytest.mark.parametrize("sc,fc", [(6, 1), (6, 4), (4, 3)])
+def test_stream_equals_default_cuda_misaligned_chunks(ck, sc, fc, ckpts, tmp_path):
+    """cuda, N 6: several field chunks, --field-chunk not aligned with --subject-chunk (the cluster
+    confirmation compares field chunk 4 with a SUBJECT_CHUNK 32 reference): bit-identical."""
+    root = str(tmp_path / "proc6")
+    write_processed(root, 6, SHAPE, seed=11)
+    base = _args(ckpts[ck], root, "cuda", "cuda")
+    base[base.index("--subject-chunk") + 1] = str(sc)
+    a = _run(base + ["--out", str(tmp_path / "A")] + RC2_FINE)
+    b = _run(base + ["--out", str(tmp_path / "B"), "--stream-export", "--field-chunk", str(fc)] + RC2_FINE)
+    _assert_same(a, b)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+def test_gpu_store_warning(ckpts, caplog):
+    model = _load_model(ckpts["nores"], "cuda")
+    cuda = torch.device("cuda")
+    assert PR._gpu_store_warning([model], 1, cuda) is None
+    assert PR._gpu_store_warning([model], 10 ** 9, torch.device("cpu")) is None
+    with caplog.at_level("WARNING"):
+        msg = PR._gpu_store_warning([model, model], 10 ** 9, cuda)
+    assert msg and "--store-device cpu" in msg and "--spill-dir" in msg and msg in caplog.text
 
 
 def test_stream_evaluator(ckpts, processed, tmp_path):

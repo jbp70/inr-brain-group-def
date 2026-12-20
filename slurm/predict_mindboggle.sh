@@ -45,9 +45,13 @@
 # TWO_PASS / cascades; same files and statistics as the default export at the same settings; also
 # sets PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True unless set), FIELD_CHUNK (--field-chunk C,
 # subjects per streamed chunk; empty = 4) and WRITE_WORKERS (--write-workers W, background NIfTI
-# writer threads; empty = 2) add their flags only when set. Streamed memory: the GPU peak does not
-# depend on N with STORE_DEVICE=cpu; host RAM ~ N x (27.5 MB image + 10.3 MB velocity per pass +
-# 73 MB transient encoder store during an encode). COMPARE_TO (an earlier export folder) runs
+# writer threads; empty = 2) and SPILL_DIR (--spill-dir DIR, needs STORE_DEVICE=cpu; e.g. $TMPDIR/spill on
+# node-local disk) add their flags only when set. Streamed memory: the GPU peak does not depend on N
+# with STORE_DEVICE=cpu; host RAM ~ N x (27.5 MB image + 10.3 MB velocity per pass + 73 MB transient
+# encoder store during an encode), or bounded with SPILL_DIR (that data then sits in scratch files,
+# ~110-120 MB of disk per subject). With the default STORE_DEVICE=cuda the encoder store (~73 MB per
+# subject) is on the GPU: fine at N 101, but for groups of several hundred (MIRIAD-size) use
+# STORE_DEVICE=cpu SPILL_DIR=$TMPDIR/spill (predict warns when the store will not fit). COMPARE_TO (an earlier export folder) runs
 # scripts/compare_exports.py "$COMPARE_TO" "$OUT" after the predict (non-blocking; record in
 # $OUT/compare.json; exact equality needs the same GPU model and chunk settings).
 set -uo pipefail
@@ -74,6 +78,7 @@ TWO_PASS=${TWO_PASS:-0}
 STREAM_EXPORT=${STREAM_EXPORT:-0}
 FIELD_CHUNK=${FIELD_CHUNK:-}
 WRITE_WORKERS=${WRITE_WORKERS:-}
+SPILL_DIR=${SPILL_DIR:-}
 COMPARE_TO=${COMPARE_TO:-}
 EXTRA=${EXTRA:-}
 JOB=${SLURM_JOB_ID:-manual}
@@ -112,6 +117,7 @@ if [ "$STREAM_EXPORT" = "1" ]; then
 fi
 [ -n "$FIELD_CHUNK" ] && ARGS+=(--field-chunk "$FIELD_CHUNK")
 [ -n "$WRITE_WORKERS" ] && ARGS+=(--write-workers "$WRITE_WORKERS")
+[ -n "$SPILL_DIR" ] && ARGS+=(--spill-dir "$SPILL_DIR")
 # shellcheck disable=SC2206
 ARGS+=($EXTRA)
 run "${ARGS[@]}" || exit $?

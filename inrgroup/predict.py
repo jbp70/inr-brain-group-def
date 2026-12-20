@@ -38,7 +38,9 @@ embedded frozen stage. predict.json then also holds ``cascade`` (absent for plai
 --stream-export (svf_coarse without a residual: plain, --two-pass, cascades) runs
 `inrgroup.stream_export.export_streamed` instead of steps 2-5: the same files and statistics at
 the same settings, with memory bounded per subject chunk (--field-chunk) and background NIfTI
-writes (--write-workers); predict.json then also holds ``stream``.
+writes (--write-workers); predict.json then also holds ``stream``. With --store-device cpu the
+GPU peak does not depend on N; --spill-dir DIR (cpu store) also keeps the images, velocities and
+encoder store in memory-mapped files under DIR, so the anonymous host memory does not either.
 
 Fields are [X, Y, Z, 3] float32 displacements in mm, convention
 '--components xyz --signs +++ --units mm' of the sibling evaluator (python -m evaluation).
@@ -160,11 +162,12 @@ def load_group(subjects, grid_shape=None, spacing=1.0):
     return images, labels, aff
 
 
-def load_images_checked(subjects, grid_shape=None, spacing=1.0):
+def load_images_checked(subjects, grid_shape=None, spacing=1.0, alloc=None):
     """images float32 [N, X, Y, Z] and the affine of the subjects, with `load_group`'s grid rules
     for the images (the first image defines shape and affine; ``grid_shape`` / ``spacing``
     checks); the label files are only checked from their headers (shape, affine within 1e-3,
-    no data read; `read_labels` reads them later). Raises GridError."""
+    no data read; `read_labels` reads them later). ``alloc(shape)`` (optional) returns the float32
+    array to fill (e.g. `stream.SpillDir.array`; default np.empty). Raises GridError."""
     import nibabel as nib
     ref = nib.load(subjects[0]["image"])
     shape = tuple(int(v) for v in ref.shape[:3])
@@ -175,7 +178,8 @@ def load_images_checked(subjects, grid_shape=None, spacing=1.0):
     want = (float(spacing),) * 3 if isinstance(spacing, (int, float)) else tuple(float(v) for v in spacing)
     if not np.allclose(sp, want, atol=GRID_ATOL):
         raise GridError("image spacing %s differs from %s mm" % (sp, want))
-    images = np.empty((len(subjects),) + shape, np.float32)
+    full = (len(subjects),) + shape
+    images = np.empty(full, np.float32) if alloc is None else alloc(full)
     for k, s in enumerate(subjects):
         for what, key in (("image", "image"), ("labels", "labels")):
             x = nib.load(s[key])
@@ -625,7 +629,11 @@ def build_parser():
     a("--write-workers", type=int, default=2,
       help="background NIfTI writer threads, 0 = synchronous writes (--stream-export only)")
     a("--no-pin-store", action="store_true",
-      help="--stream-export with --store-device cpu: pageable instead of pinned host store")
+      help="--stream-export with --store-device cpu: plain pageable copies instead of the 128 MiB pinned staging ring")
+    a("--spill-dir", default=None,
+      help="--stream-export with --store-device cpu: keep the images, velocities and encoder store in memory-mapped "
+           "files in a new directory under this one (node-local disk, e.g. $TMPDIR), so host memory does not grow "
+           "with N (~110 MB of disk per subject at 1 mm)")
     return p
 
 
@@ -699,15 +707,55 @@ def _run_streamed(args, cfg, model, runtime, stages, step, device, store, out, t
     msg = SE.streamable_message(st_list)
     if msg is None and args.encoder_chunk < 1:
         msg = "--stream-export needs --encoder-chunk >= 1, got %d" % args.encoder_chunk
+    if msg is None and args.spill_dir and store.type != "cpu":
+        msg = "--spill-dir needs --store-device cpu (the store is %s)" % store
     if msg:
         print("error: " + msg, file=sys.stderr)
         return EXIT_BAD_INPUT
+    spill = None
     try:
         subjects = find_subjects(args.processed_dir, args.label_name, args.subjects_file)
-        images, affine = load_images_checked(subjects, cfg.grid_shape, cfg.spacing)
+        if args.spill_dir:
+            from . import stream as ST
+            spill = ST.SpillDir(args.spill_dir)
+        images, affine = load_images_checked(subjects, cfg.grid_shape, cfg.spacing,
+                                             alloc=None if spill is None else lambda s: spill.array(s, np.float32))
     except (GridError, ValueError, FileNotFoundError) as e:
+        if spill is not None:
+            spill.close()
         print("error: %s" % e, file=sys.stderr)
         return EXIT_BAD_INPUT
+    try:
+        return _export_streamed_cli(args, cfg, model, runtime, st_list, mode, step, device, store, out, timing, t,
+                                    subjects, images, affine, SE)
+    finally:
+        del images
+        if spill is not None:
+            spill.close()
+
+
+def _gpu_store_warning(stages, n, store):
+    """Warn when the encoder store and velocities of a streamed export on a cuda store are
+    estimated above half of the GPU memory (the encode would likely run out of memory)."""
+    if store.type != "cuda" or not torch.cuda.is_available():
+        return None
+    from . import stream as ST
+    d = stages[0].deformation
+    per = ST.store_bytes_per_subject(stages[0])["streamed_peak"] + \
+        len(stages) * 3 * 4 * int(np.prod(d.coarse_grid_shape))
+    need = n * per
+    total = torch.cuda.get_device_properties(store).total_memory
+    if need <= 0.5 * total:
+        return None
+    msg = ("the encoder store and velocities of %d subjects (~%.1f GB) are on the GPU (--store-device %s, %.1f GB); "
+           "the encode will likely run out of GPU memory: use --store-device cpu (and --spill-dir on node-local "
+           "disk for bounded host memory)" % (n, need / 1e9, store, total / 1e9))
+    log.warning(msg)
+    return msg
+
+
+def _export_streamed_cli(args, cfg, model, runtime, st_list, mode, step, device, store, out, timing, t, subjects,
+                         images, affine, SE):
     lo, hi = float(images.min()), float(images.max())
     if lo < 0.0 or hi > 1.5:
         log.warning("image intensities in [%.3f, %.3f], outside [0, 1.5] (training used [0, 1])", lo, hi)
@@ -722,7 +770,8 @@ def _run_streamed(args, cfg, model, runtime, stages, step, device, store, out, t
             "label_name": args.label_name, "subjects_file": args.subjects_file, "encoder_chunk": args.encoder_chunk,
             "store_device": str(store), "gpu_peak_encode": None, "timing_s": timing}
     sopt = SE.StreamOptions(field_chunk=args.field_chunk, write_workers=args.write_workers,
-                            pin_store=not args.no_pin_store)
+                            pin_store=not args.no_pin_store, spill_dir=args.spill_dir)
+    _gpu_store_warning(st_list, len(subjects), store)
     shape = images.shape[1:]
     try:
         rec = SE.export_streamed(st_list, images, lambda i: read_labels(subjects[i], shape, affine), subjects, affine,
@@ -744,6 +793,8 @@ def run(argv=None):
         parser.error("--field-chunk (--stream-export) must be >= 1, got %d" % args.field_chunk)
     if args.write_workers < 0:
         parser.error("--write-workers (--stream-export) must be >= 0, got %d" % args.write_workers)
+    if args.spill_dir and not args.stream_export:
+        parser.error("--spill-dir needs --stream-export")
     if args.svf_integration_steps is not None and args.svf_integration_steps < 0:
         parser.error("--svf-integration-steps must be >= 0, got %d" % args.svf_integration_steps)
     if not math.isfinite(args.svf_velocity_scale) or args.svf_velocity_scale <= 0:

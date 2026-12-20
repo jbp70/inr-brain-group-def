@@ -82,7 +82,7 @@ def test_predict_mindboggle_env_overrides(tmp_path):
     (tmp_path / "bgr" / "evaluation").mkdir(parents=True)
     (tmp_path / "bgr" / "evaluation" / "evaluate.py").write_text("")
     skip = {"RECENTER", "SVF_INTEGRATION", "SVF_INTEGRATION_STEPS", "SVF_VELOCITY_SCALE", "TWO_PASS", "EXTRA",
-            "SLURM_JOB_ID", "OUT", "REPO", "STREAM_EXPORT", "FIELD_CHUNK", "WRITE_WORKERS", "COMPARE_TO"}
+            "SLURM_JOB_ID", "OUT", "REPO", "STREAM_EXPORT", "FIELD_CHUNK", "WRITE_WORKERS", "COMPARE_TO", "SPILL_DIR"}
     base = {k: v for k, v in os.environ.items() if k not in skip}
     base.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), CKPT=str(tmp_path / "ck.pt"),
                 BGR_REPO=str(tmp_path / "bgr"), OUT=str(tmp_path / "out"), REPO=REPO, NAME="t")
@@ -91,7 +91,8 @@ def test_predict_mindboggle_env_overrides(tmp_path):
     lines, all_calls = [], []
     for k, extra in enumerate(({}, {"RECENTER": "2", "SVF_INTEGRATION": "fine", "SVF_INTEGRATION_STEPS": "8",
                                     "SVF_VELOCITY_SCALE": "1.3", "TWO_PASS": "1"},
-                               {"STREAM_EXPORT": "1", "FIELD_CHUNK": "2", "WRITE_WORKERS": "3"},
+                               {"STREAM_EXPORT": "1", "FIELD_CHUNK": "2", "WRITE_WORKERS": "3",
+                                "SPILL_DIR": str(tmp_path / "sp")},
                                {"COMPARE_TO": str(tmp_path / "ref")})):
         log = tmp_path / ("calls%d.log" % k)
         env = dict(base, LOG=str(log), **extra)
@@ -102,10 +103,11 @@ def test_predict_mindboggle_env_overrides(tmp_path):
         assert len(calls) == (4 if "COMPARE_TO" in extra else 3) and "inrgroup.predict" in calls[0], calls
         lines.append(calls[0])
         all_calls.append(calls)
-    assert not any(f.split()[0] in lines[0] for f in flags + ["--stream-export", "--field-chunk", "--write-workers"])
+    assert not any(f.split()[0] in lines[0] for f in flags + ["--stream-export", "--field-chunk", "--write-workers",
+                                                            "--spill-dir"])
     assert all(f in lines[1] for f in flags)
     assert lines[1].replace(" " + " ".join(flags), "") == lines[0]
-    assert lines[2] == lines[0] + " --stream-export --field-chunk 2 --write-workers 3"
+    assert lines[2] == lines[0] + " --stream-export --field-chunk 2 --write-workers 3 --spill-dir %s" % (tmp_path / "sp")
     assert lines[3] == lines[0]
     cmp_call = all_calls[3][1]
     assert "scripts/compare_exports.py %s %s --out %s" % (tmp_path / "ref", tmp_path / "out",
@@ -116,7 +118,7 @@ def test_predict_mindboggle_env_overrides(tmp_path):
 def test_scaling_bench_default_configs(tmp_path):
     """slurm/scaling_bench.sh with the default CONFIGS (singularity and nvidia-smi faked): one run
     call per configuration with the documented flags, EXPORT_REPS for the *_export ones, and
-    EXPORT_DIR removed after an export run."""
+    EXPORT_DIR / SPILL_DIR removed after an export run."""
     bin_dir = _fake_tools(tmp_path)
     for name in ("x2.pt", "v2.pt"):
         (tmp_path / name).write_bytes(b"")
@@ -127,18 +129,23 @@ def test_scaling_bench_default_configs(tmp_path):
     exp = tmp_path / "exp"
     exp.mkdir()
     skip = {"CONFIGS", "REPS", "EXPORT_REPS", "LABEL_SET", "WRITE_WORKERS", "EXTRA", "STORE", "SLURM_JOB_ID",
-            "FIELD_CHUNK", "ENC_CHUNK", "X3B_CKPT"}
+            "FIELD_CHUNK", "ENC_CHUNK", "X3B_CKPT", "SPILL_DIR"}
     env = {k: v for k, v in os.environ.items() if k not in skip}
     env.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), LOG=str(tmp_path / "calls.log"), REPO=REPO,
                LISTS=str(lists), SIZES="3", X2_CKPT=str(tmp_path / "x2.pt"), V2_CKPT=str(tmp_path / "v2.pt"),
-               OUT=str(tmp_path / "out"), EXPORT_DIR=str(exp))
+               OUT=str(tmp_path / "out"), EXPORT_DIR=str(exp), SPILL_DIR=str(tmp_path / "spill"))
+    (tmp_path / "spill").mkdir()
     res = subprocess.run(["bash", os.path.join(REPO, "slurm", "scaling_bench.sh")], env=env, capture_output=True,
                          text=True, timeout=120)
     assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
     calls = (tmp_path / "calls.log").read_text().splitlines()
     runs = {c.split("--config ")[1].split()[0]: c for c in calls if " run --checkpoint " in c}
-    assert sorted(runs) == sorted(["x2_coarse", "x2_fine_rc2", "x2_2pass_fine_rc2", "v2_fine_rc2",
-                                   "x2_fine_rc2_export", "v2_fine_rc2_export"])
+    assert sorted(runs) == sorted(["x2_coarse", "x2_fine_rc2", "x2_2pass_fine_rc2", "x2_fine_rc2_cpu",
+                                   "x2_fine_rc2_cpu_pageable", "v2_fine_rc2", "x2_fine_rc2_export", "v2_fine_rc2_export"])
+    for cfg in ("x2_fine_rc2_cpu", "x2_fine_rc2_cpu_pageable"):
+        assert "--path stream --svf-integration-grid fine --recenter 2" in runs[cfg]
+        assert "--store-device cpu " in runs[cfg] and ("--no-pin-store" in runs[cfg]) is cfg.endswith("pageable")
+    assert all("--store-device auto " in runs[c] for c in runs if not c.endswith(("_cpu", "_pageable")))
     assert "summarize" in calls[-1]
     assert "--checkpoint %s" % (tmp_path / "v2.pt") in runs["v2_fine_rc2"]
     assert "--path export --fields-only --svf-integration-grid fine --recenter 2" in runs["v2_fine_rc2"]
@@ -146,10 +153,11 @@ def test_scaling_bench_default_configs(tmp_path):
         c = runs[cfg]
         assert "--checkpoint %s" % (tmp_path / ck) in c and "--fields-only" not in c
         assert ("--path export --svf-integration-grid fine --recenter 2 --export-dir %s --label-set train18 "
-                "--write-workers 2" % exp) in c
+                "--write-workers 2 --spill-dir %s" % (exp, tmp_path / "spill")) in c
         assert "--reps 1 " in c
     assert all("--reps 2 " in runs[c] for c in ("x2_coarse", "x2_fine_rc2", "x2_2pass_fine_rc2", "v2_fine_rc2"))
-    assert not exp.exists()
+    assert all("--spill-dir" not in runs[c] for c in runs if not c.endswith("_export"))
+    assert not exp.exists() and not (tmp_path / "spill").exists()
 
 
 _PROBE_SVF = "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4"

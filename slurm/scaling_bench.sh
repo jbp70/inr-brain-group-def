@@ -21,6 +21,9 @@
 #   x2_coarse            x2 best.pt, stream path, velocity-grid integration (as trained), no re-centring
 #   x2_fine_rc2          x2 best.pt, stream path, fine (1 mm) integration, --recenter 2 (the evaluated setting)
 #   x2_2pass_fine_rc2    as x2_fine_rc2 with --two-pass
+#   x2_fine_rc2_cpu      as x2_fine_rc2 with the encoder store in host memory at every N (--store-device cpu): the
+#                        cpu-store copies through the 4 x 32 MiB pinned staging ring (the default)
+#   x2_fine_rc2_cpu_pageable  as x2_fine_rc2_cpu with plain pageable copies (--no-pin-store): pinned vs pageable
 #   x2_fine_rc2_predict  as x2_fine_rc2 through the inrgroup.predict code path (expected to run out of memory
 #                        at large N: u cache of all N on the GPU, dense fields of all N in host RAM)
 #   x3b_fine_rc2_predict x3b best.pt (INR residual), predict path, fine, --recenter 2 (optional; only at X3B_SIZES,
@@ -32,14 +35,17 @@
 #                        subject, atlas, atlas_seg) written to EXPORT_DIR on node-local disk, sized and deleted
 #                        after every N (~160 MB / subject compressed, ~220 MB raw: ~110-160 GB at N 708)
 #   v2_fine_rc2_export   as x2_fine_rc2_export with the V2 checkpoint
+#   The two *_export configurations pass --spill-dir SPILL_DIR: wherever the store goes to the host (STORE auto picks
+#   cpu at N 708), the images, velocities and encoder store live in scratch files on node-local disk instead of host
+#   memory (~110 MB / subject for x2, ~120 for V2; up to ~85 GB at N 708), so host memory does not grow with N.
 #
 # Environment overrides: REPO (frozen copy of this repo, required in practice), SIF, EXPORT (npy_v3),
 # LISTS (subject lists; created with `scaling_bench.py lists` if group_N<n>.txt is missing), SIZES
-# (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 v2_fine_rc2
-# x2_fine_rc2_export v2_fine_rc2_export"), X2_CKPT, V2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2),
+# (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_cpu
+# x2_fine_rc2_cpu_pageable v2_fine_rc2 x2_fine_rc2_export v2_fine_rc2_export"), X2_CKPT, V2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2),
 # EXPORT_REPS (1: reps of the two *_export configurations), EXPORT_DIR (default $TMPDIR/export, removed after every
-# export run), LABEL_SET (train18), WRITE_WORKERS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu),
-# OUT, EXTRA (e.g. "--no-pin-store" for a pageable cpu store).
+# export run), SPILL_DIR (default $TMPDIR/spill; "none" = no spill), LABEL_SET (train18), WRITE_WORKERS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu),
+# OUT, EXTRA (e.g. "--no-pin-store" for pageable cpu-store copies everywhere).
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
 REPO=${REPO:-$PROJ/inr-brain-group-def}
@@ -47,7 +53,7 @@ SIF=${SIF:-/autofs/space/crater_001/users/jn85/Singularity_Files/pt_nv.sif}
 EXPORT=${EXPORT:-$PROJ/data/npy_v3}
 LISTS=${LISTS:-$PROJ/inr_runs/results/scaling_bench/lists}
 SIZES=${SIZES:-"101 202 404 708"}
-CONFIGS=${CONFIGS:-"x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 v2_fine_rc2 x2_fine_rc2_export v2_fine_rc2_export"}
+CONFIGS=${CONFIGS:-"x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_cpu x2_fine_rc2_cpu_pageable v2_fine_rc2 x2_fine_rc2_export v2_fine_rc2_export"}
 X2_CKPT=${X2_CKPT:-$PROJ/inr_runs/results/x2_svf2_nores/ckpt/best.pt}
 V2_CKPT=${V2_CKPT:-$PROJ/inr_runs/results/v2_k2_full_n32/ckpt/best.pt}
 X3B_CKPT=${X3B_CKPT:-$PROJ/inr_runs/results/x3b_svf2_res_s8/ckpt/best.pt}
@@ -69,6 +75,9 @@ export PYTORCH_CUDA_ALLOC_CONF=${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:Tr
 export PYTHONDONTWRITEBYTECODE=1
 export TMPDIR=/scratch/$JOB
 EXPORT_DIR=${EXPORT_DIR:-$TMPDIR/export}
+SPILL_DIR=${SPILL_DIR:-$TMPDIR/spill}
+SPILL=()
+[ "$SPILL_DIR" != none ] && SPILL=(--spill-dir "$SPILL_DIR")
 mkdir -p "$TMPDIR" "$OUT" "$LISTS"
 echo "host $(hostname)  job $JOB  repo $(git -C "$REPO" log --oneline -1 2>/dev/null || echo "$REPO")"
 echo "export $EXPORT  lists $LISTS  sizes $SIZES  configs $CONFIGS  reps $REPS  out $OUT  alloc $PYTORCH_CUDA_ALLOC_CONF"
@@ -88,19 +97,23 @@ cp "$LISTS/groups.json" "$OUT/" 2>/dev/null
 
 fails=0
 for cfg in $CONFIGS; do
+    S=$STORE
     case $cfg in
         x2_coarse)            CK=$X2_CKPT;  A=(--path stream --svf-integration-grid coarse --recenter 0) ;;
         x2_fine_rc2)          CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2) ;;
         x2_2pass_fine_rc2)    CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2 --two-pass) ;;
+        x2_fine_rc2_cpu)      CK=$X2_CKPT;  A=(--path stream --svf-integration-grid fine --recenter 2); S=cpu ;;
+        x2_fine_rc2_cpu_pageable) CK=$X2_CKPT; A=(--path stream --svf-integration-grid fine --recenter 2 --no-pin-store)
+                              S=cpu ;;
         x2_fine_rc2_predict)  CK=$X2_CKPT;  A=(--path predict --svf-integration-grid fine --recenter 2) ;;
         x3b_fine_rc2_predict) CK=$X3B_CKPT; A=(--path predict --svf-integration-grid fine --recenter 2 --subject-chunk 16) ;;
         v2_fine_rc2)          CK=$V2_CKPT;  A=(--path export --fields-only --svf-integration-grid fine --recenter 2) ;;
         x2_fine_rc2_export)   CK=$X2_CKPT;  A=(--path export --svf-integration-grid fine --recenter 2
                                                --export-dir "$EXPORT_DIR" --label-set "$LABEL_SET"
-                                               --write-workers "$WRITE_WORKERS") ;;
+                                               --write-workers "$WRITE_WORKERS" "${SPILL[@]}") ;;
         v2_fine_rc2_export)   CK=$V2_CKPT;  A=(--path export --svf-integration-grid fine --recenter 2
                                                --export-dir "$EXPORT_DIR" --label-set "$LABEL_SET"
-                                               --write-workers "$WRITE_WORKERS") ;;
+                                               --write-workers "$WRITE_WORKERS" "${SPILL[@]}") ;;
         *) echo "unknown configuration $cfg"; fails=$((fails + 1)); continue ;;
     esac
     exp=0
@@ -121,10 +134,10 @@ for cfg in $CONFIGS; do
         # shellcheck disable=SC2086
         run scripts/scaling_bench.py run --checkpoint "$CK" --export-root "$EXPORT" \
             --subjects-file "$LISTS/group_N$n.txt" --config "$cfg" "${A[@]}" --encoder-chunk "$ENC_CHUNK" \
-            --field-chunk "$FIELD_CHUNK" --store-device "$STORE" --reps "$R" $EXTRA --out "$rec.json"
+            --field-chunk "$FIELD_CHUNK" --store-device "$S" --reps "$R" $EXTRA --out "$rec.json"
         rc=$?
         echo "$rc" > "$rec.rc"
-        [ "$exp" = 1 ] && rm -rf "$EXPORT_DIR"
+        [ "$exp" = 1 ] && rm -rf "$EXPORT_DIR" "$SPILL_DIR"
         echo "################ $cfg N $n finished rc $rc  $(date)"
         if [ "$rc" != 0 ]; then
             fails=$((fails + 1))

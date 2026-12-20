@@ -148,15 +148,17 @@ def resolve_cases(export_root, keys, split=None, label_set=None):
     return out
 
 
-def load_images(cases, shape=None):
+def load_images(cases, shape=None, alloc=None):
     """float32 [N, X, Y, Z] array of the image.npy files of `resolve_cases` (all one shape, and
-    ``shape`` if given; ValueError otherwise)."""
+    ``shape`` if given; ValueError otherwise). ``alloc(shape)`` (optional) returns the float32
+    array to fill (e.g. a memory-mapped spill file; default np.empty)."""
     first = np.load(cases[0][1], mmap_mode="r")
     shp = tuple(int(s) for s in first.shape)
     if shape is not None and shp != tuple(int(s) for s in shape):
         raise ValueError("images are %s, expected %s" % (shp, tuple(shape)))
     del first
-    out = np.empty((len(cases),) + shp, np.float32)
+    full = (len(cases),) + shp
+    out = np.empty(full, np.float32) if alloc is None else alloc(full)
     for i, case in enumerate(cases):
         key, path = case[0], case[1]
         a = np.load(path)
