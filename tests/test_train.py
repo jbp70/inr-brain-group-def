@@ -411,6 +411,7 @@ def test_train_cli_cascade_startup_errors(export, fine_export, stage1, tmp_path)
     torch.save(ck, steps0)
     zero = str(tmp_path / "zero.pt")
     torch.save({"model": {"foo": torch.zeros(2)}}, zero)
+    trunkless = _trunkless_ckpt(stage1["nores"], str(tmp_path / "trunkless.pt"))
     frozen = ["--cascade", "frozen", "--stage1-checkpoint"]
     cases = [
         (["--cascade", "frozen"] + NORES, "--stage1-checkpoint"),
@@ -431,6 +432,7 @@ def test_train_cli_cascade_startup_errors(export, fine_export, stage1, tmp_path)
         (["--val-parcels", "nosuchset"], "nosuchset"),
         (["--init-from", str(tmp_path / "missing.pt")], "cannot load"),
         (["--init-from", zero], "no parameter"),
+        (["--init-from", trunkless] + NORES, "--init-allow-fresh-trunk"),
     ]
     for k, (extra, msg) in enumerate(cases):
         run = tmp_path / ("bad%d" % k)
@@ -442,6 +444,35 @@ def test_train_cli_cascade_startup_errors(export, fine_export, stage1, tmp_path)
     run = tmp_path / "nolut"
     res = _train(export, run, "--steps", "1", "--val-parcels", "synthfine")
     assert res.returncode == 2 and "label_luts.json" in res.stderr and not os.path.exists(str(run))
+
+
+def _trunkless_ckpt(src_path, out_path):
+    """A copy of ``src_path`` whose ModelConfig differs only in an unused field (feature_dim of an
+    svf_coarse model without residual: same shapes, so --init-from runs partial) and whose
+    encoder.enc.* tensors are removed (they would stay fresh)."""
+    ck = compat.torch_load(src_path)
+    ck["model_config"]["feature_dim"] = int(ck["model_config"]["feature_dim"]) + 1
+    ck["model"] = {k: v for k, v in ck["model"].items() if not k.startswith("encoder.enc.")}
+    torch.save(ck, out_path)
+    return out_path
+
+
+def test_train_cli_init_from_fresh_trunk(fine_export, stage1, tmp_path):
+    """A partial --init-from that leaves encoder trunk tensors fresh exits 2 (startup-errors test);
+    with --init-allow-fresh-trunk it runs, keeps the WARNING and copies every other match."""
+    trunkless = _trunkless_ckpt(stage1["nores"], str(tmp_path / "trunkless.pt"))
+    run = tmp_path / "allowed"
+    res = _train(fine_export, run, "--steps", "2", "--val-every", "0", "--max-steps-this-run", "0",
+                 "--init-from", trunkless, "--init-allow-fresh-trunk", *NORES)
+    _ok(res)
+    assert "encoder trunk tensors keep their fresh initialisation" in res.stderr
+    rec = _config(run)["init_from"]
+    src = compat.torch_load(trunkless)["model"]
+    p = _ck(run)["model"]
+    fresh = [k for k in p if k not in src]
+    assert fresh and all(k.startswith("encoder.enc.") for k in fresh)
+    assert rec["mode"] == "partial" and rec["fresh"] == len(fresh) and rec["copied"] == len(p) - len(fresh)
+    assert all(torch.equal(p[k], src[k]) for k in p if k not in fresh)
 
 
 def test_train_cli_init_from(fine_export, stage1, tmp_path):

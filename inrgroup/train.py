@@ -23,7 +23,8 @@ groups pre-warped by a frozen stage 1 (--stage1-checkpoint, embedded in every ch
 ``frozen_stage``); --cascade recursive runs one shared svf_coarse model --passes times
 (--recursive-grad full | detach). Cascade checkpoints add ``cascade`` (CascadeConfig); resume
 needs the same mode / passes / grad mode (else exit 2). --init-from CKPT initialises a fresh run
-from any checkpoint's weights (strict for the same ModelConfig, else by name and shape).
+from any checkpoint's weights (strict for the same ModelConfig, else by name and shape; a partial
+init that leaves encoder trunk tensors fresh exits 2 unless --init-allow-fresh-trunk).
 --val-subject-pairs / --val-parcels SET add validation keys; --val-at-start validates at step 0.
 
 Pair-map fold term (pair-fold design 4, 5; `inrgroup.pairfold`): --lambda-pair-fold W > 0 adds
@@ -290,6 +291,9 @@ def build_parser():
     a("--init-from", default=None, metavar="PATH",
       help="fresh run: initialise the weights from this checkpoint (strict for the same ModelConfig, else every "
            "name-and-shape match)")
+    a("--init-allow-fresh-trunk", action="store_true",
+      help="--init-from: accept a partial init that leaves encoder trunk tensors (stem / enc / down) fresh, e.g. "
+           "a checkpoint of other --enc-widths (default: exit 2)")
     # Validation options
     a("--val-subject-pairs", action="store_true", help="add the subject-space pair keys (spair_*, inv_residual_mm)")
     a("--val-at-start", action="store_true", help="fresh run: validate once at step 0 (best.pt not updated)")
@@ -514,6 +518,11 @@ def run(argv=None):
                 mode, copied, fresh_names = init_from_plan(init_ck, cfg, ref_shapes)
             except ValueError as e:
                 raise ValueError("--init-from %s: %s" % (args.init_from, e))
+            trunk = [k for k in fresh_names if k.startswith(INIT_TRUNK_PREFIXES)]
+            if mode == "partial" and trunk and not args.init_allow_fresh_trunk:
+                raise ValueError("--init-from %s: partial init would leave %d encoder trunk tensors fresh (e.g. %s; "
+                                 "a checkpoint of other --enc-widths?); pass --init-allow-fresh-trunk to accept"
+                                 % (args.init_from, len(trunk), ", ".join(trunk[:3])))
             init_src = init_ck["model"]
             init_info = {"path": os.path.abspath(args.init_from), "mode": mode, "copied": len(copied),
                          "fresh": len(fresh_names), "fresh_names": fresh_names, "copied_names": copied}

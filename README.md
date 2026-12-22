@@ -153,7 +153,7 @@ own velocities, the composed fields are not centred.
 | `--stage1-checkpoint PATH` | `frozen`: the stage-1 training checkpoint (svf_coarse, `svf_steps` >= 1, same grid; a cascade checkpoint is rejected). Needed on a fresh run; afterwards the stage-1 weights are embedded in every checkpoint (`frozen_stage`, sha256-fingerprinted) and restored from there; a changed file on resume only warns |
 | `--passes K` | `recursive`: passes in [2, 4] (default 2) |
 | `--recursive-grad full\|detach` | `recursive`: gradients through every pass (default) or through the last pass only |
-| `--init-from PATH` | fresh run: copy weights from a checkpoint, strict for the same model config, else every tensor whose name and shape match (partial; the fresh names are logged, with a WARNING for fresh encoder-trunk tensors; zero matches exit 2). Recorded in config.json as `init_from`; ignored on resume |
+| `--init-from PATH` | fresh run: copy weights from a checkpoint, strict for the same model config, else every tensor whose name and shape match (partial; the fresh names are logged; zero matches exit 2, and so do fresh encoder-trunk tensors (stem / enc / down, e.g. a checkpoint of other `--enc-widths`) unless `--init-allow-fresh-trunk`, which logs a WARNING instead). Recorded in config.json as `init_from`; ignored on resume |
 
 Stage 2 / the shared model must be svf_coarse with `--svf-steps` >= 1; `recursive` also needs
 `--svf-residual 0` and `--svf-factor` >= 2. Invalid combinations exit 2 before anything is
