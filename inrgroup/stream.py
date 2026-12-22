@@ -2,18 +2,22 @@
 ``--path stream``). Nothing here changes the default training / validation / predict code.
 
 `inrgroup.predict` keeps, for the whole group at once: every stored activation of the chunked
-encoder (all levels' skips and decoder outputs, ~142 MB per subject at 1 mm with the default
+encoder (all levels' skips and decoder outputs, ~156 MB per subject at 1 mm with the default
 widths), the integrated displacement u of every subject on the device (`SVFCoarse.coarse`;
 with ``--svf-integration-grid fine`` [N, 3, 160, 224, 192] float32 = 82.6 MB per subject) and
 the dense forward fields in host RAM (82.6 MB per subject, more with --two-pass). At N = 708 the
 GPU part alone is ~58 GB. This module provides the pieces of a path that keeps none of these:
 
 * `encode_streamed`: the chunked GroupUNet forward of `encoder.GroupUNet._forward_chunked` with
-  the same ops in the same order (bit-identical `GroupFeatures`), but every stored activation
-  chunk is released after its last consumer, so the stored peak is about one 2 mm skip plus one
-  2 mm decoder output per subject instead of all levels' activations (`store_bytes_per_subject`).
-  With a cpu store and a cuda device the store copies go through a small ring of reusable pinned
-  staging buffers (`StagedCopier`, 4 x 32 MiB, independent of N; same bytes) and released host
+  the same ops on the same chunk values (bit-identical `GroupFeatures`), but every stored
+  activation chunk is released after its last consumer, so the stored peak is about one 2 mm
+  skip plus one 2 mm decoder output per subject instead of all levels' activations
+  (`store_bytes_per_subject`). The leading non-group blocks run per encoder chunk on the device
+  and store only the skips and the chain's last output; with a cpu store and no feature heads the
+  velocity head runs right after its decoder block, so that block's output is never stored
+  (x2 / V2 at default widths: ~311 instead of ~640 MB host <-> GPU per subject). With a cpu
+  store and a cuda device the store copies go through a small ring of reusable pinned staging
+  buffers (`StagedCopier`, 4 x 32 MiB, independent of N; same bytes) and released host
   chunks are reused for later chunks of the same shape; with a `SpillDir` the stored activations
   are scratch files on disk (explicit I/O) and the returned features memory-mapped files, so the
   host keeps no O(N) anonymous memory; the 1 mm velocity head (velocity factor 1) is supported; the
@@ -315,6 +319,16 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
     last use. Equal to ``model.encode(images, chunk=chunk, store_device=store_device)`` (fp32, no
     AMP) bit for bit, whatever ``pin_memory`` / ``spill`` are.
 
+    Fewer store round trips, same ops per chunk: the leading chain of non-group blocks (stem ->
+    enc[0] -> down[0] -> ... up to the first group block; for group_blocks "decoder" up to
+    down[L - 2]) runs chunk by chunk on the device, and only the skips (enc[l] outputs) and the
+    chain's last output go to the store. With a cpu store, no feature heads and a velocity head of
+    factor >= 2 on the lowest decoder level built (x2, V2), the velocity head runs on each chunk of
+    that decoder block's pass 2 as soon as it is produced, so the 2 mm decoder output is never
+    stored (the [N, 3, ...] velocity is allocated when that block starts instead of after it;
+    cpu pages are committed as it fills). A cuda store keeps the separate velocity-head sweep, so
+    its stored peak is unchanged.
+
     ``images``: a tensor [N, C, X, Y, Z], or a callable ``(i0, i1) -> [i1 - i0, C, X, Y, Z]``
     tensor on any device (then ``n`` = N is required); the callable is called once per encoder
     chunk for the stem and, with the 1 mm velocity head (velocity factor 1), once more for the
@@ -332,8 +346,10 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
     page-faulting allocation; unreused buffers are freed at the end of the block, so the stored
     peak is unchanged). ``info`` (dict, optional) receives ``pinned`` (bool: staged copies used),
     ``chunks`` (encoder chunks), ``pinned_bytes`` (staging ring), ``staged_bytes`` (bytes through
-    it), ``spill`` (bool), ``spill_bytes`` (bytes of spill files created by this call) and
-    ``reused_buffers`` (host chunks reused)."""
+    it), ``spill`` (bool), ``spill_bytes`` (bytes of spill files created by this call),
+    ``reused_buffers`` (host chunks reused), ``chain_blocks`` (blocks of the per-chunk leading
+    chain, stem included) and ``fused_velocity`` (bool: velocity head run inside its decoder
+    block)."""
     enc = model.encoder
     shape = tuple(model.grid.shape)
     chunk = int(chunk)
@@ -444,14 +460,16 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
         if pool is not None:
             pool.clear()          # buffers not reused by this block's outputs are freed
 
-    def run(blk, make_input, release=None, gather=False):
+    def run(blk, make_input, release=None, gather=False, then=None):
         """``blk`` over every chunk (two passes for a group block, as `_forward_chunked`);
         release(i) after chunk i's last read. Returns the list of stored chunks, or with
-        ``gather`` the [N, ...] tensor."""
+        ``gather`` the [N, ...] tensor. ``then``: a block applied to each output chunk on the
+        device before it is stored (its output is stored instead)."""
         sink = Sink(gather)
+        post = then if then is not None else (lambda y: y)
         if not getattr(blk, "group", False):
             for i in range(nb):
-                sink.add(i, blk(make_input(i)))
+                sink.add(i, post(blk(make_input(i))))
                 if release is not None:
                     release(i)
             end_block()
@@ -465,7 +483,7 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
         mean = (acc / n).to(pre.dtype)
         del pre
         for i in range(nb):  # pass 2
-            sink.add(i, blk.conv_with_mean(blk.pre(make_input(i)), mean))
+            sink.add(i, post(blk.conv_with_mean(blk.pre(make_input(i)), mean)))
             if release is not None:
                 release(i)
         end_block()
@@ -488,26 +506,58 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
 
     with torch.no_grad(), (copier if copier is not None else contextlib.nullcontext()):   # copier.close() at the end
         n_levels = len(enc.enc_widths)
-        h = run(enc.stem, image_chunk)
-        skips = []
+        # encoder blocks in run order, with the level of each enc[l] (its output is skip l) or -1
+        seq = [(enc.stem, -1)]
         for l in range(n_levels):
             if l > 0:
-                h = run(enc.down[l - 1], from_list(h))      # input skips[l - 1]: the decoder reads it later
-            h = run(enc.enc[l], from_list(h), dropper(h))   # the stem / down output: last use
-            skips.append(h)
+                seq.append((enc.down[l - 1], -1))
+            seq.append((enc.enc[l], l))
+        k = 1                                               # the stem is a plain conv
+        while k < len(seq) and not getattr(seq[k][0], "group", False):
+            k += 1
+        chain = seq[:k]
+        skips = [[] for _, l in chain if l >= 0]
+        h = None if chain[-1][1] >= 0 else []
+        for i in range(nb):     # the leading non-group chain per chunk on the device
+            x = image_chunk(i)
+            for j, (blk, l) in enumerate(chain):
+                x = blk(x)
+                if l >= 0:
+                    skips[l].append(put(x))                 # skip l: read by down[l] and the decoder
+                elif j == k - 1:
+                    h.append(put(x))                        # the chain's last output: the next block's input
+            del x
+        end_block()
+        if h is None:
+            h = skips[-1]
+        for blk, l in seq[k:]:
+            if l < 0:
+                h = run(blk, from_list(h))                  # input: the last skip, the decoder reads it later
+            else:
+                h = run(blk, from_list(h), dropper(h))      # the down output: last use
+                skips.append(h)
         read = Counter(enc.head_levels)
         if enc.velocity_factor:
             read[enc.vel_level] += 1
+        # velocity head inside its decoder block (cpu store, no feature heads; docstring)
+        fuse_vel = (store.type == "cpu" and not enc.heads and enc.velocity_factor >= 2
+                    and enc.vel_level == enc.min_level < n_levels - 1)
+        vel = None
         outs = {n_levels - 1: h}
         a = b = None
         for l in range(n_levels - 2, enc.min_level - 1, -1):
             a, b = h, skips[l]
             drop = (b,) if read[l + 1] else (a, b)          # level l + 1 output kept only if a head reads it
-            h = run(enc.dec[l], lambda i, a=a, b=b: enc._up_cat(get(a[i]), get(b[i])), dropper(*drop))
+            fused = fuse_vel and l == enc.vel_level
+            h = run(enc.dec[l], lambda i, a=a, b=b: enc._up_cat(get(a[i]), get(b[i])), dropper(*drop),
+                    gather=fused, then=enc.vel_head if fused else None)
             skips[l] = None
             if not read[l + 1]:
                 outs.pop(l + 1, None)
-            outs[l] = h
+            if fused:
+                vel, h = h, None
+            else:
+                outs[l] = h
         del a, b, h
         skips = None
         left = Counter(read)
@@ -517,7 +567,6 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
             return dropper(outs[l]) if left[l] == 0 else None
 
         grids = [run(head, from_list(outs[l]), take(l), gather=True) for head, l in zip(enc.heads, enc.head_levels)]
-        vel = None
         if enc.velocity_factor == 1:   # the 1 mm head per encoder chunk, as GroupUNet._forward_chunked
             out0, release = outs[0], take(0)
             sink = Sink(True)
@@ -528,7 +577,7 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
             del out0
             end_block()
             vel = sink.out
-        elif enc.velocity_factor:
+        elif enc.velocity_factor and not fuse_vel:     # fused: computed in its decoder block
             vel = run(enc.vel_head, from_list(outs[enc.vel_level]), take(enc.vel_level), gather=True)
         outs = None
         feats = GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], enc.feature_scales,
@@ -536,7 +585,8 @@ def encode_streamed(model, images, chunk, store_device=None, n=None, pin_memory=
     if isinstance(info, dict):
         info.update(pinned=pin, chunks=nb, pinned_bytes=copier.pinned_bytes if copier is not None else 0,
                     staged_bytes=copier.staged_bytes if copier is not None else 0, spill=spill is not None,
-                    spill_bytes=(spill.bytes - spill_bytes0) if spill is not None else 0, reused_buffers=reused[0])
+                    spill_bytes=(spill.bytes - spill_bytes0) if spill is not None else 0, reused_buffers=reused[0],
+                    chain_blocks=k, fused_velocity=fuse_vel)
     return feats.to(dtype=model._param_dtype())
 
 
@@ -578,7 +628,11 @@ def store_bytes_per_subject(model):
     ``full`` = what `GroupUNet._forward_chunked` holds at its end (every skip, every decoder
     output, the heads and the velocity); ``streamed_peak`` = the `encode_streamed` peak at
     chunk granularity (max over the blocks of the activations still needed, a block's input
-    released chunk by chunk as its output grows; one chunk's working memory not included);
+    released chunk by chunk as its output grows; one chunk's working memory not included; with
+    a cpu store and the fused velocity head the 2 mm decoder output is never stored, and the
+    velocity, allocated when its decoder block starts, commits host pages only as it is written
+    while that block's inputs are released chunk by chunk, so the committed host peak stays
+    within this value);
     ``outputs`` = the returned feature grids + velocity."""
     enc = model.encoder
     shapes = _level_shapes(model)

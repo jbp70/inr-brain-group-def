@@ -119,6 +119,16 @@ def _model(kind, shape=SHAPE, seed=0, vel_scale=0.2):
         kw.update(deformation="svf_coarse", svf_residual=True)
     elif kind == "cd4":
         kw.update(feature_scales=(4, 8))
+    elif kind == "nores_f4":
+        kw.update(deformation="svf_coarse", svf_residual=False, svf_factor=4)
+    elif kind in ("nores_all", "nores_none"):
+        kw.update(deformation="svf_coarse", svf_residual=False, group_blocks=kind[6:])
+    elif kind == "res_all":
+        kw.update(deformation="svf_coarse", svf_residual=True, group_blocks="all")
+    elif kind == "cd_none":
+        kw.update(group_blocks="none")
+    elif kind == "nores_l5":     # 5 levels (the x2 layout), needs a larger grid (KIND_SHAPE)
+        kw.update(deformation="svf_coarse", svf_residual=False, enc_widths=(4, 8, 8, 8, 8))
     torch.manual_seed(seed)
     model = build_model(ModelConfig(**kw)).eval()
     if model.encoder.vel_head is not None:
@@ -128,20 +138,37 @@ def _model(kind, shape=SHAPE, seed=0, vel_scale=0.2):
     return model
 
 
-@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res", "cd", "cd4"])
+KIND_SHAPE = {"nores_l5": (64, 72, 64)}
+# blocks of the per-chunk leading chain (stem, enc0, down0, enc1, ...) up to the first group block
+KIND_CHAIN = {"nores_all": 1, "res_all": 1, "nores_none": 6, "cd_none": 6, "nores_l5": 9}
+FUSED_KINDS = ("nores", "nores_f4", "nores_all", "nores_none", "nores_l5")   # velocity head inside dec
+
+
+@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res", "cd", "cd4", "nores_f4", "nores_all", "nores_none",
+                                  "res_all", "cd_none", "nores_l5"])
 def test_encode_streamed_bit_identical(kind, device):
-    model = _model(kind).to(device)
-    x = torch.rand((5, 1) + SHAPE, generator=torch.Generator().manual_seed(2))
-    for chunk, store in ((2, device), (3, torch.device("cpu")), (5, device)):
+    """encode_streamed = model.encode(chunk=c) bit for bit for every model kind (velocity factors 1 /
+    2 / 4, residual, centered_disp, group_blocks decoder / all / none, 5 levels), chunks and stores;
+    the leading non-group chain and the fused velocity head (cpu store only) are engaged as
+    expected."""
+    shape = KIND_SHAPE.get(kind, SHAPE)
+    model = _model(kind, shape=shape).to(device)
+    x = torch.rand((5, 1) + shape, generator=torch.Generator().manual_seed(2))
+    cpu = torch.device("cpu")
+    for chunk, store in ((2, device), (3, cpu), (5, device), (2, cpu), (1, cpu)):
         with torch.no_grad():
             ref = model.encode(x, chunk=chunk, store_device=store)
-        got = ST.encode_streamed(model, x, chunk, store)
+        info = {}
+        got = ST.encode_streamed(model, x, chunk, store, info=info)
         assert len(got.grids) == len(ref.grids) and got.factors == ref.factors
         for a, b in zip(got.grids + got.means, ref.grids + ref.means):
             assert a.device == b.device and torch.equal(a, b)
         assert (got.velocity is None) == (ref.velocity is None)
         if ref.velocity is not None:
+            assert got.velocity.device == ref.velocity.device
             assert torch.equal(got.velocity, ref.velocity) and got.velocity_factor == ref.velocity_factor
+        assert info["chain_blocks"] == KIND_CHAIN.get(kind, 5), (kind, info)
+        assert info["fused_velocity"] is (kind in FUSED_KINDS and store.type == "cpu"), (kind, chunk, store)
     with pytest.raises(ValueError):
         ST.encode_streamed(model, x[:, :, :-1], 2)
     with pytest.raises(ValueError):
@@ -156,11 +183,26 @@ def _assert_feats_equal(got, ref):
     assert got.velocity.device == ref.velocity.device and torch.equal(got.velocity, ref.velocity)
 
 
-@pytest.mark.parametrize("kind", ["nores", "nores_f1"])
+def _nores_staged_bytes(model, n):
+    """Host <-> GPU bytes of encode_streamed with a cpu store for the 3-level "nores" model (every
+    tensor staged): H2D = image + enc[2] input twice (group block) + dec[1] / dec[0] inputs twice
+    (up + skip); D2H = skips 0, 1 + down[1] output + enc[2] output + dec[1] output + velocity
+    (stem / enc / down chain per chunk on the GPU, velocity head fused into dec[0])."""
+    w = model.encoder.enc_widths
+    vox = [ST._vox(s) for s in ST._level_shapes(model)]
+    act = [w[l] * vox[l] * 4 for l in range(3)]
+    img = ST._vox(model.grid.shape) * 4
+    h2d = img + 2 * act[2] + 2 * (act[2] + act[1]) + 2 * (act[1] + act[0])
+    d2h = act[0] + act[1] + act[2] + act[2] + act[1] + 3 * vox[0] * 4
+    return n * (h2d + d2h)
+
+
+@pytest.mark.parametrize("kind", ["nores", "nores_f1", "nores_none", "res"])
 def test_encode_streamed_pinned_and_provider_cuda(kind, monkeypatch):
     """cpu store from cuda: staged pinned copies (a ring of 3 slots of 4 KiB, so every stored
     chunk is split into many pieces and slots are reused) and pageable copies, tensor input and an
-    image provider, all bit-identical to model.encode; a cuda store is never pinned."""
+    image provider, all bit-identical to model.encode; a cuda store is never pinned. For "nores"
+    the staged bytes are exactly the reduced traffic (`_nores_staged_bytes`)."""
     if not torch.cuda.is_available():
         pytest.skip("CUDA not available")
     monkeypatch.setattr(ST, "STAGE_MIN_BYTES", 0)
@@ -183,6 +225,10 @@ def test_encode_streamed_pinned_and_provider_cuda(kind, monkeypatch):
                 assert (info["pinned"], info["chunks"], info["spill"]) == (pin, -(-5 // c), False), (c, pin, src)
                 assert (info["pinned_bytes"] > 0) is pin and (info["staged_bytes"] > 0) is pin, (c, pin, src)
                 assert (info["reused_buffers"] > 0) is (c == 2), (c, pin, src)   # chunks 2, 2, 1: chunk 0 reused
+                if kind == "nores" and pin:     # provider images: plain .to (not staged)
+                    img = 5 * ST._vox(SHAPE) * 4 if src == "provider" else 0
+                    assert info["staged_bytes"] == _nores_staged_bytes(model, 5) - img, (c, src)
+                assert info["fused_velocity"] is (kind in ("nores", "nores_none")), (c, pin, src)
                 _assert_feats_equal(got, ref)
         info = {}
         got = ST.encode_streamed(model, x, c, "cpu", info=info)    # default: pinned
@@ -262,7 +308,7 @@ def test_spill_dir(tmp_path):
     assert not os.path.exists(sp.path) and os.listdir(root) == []
 
 
-@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res"])
+@pytest.mark.parametrize("kind", ["nores", "nores_f1", "res", "nores_f4", "nores_all", "nores_none"])
 def test_encode_streamed_spill(kind, device, tmp_path, monkeypatch):
     """A SpillDir store (cpu) gives model.encode's features; the returned velocity / grids are
     spill files; a cuda store with a spill is refused."""
