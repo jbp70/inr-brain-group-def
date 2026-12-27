@@ -381,9 +381,11 @@ def export_streamed(stages, images, read_labels, subjects, affine, grid, out, op
         return subs, dn
 
     def composed(dn, j, upto):
-        f = dn[0][j]
-        for m in range(1, upto):
-            f = RC.compose_mm(dn[m][j], f, grid)
+        """fwd_{1..upto} of chunk subject j in the exact association of training / validation
+        (`predict.compose_exact`): only the per-pass fields are sampled; upto 2 is compose_mm(d2, d1)."""
+        f = dn[upto - 1][j]
+        for m in range(upto - 2, -1, -1):
+            f = RC.compose_mm(f, dn[m][j], grid)
         return f
 
     def provider(k):
@@ -503,7 +505,7 @@ def export_streamed(stages, images, read_labels, subjects, affine, grid, out, op
                                                     opt.inverse_tol, mask=moved_prev > 0)
                                 del moved_prev
                                 tc = time.time()
-                                f = RC.compose_mm(dn[k - 1][j], f, grid)
+                                f = composed(dn, j, k)      # exact association (K 2: compose_mm(d2, d1))
                                 inv = RC.compose_mm(inv, e, grid)
                                 sync()
                                 sub_t["compose_s"] += time.time() - tc

@@ -344,7 +344,9 @@ and moved images in host RAM and doubles the encode / decode / inverse compute; 
 happen once.
 
 Cascade checkpoints (`--cascade frozen|recursive` in training) are detected from the checkpoint's
-`cascade` record; there is no predict flag. The passes run as with `--two-pass` (pass k encodes
+`cascade` record (`--cascade-passes K`, 2..4, runs K passes of a recursive checkpoint's shared model
+instead of the trained count, e.g. an untrained third pass; other checkpoints exit 2; the `cascade` record
+keeps `trained_passes`). The passes run as with `--two-pass` (pass k encodes
 the moved images of passes 1..k-1; the frozen stage 1 comes from the embedded, fingerprint-checked
 copy), fwd_i = T1_i o ... o TK_i and inv_i = TK_i^-1 o ... o T1_i^-1, and `--recenter` acts once
 on the composed fields. The svf integration flags apply to every stage. `--two-pass`,
@@ -352,9 +354,11 @@ on the composed fields. The svf integration flags apply to every stage. `--two-p
 exit 2 before anything is written. Per subject, `pass<k>_residual_*` (k = 1..K) describe the
 per-pass inverses; predict.json adds `cascade` (mode, passes, gradient mode, stage-1 fingerprint
 / source / step / config, integration per stage, `diffeomorphic_by_construction`, the records
-of passes 1..K-1). Plain checkpoints write no `cascade` key. For K >= 3, predict composes the
-forward incrementally (one composed pair kept on the host), while training and validation compose
-point-exactly through the per-pass fields; K = 2 is the same in all three.
+of passes 1..K-1). Plain checkpoints write no `cascade` key. For K >= 3, predict (default and
+`--stream-export`) composes the forward fields in the exact association of training and validation,
+compose(... compose(compose(d_K, d_{K-1}), d_{K-2}) ..., d_1), sampling only the per-pass fields
+(`predict.compose_exact`; the default path keeps the per-pass fields on the host, ~83 MB per subject and
+pass at 1 mm); K = 2 is compose(d_2, d_1) everywhere.
 `scripts/diagnose_folds.py` exits 2 for cascade checkpoints.
 
 `--stream-export` (opt-in; without it the export is unchanged) writes the same files and the same

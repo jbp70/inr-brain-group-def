@@ -711,6 +711,28 @@ def test_dense_fields_composition_matches_evaluator(device, mode, monkeypatch):
     assert err_f <= 1e-5 and err_i <= 1e-5
 
 
+def test_predict_compose_exact_is_the_dense_fields_association():
+    """predict.compose_exact (K >= 3 predictions) = the exact association of dense_fields: the
+    float64 reference compose(compose(d3, d2), d1) of the per-pass fields to float32 rounding; the
+    incremental association compose(d3, compose(d2, d1)) resamples a composed field and lies
+    measurably further away (the K >= 3 association finding of the cascade review)."""
+    grid = Grid(SHAPE, 1.0)
+    ds = [_dense64(_fields(N, SHAPE, 2, 3.0, FREQS[k], seed=40 + k, dtype=torch.float64), 2, grid) for k in range(3)]
+    ref = _compose64(_compose64(ds[2], ds[1]), ds[0])
+    d32 = [d.float() for d in ds]
+    exact = torch.stack([P.compose_exact(d32[2][i], d32[:2], i, grid, "cpu") for i in range(N)])
+    incr = torch.stack([RC.compose_mm(d32[2][i], RC.compose_mm(d32[1][i], d32[0][i], grid), grid)
+                        for i in range(N)])
+    e_exact, e_incr = _max(exact.double() - ref), _max(incr.double() - ref)
+    print("\ncompose_exact vs float64 exact association %.2e mm; incremental %.2e mm (|d| max %.2f)" % (
+        e_exact, e_incr, max(_max(d) for d in ds)))
+    assert e_exact <= 1e-5
+    assert e_incr > 10 * e_exact and e_incr > 1e-4
+    # K 2: both associations are compose_mm(d2, d1)
+    k2 = torch.stack([P.compose_exact(d32[1][i], d32[:1], i, grid, "cpu") for i in range(N)])
+    assert torch.equal(k2, torch.stack([RC.compose_mm(d32[1][i], d32[0][i], grid) for i in range(N)]))
+
+
 @pytest.mark.parametrize("factor2,residual2", [(1, False), (2, True)], ids=["f1_nores", "f2_res"])
 def test_v1_train_step_finite(device, factor2, residual2):
     """V1 with a factor-1 (1 mm velocity head) or a residual stage 2: one finite train step,

@@ -899,6 +899,21 @@ def test_predict_cli_cascade_k2_equals_two_pass(cascade_runs):
     assert _strip(ra) == _strip(rb)
 
 
+def test_predict_cli_cascade_passes_override(processed, cascade_runs, tmp_path):
+    """--cascade-passes 3 on the K 2 checkpoint (same shared model as the K 3 one) writes the K 3
+    run's files exactly; the cascade record keeps the trained pass count."""
+    out = str(tmp_path / "v2k2_as_k3")
+    _ok(_predict(_cli_base(cascade_runs["ckpt"]["v2k2"], processed) + ["--out", out, "--cascade-passes", "3"]
+                 + CASCADE_FLAGS), "predict --cascade-passes 3")
+    a, b = _niftis(out), _niftis(cascade_runs["out"]["v2k3"])
+    assert set(a) == set(b) and all(np.array_equal(a[k], b[k]) for k in a)
+    with open(os.path.join(out, "predict.json")) as f:
+        c = json.load(f)["cascade"]
+    assert c["passes"] == 3 and c["trained_passes"] == 2 and len(c["pass_records"]) == 2
+    assert cascade_runs["done"]["v2k3"]["cascade"]["trained_passes"] == 3
+    assert cascade_runs["done"]["v2k2"]["cascade"]["trained_passes"] == 2
+
+
 def test_predict_cli_cascade_evaluator(processed, cascade_runs, tmp_path):
     """AC 6: V1 and V2 chained exports (--recenter 2, fine) pass check-convention (xyz +++ mm)
     and a template-only evaluation run."""
@@ -929,7 +944,11 @@ def test_predict_cli_cascade_rejections(processed, cascade_runs, tmp_path, capsy
              (cks["v2k3"], ["--svf-integration-steps", "0", "--svf-integration-grid", "fine"],
               "--svf-integration-steps 0"),
              (tampered, [], "corrupt"),
-             (missing, [], "frozen_stage"))
+             (missing, [], "frozen_stage"),
+             (cks["nores"], ["--cascade-passes", "3"], "--cascade-passes needs a recursive cascade"),
+             (cks["v1"], ["--cascade-passes", "3"], "--cascade-passes needs a recursive cascade"),
+             (cks["v2k2"], ["--cascade-passes", "5"], "--cascade-passes must be in [2, 4]"),
+             (cks["v2k2"], ["--cascade-passes", "1"], "--cascade-passes must be in [2, 4]"))
     for ck_path, extra, needle in cases:
         bad = str(tmp_path / "bad")
         rc = PR.run(_cli_base(ck_path, processed) + ["--out", bad] + extra)

@@ -282,18 +282,35 @@ class FirstPass:
 
     Cascades with K >= 3 passes fold passes 2..K-1 in with `next_pass`: ``fwd`` / ``inv`` /
     ``moved`` then hold the composition of passes 1..k and ``passes`` the records of passes
-    2..k (same layout as ``record``); empty for --two-pass and K = 2."""
+    2..k (same layout as ``record``); empty for --two-pass and K = 2. ``parts`` (K >= 3 only,
+    `first_pass(keep_parts=True)`): the per-pass dense forward fields d_1..d_k [N, X, Y, Z, 3]
+    (host), so that the forward composition uses the exact association of training and
+    validation (`compose_exact`, cascade.py module docstring) instead of resampling the composed
+    field; empty for --two-pass and K = 2, where both associations are the same compose_mm(d2, d1)."""
     fwd: torch.Tensor
     inv: torch.Tensor
     moved: torch.Tensor
     record: dict
     passes: list = field(default_factory=list)
+    parts: list = field(default_factory=list)
 
 
-def first_pass(deformation, feats, images, grid, options=None):
+def compose_exact(d_k, parts, i, grid, device):
+    """fwd_{1..k} of subject ``i`` = compose_mm(... compose_mm(compose_mm(d_k, d_{k-1}), d_{k-2}) ..., d_1)
+    for the pass-k field ``d_k`` [X, Y, Z, 3] (on ``device``) and the per-pass fields ``parts`` =
+    [d_1, ..., d_{k-1}] (each [N, X, Y, Z, 3], host): only per-pass fields are sampled, as in
+    `cascade.CascadeRuntime.dense_fields`."""
+    c = d_k
+    for j in range(len(parts) - 1, -1, -1):
+        c = RC.compose_mm(c, parts[j][i].to(device), grid)
+    return c
+
+
+def first_pass(deformation, feats, images, grid, options=None, keep_parts=False):
     """Pass 1 of a two-pass prediction: dense fields, per-subject inverses (the deformation's
     ``invert``, mask image > 0) and trilinear moved images of one group, kept in host RAM; no
-    re-centring, nothing written. Returns a `FirstPass`."""
+    re-centring, nothing written. ``keep_parts`` (cascades with K >= 3): also keep a copy of the
+    pass-1 forward fields in ``parts`` (`FirstPass`). Returns a `FirstPass`."""
     opt = options or ExportOptions()
     grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
     device = _export_device(opt)
@@ -342,14 +359,15 @@ def first_pass(deformation, feats, images, grid, options=None):
               "timing_s": timing, "gpu_peak": compat.gpu_memory_stats(device)}
     log.info("pass 1 of %d subjects: dense maps %.1f s, inverse %.1f s, warp %.1f s", n, timing["dense_maps_s"],
              t_inv, t_warp)
-    return FirstPass(fwd, inv_all, moved_all, record)
+    return FirstPass(fwd, inv_all, moved_all, record, parts=[fwd.clone()] if keep_parts else [])
 
 
 def next_pass(deformation, feats, prior, images, grid, options=None, encode_s=None):
     """Pass k (2 <= k <= K - 1) of a cascade prediction, folded into ``prior`` (a `FirstPass`
     of passes 1..k-1, host tensors, updated in place): ``feats`` encode ``prior.moved``; dense
     fields d_k and per-subject inverses e_k (the deformation's ``invert``, mask: the pass-(k-1)
-    moved image > 0); then fwd = compose_mm(d_k, fwd), inv = compose_mm(inv, e_k) and moved =
+    moved image > 0); then fwd = `compose_exact`(d_k, prior.parts) (with ``prior.parts``, which
+    then gains d_k; else compose_mm(d_k, fwd)), inv = compose_mm(inv, e_k) and moved =
     warp_linear(original image, composed fwd). The pass-k record (layout of `first_pass`'s:
     inverse stats of e_k, non-finite counts of d_k / e_k / the new moved image, timing with
     ``encode_s`` as given by the caller, GPU peak) is appended to ``prior.passes`` and returned.
@@ -388,7 +406,10 @@ def next_pass(deformation, feats, prior, images, grid, options=None, encode_s=No
             torch.cuda.synchronize(device)
         t_inv += time.time() - t
         t = time.time()
-        comp = RC.compose_mm(f, prior.fwd[i].to(device), grid)
+        if prior.parts:
+            comp = compose_exact(f, prior.parts, i, grid, device)
+        else:
+            comp = RC.compose_mm(f, prior.fwd[i].to(device), grid)
         prior.fwd[i] = comp.cpu()
         prior.inv[i] = RC.compose_mm(prior.inv[i].to(device), inv, grid).cpu()
         if device.type == "cuda":
@@ -405,6 +426,8 @@ def next_pass(deformation, feats, prior, images, grid, options=None, encode_s=No
         log.info("pass %d, subject %d: inverse %d iters, residual mean %.4f / max %.4f mm", k, i, st["iters"],
                  st["residual_mean_mm"], st["residual_max_mm"])
         del f, inv, comp, moved
+    if prior.parts:
+        prior.parts.append(fwd)         # d_k for the exact association of the later passes
     del fwd, reg
     timing.update(compose_s=t_comp, inverse_s=t_inv, warp_s=t_warp)
     record = {"inverse": {"per_subject": per, "summary": _inverse_summary(per)}, "nonfinite": nonfinite,
@@ -461,7 +484,10 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                 tuple(prior.fwd.shape), tuple(prior.inv.shape), tuple(prior.moved.shape), tuple(fwd.shape)))
         t = time.time()
         for i in range(n):
-            prior.fwd[i] = RC.compose_mm(fwd[i].to(device), prior.fwd[i].to(device), grid).cpu()
+            if prior.parts:     # K >= 3: exact association over the per-pass fields (training / validation rule)
+                prior.fwd[i] = compose_exact(fwd[i].to(device), prior.parts, i, grid, device).cpu()
+            else:
+                prior.fwd[i] = RC.compose_mm(fwd[i].to(device), prior.fwd[i].to(device), grid).cpu()
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         compose_s = time.time() - t
@@ -622,6 +648,9 @@ def build_parser():
     a("--two-pass", action="store_true",
       help="register the group, rerun the model on the pass-1 moved images and compose: fwd = T1 o T2, "
            "inv = T2^-1 o T1^-1 (re-centring, if any, on the composed fields)")
+    a("--cascade-passes", type=int, default=None,
+      help="recursive cascade checkpoints: run K passes of the shared model at inference (2..%d; default: the "
+           "trained passes), e.g. a third, untrained pass of a K 2 model" % CC.MAX_PASSES)
     a("--stream-export", action="store_true",
       help="bounded-memory export (inrgroup/stream_export.py) for svf_coarse without a residual: plain, --two-pass "
            "and cascades; the same files and statistics as the default export at the same settings")
@@ -667,7 +696,7 @@ def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, sto
     of the passes before. Returns (the `FirstPass`, the GroupFeatures of pass K). The pass-K
     encode time goes to the last prior record as ``pass<K>_encode_s`` (K = 2: --two-pass's key)."""
     k_last = len(stages)
-    fp = first_pass(stages[0].deformation, feats, images, grid, opt)
+    fp = first_pass(stages[0].deformation, feats, images, grid, opt, keep_parts=k_last >= 3)
     del feats
     for k in range(2, k_last + 1):
         if device.type == "cuda":
@@ -692,7 +721,8 @@ def _cascade_record(runtime, stages, fp):
         fr = runtime.frozen
         stage1 = {"fingerprint": fr.fingerprint, "source": fr.source, "step": fr.step,
                   "model_config": fr.model.cfg.to_dict()}
-    return {"mode": runtime.mode, "passes": len(stages), "recursive_grad": runtime.recursive_grad, "stage1": stage1,
+    return {"mode": runtime.mode, "passes": len(stages), "trained_passes": getattr(runtime, "trained_passes", len(stages)),
+            "recursive_grad": runtime.recursive_grad, "stage1": stage1,
             "svf_integration": [s.deformation.integration_info() for s in stages],
             "diffeomorphic_by_construction": CC.diffeomorphic_by_construction([s.cfg for s in stages]),
             "pass_records": [fp.record] + list(fp.passes)}
@@ -827,6 +857,19 @@ def run(argv=None):
         print("error: checkpoint %s: %s" % (args.checkpoint, e), file=sys.stderr)
         return EXIT_BAD_INPUT
     del ck
+    if args.cascade_passes is not None:
+        if runtime is None or runtime.mode != "recursive":
+            print("error: --cascade-passes needs a recursive cascade checkpoint (%s is %s)" % (
+                args.checkpoint, "a plain checkpoint" if runtime is None else "a %s cascade" % runtime.mode),
+                file=sys.stderr)
+            return EXIT_BAD_INPUT
+        if not 2 <= args.cascade_passes <= CC.MAX_PASSES:
+            print("error: --cascade-passes must be in [2, %d], got %d" % (CC.MAX_PASSES, args.cascade_passes),
+                  file=sys.stderr)
+            return EXIT_BAD_INPUT
+        runtime.trained_passes = runtime.passes
+        runtime.passes = int(args.cascade_passes)
+        log.info("--cascade-passes: %d passes at inference (trained with %d)", runtime.passes, runtime.trained_passes)
     scale = float(args.svf_velocity_scale)
     stages = None
     if runtime is None:
