@@ -38,13 +38,18 @@
 #   The two *_export configurations pass --spill-dir SPILL_DIR: wherever the store goes to the host (STORE auto picks
 #   cpu at N 708), the images, velocities and encoder store live in scratch files on node-local disk instead of host
 #   memory (~110 MB / subject for x2, ~120 for V2; up to ~85 GB at N 708), so host memory does not grow with N.
+#   x2_fine_rc2_spill    x2 best.pt, export path --fields-only (fields only, as v2_fine_rc2) with --spill-dir SPILL_DIR:
+#                        for N in the thousands, where the host store no longer fits host memory; the spill applies
+#                        only where the store goes to the host (at small N auto picks cuda and nothing spills).
+#                        SPILL_DIR is removed after every N (as for the *_export configurations)
+#   v2_fine_rc2_spill    as x2_fine_rc2_spill with the V2 checkpoint (fields only, K 2 passes)
 #
 # Environment overrides: REPO (frozen copy of this repo, required in practice), SIF, EXPORT (npy_v3),
 # LISTS (subject lists; created with `scaling_bench.py lists` if group_N<n>.txt is missing), SIZES
 # (default "101 202 404 708"), CONFIGS (default "x2_coarse x2_fine_rc2 x2_2pass_fine_rc2 x2_fine_rc2_cpu
 # x2_fine_rc2_cpu_pageable v2_fine_rc2 x2_fine_rc2_export v2_fine_rc2_export"), X2_CKPT, V2_CKPT, X3B_CKPT, X3B_SIZES (101), REPS (2),
-# EXPORT_REPS (1: reps of the two *_export configurations), EXPORT_DIR (default $TMPDIR/export, removed after every
-# export run), SPILL_DIR (default $TMPDIR/spill; "none" = no spill), LABEL_SET (train18), WRITE_WORKERS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu),
+# EXPORT_REPS (1: reps of the two *_export configurations; the *_spill configurations use REPS), EXPORT_DIR (default
+# $TMPDIR/export, removed after every export run), SPILL_DIR (default $TMPDIR/spill; "none" = no spill), LABEL_SET (train18), WRITE_WORKERS (2), ENC_CHUNK (8), FIELD_CHUNK (4), STORE (auto | cuda | cpu),
 # OUT, EXTRA (e.g. "--no-pin-store" for pageable cpu-store copies everywhere).
 set -uo pipefail
 PROJ=/autofs/space/crater_001/users/jn85/BrainRegProjects/GroupwiseReg
@@ -114,11 +119,15 @@ for cfg in $CONFIGS; do
         v2_fine_rc2_export)   CK=$V2_CKPT;  A=(--path export --svf-integration-grid fine --recenter 2
                                                --export-dir "$EXPORT_DIR" --label-set "$LABEL_SET"
                                                --write-workers "$WRITE_WORKERS" "${SPILL[@]}") ;;
+        x2_fine_rc2_spill)    CK=$X2_CKPT;  A=(--path export --fields-only --svf-integration-grid fine --recenter 2
+                                               "${SPILL[@]}") ;;
+        v2_fine_rc2_spill)    CK=$V2_CKPT;  A=(--path export --fields-only --svf-integration-grid fine --recenter 2
+                                               "${SPILL[@]}") ;;
         *) echo "unknown configuration $cfg"; fails=$((fails + 1)); continue ;;
     esac
     exp=0
     R=$REPS
-    case $cfg in *_export) exp=1; R=$EXPORT_REPS ;; esac
+    case $cfg in *_export) exp=1; R=$EXPORT_REPS ;; *_spill) exp=1 ;; esac
     [ -f "$CK" ] || { echo "missing checkpoint $CK for $cfg"; fails=$((fails + 1)); continue; }
     stop=0
     sizes=$SIZES

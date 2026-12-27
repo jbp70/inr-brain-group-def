@@ -285,7 +285,12 @@ staged vs pageable copies), `v2_fine_rc2` (V2 checkpoint `V2_CKPT`, export `--fi
 removed after every N; ~160 MB per subject compressed, so ~110 GB at N 708; `EXPORT_REPS` 1,
 `LABEL_SET` train18, `WRITE_WORKERS` 2; `--spill-dir SPILL_DIR`, default `$TMPDIR/spill`, `none`
 = off, which takes effect where the store goes to the host, i.e. at N 708), plus `x2_fine_rc2_predict` / `x3b_fine_rc2_predict` on
-request; time limit 12 h.
+request; time limit 12 h. For N in the thousands (host store larger than host memory): `x2_fine_rc2_spill` /
+`v2_fine_rc2_spill` (export `--fields-only` with `--spill-dir SPILL_DIR`, `REPS` reps, spill removed after every N).
+MultiMorph baseline: `scripts/multimorph_scaling_bench.py` (one process per N; times MultiMorph's own build_atlas
+region: fields, warped group, atlas; an out-of-memory N is a result) imports a MultiMorph clone read only;
+SLURM `slurm/multimorph_scaling_bench.sh` (`SIZES`, `DEVICE` cuda | cpu, `MM`, `PROCESSED`; stops at the first N that
+does not run; 3 h).
 
 ### Export (predict)
 

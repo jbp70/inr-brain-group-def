@@ -10,7 +10,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SLURM = sorted(glob.glob(os.path.join(REPO, "slurm", "*.sh")))
 SHELL_SCRIPTS = SLURM + [os.path.join(REPO, "tests", "run_tests_wsl.sh")]
 EXPECTED_SLURM = {"smoke.sh", "probe_memory.sh", "train.sh", "predict_mindboggle.sh", "eval_mindboggle.sh",
-                  "diagnose_folds.sh", "val_parcel_dice.sh", "scaling_bench.sh", "scaling_bench_sibling.sh"}
+                  "diagnose_folds.sh", "val_parcel_dice.sh", "scaling_bench.sh", "scaling_bench_sibling.sh",
+                  "multimorph_scaling_bench.sh"}
 # Per script: partition, --time, --mem, --cpus-per-task, GPU job.
 HEADERS = {
     "smoke.sh": ("rtx8000", "01:00:00", "64G", "3", True),
@@ -22,6 +23,7 @@ HEADERS = {
     "val_parcel_dice.sh": ("rtx8000", "01:00:00", "64G", "3", True),
     "scaling_bench.sh": ("rtx8000", "12:00:00", "128G", "3", True),
     "scaling_bench_sibling.sh": ("rtx8000", "16:00:00", "128G", "3", True),
+    "multimorph_scaling_bench.sh": ("rtx8000", "03:00:00", "128G", "3", True),
 }
 # Cluster host names, paths and the user name must not appear in tracked files outside slurm/.
 # Built by concatenation so this file does not contain them literally.
@@ -158,6 +160,39 @@ def test_scaling_bench_default_configs(tmp_path):
     assert all("--reps 2 " in runs[c] for c in ("x2_coarse", "x2_fine_rc2", "x2_2pass_fine_rc2", "v2_fine_rc2"))
     assert all("--spill-dir" not in runs[c] for c in runs if not c.endswith("_export"))
     assert not exp.exists() and not (tmp_path / "spill").exists()
+
+
+def test_scaling_bench_spill_configs(tmp_path):
+    """x2_fine_rc2_spill / v2_fine_rc2_spill (not default): fields-only export path with --spill-dir,
+    REPS (not EXPORT_REPS), SPILL_DIR removed after every N, checkpoints X2_CKPT / V2_CKPT."""
+    bin_dir = _fake_tools(tmp_path)
+    for name in ("x2.pt", "v2.pt"):
+        (tmp_path / name).write_bytes(b"")
+    lists = tmp_path / "lists"
+    lists.mkdir()
+    for n in (2, 3):
+        (lists / ("group_N%d.txt" % n)).write_text("".join("a/%d\n" % i for i in range(n)))
+    (lists / "groups.json").write_text("{}")
+    spill = tmp_path / "spill"
+    spill.mkdir()
+    skip = {"CONFIGS", "REPS", "EXPORT_REPS", "EXTRA", "STORE", "SLURM_JOB_ID", "SPILL_DIR", "EXPORT_DIR"}
+    env = {k: v for k, v in os.environ.items() if k not in skip}
+    env.update(PATH=bin_dir + os.pathsep + os.environ.get("PATH", ""), LOG=str(tmp_path / "calls.log"), REPO=REPO,
+               LISTS=str(lists), SIZES="2 3", CONFIGS="x2_fine_rc2_spill v2_fine_rc2_spill",
+               X2_CKPT=str(tmp_path / "x2.pt"), V2_CKPT=str(tmp_path / "v2.pt"), OUT=str(tmp_path / "out"),
+               SPILL_DIR=str(spill), EXPORT_DIR=str(tmp_path / "exp"))
+    res = subprocess.run(["bash", os.path.join(REPO, "slurm", "scaling_bench.sh")], env=env, capture_output=True,
+                         text=True, timeout=120)
+    assert res.returncode == 0, res.stdout[-2000:] + res.stderr[-2000:]
+    calls = [c for c in (tmp_path / "calls.log").read_text().splitlines() if " run --checkpoint " in c]
+    assert len(calls) == 4
+    for c in calls:
+        cfg = c.split("--config ")[1].split()[0]
+        assert cfg in ("x2_fine_rc2_spill", "v2_fine_rc2_spill")
+        assert "--checkpoint %s" % (tmp_path / (cfg[:2] + ".pt")) in c
+        assert ("--path export --fields-only --svf-integration-grid fine --recenter 2 --spill-dir %s" % spill) in c
+        assert "--reps 2 " in c and "--store-device auto " in c and "--export-dir" not in c
+    assert not spill.exists()
 
 
 _PROBE_SVF = "--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 --lambda-smooth-coarse 4"
