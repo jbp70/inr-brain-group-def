@@ -17,7 +17,8 @@ from inrgroup import fields as FL
 from inrgroup import stream as ST
 from inrgroup.model import ModelConfig, build_model
 from inrgroup.synthetic import write_npy_export
-from tests.test_export import _cascade_checkpoint, _small_checkpoint, _small_svf_checkpoint, _small_svf_nores_checkpoint
+from tests.test_export import (_cascade_checkpoint, _small_checkpoint, _small_stage_checkpoint, _small_svf_checkpoint,
+                               _small_svf_nores_checkpoint)
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(REPO, "scripts")
@@ -49,6 +50,8 @@ def export(tmp_path_factory):
     _small_svf_checkpoint(cks["res"], SHAPE)
     _small_checkpoint(cks["cd"], SHAPE)
     cks["v2k2"] = _cascade_checkpoint(str(d / "v2k2.pt"), cks["nores"], "recursive", 2)
+    cks["stage"] = _small_stage_checkpoint(str(d / "stage.pt"), SHAPE)
+    cks["stage_v2"] = _cascade_checkpoint(str(d / "stage_v2.pt"), cks["stage"], "recursive", 2)
     lists = str(d / "lists")
     BC.write_group_lists(root, lists, sizes=(3, 5, 7), seed=1)
     return {"root": root, "ckpt": cks, "lists": lists}
@@ -622,6 +625,23 @@ def test_run_cli_cascade_rejections(export, tmp_path):
     for extra in (["--path", "stream"], ["--path", "export", "--store-device", "cuda"]):
         res = _run_cli(export, export["ckpt"]["nores"], 3, out, extra + ["--spill-dir", str(tmp_path / "s")])
         assert res.returncode == 2 and "--spill-dir needs --path export" in res.stderr, res.stderr[-2000:]
+
+
+def test_run_cli_stage_rejections(export, tmp_path):
+    """Implicit-stage checkpoints (single pass and V2) exit 2 with an error record for every --path
+    and in estimate --checkpoint (implicit-group-stage design 8.4, T19)."""
+    msg = "scripts/scaling_bench.py does not support implicit-stage models yet"
+    for ck in ("stage", "stage_v2"):
+        for path, extra in (("predict", []), ("stream", []), ("export", ["--fields-only"])):
+            out = tmp_path / ("stage_%s_%s.json" % (ck, path))
+            res = _run_cli(export, export["ckpt"][ck], 3, out, ["--path", path, "--reps", "1"] + extra)
+            assert res.returncode == 2 and msg in res.stderr, res.stderr[-2000:]
+            rec = json.load(open(out))
+            assert rec["status"] == "error" and msg in rec["message"]
+        res = subprocess.run([sys.executable, SCRIPT, "estimate", "--checkpoint", export["ckpt"][ck], "--sizes", "101"],
+                             cwd=REPO, capture_output=True, text=True, timeout=300, stdin=subprocess.DEVNULL)
+        assert res.returncode == 2 and "scripts/scaling_bench.py estimate does not support implicit-stage" in res.stderr
+        assert "per subject" not in res.stdout
 
 
 def test_estimate_export_numbers():

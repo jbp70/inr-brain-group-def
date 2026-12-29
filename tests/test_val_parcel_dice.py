@@ -297,3 +297,17 @@ def test_cli_exit_2(fine_export, tmp_path):
         assert res.returncode == 2, (extra, res.stdout[-2000:], res.stderr[-2000:])
         assert needle in res.stderr, res.stderr[-2000:]
         assert not out.exists()
+
+
+def test_cli_stage_checkpoint_refused(fine_export, tmp_path):
+    """Implicit-stage checkpoints (single pass and V2) exit 2 before anything is written, with the
+    --val-parcels hint (implicit-group-stage design 8.4)."""
+    from tests.test_export import _cascade_checkpoint, _small_stage_checkpoint
+    single = _small_stage_checkpoint(str(tmp_path / "stage.pt"), SHAPE)
+    v2 = _cascade_checkpoint(str(tmp_path / "stage_v2.pt"), single, "recursive", 2)
+    for ck in (single, v2):
+        out = tmp_path / "stage.json"
+        res = _cli(fine_export["root"], ck, out)
+        assert res.returncode == 2, res.stderr[-2000:]
+        assert "scripts/val_parcel_dice.py does not support implicit-stage models yet" in res.stderr
+        assert "--val-parcels" in res.stderr and not out.exists()

@@ -250,3 +250,14 @@ def test_cli_cascade_checkpoint_refused(export, checkpoints, tmp_path):
     torch.save(ck, plain)
     res = _diagnose(export, plain, out)
     assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+
+
+def test_cli_stage_checkpoint_refused(export, tmp_path):
+    """Implicit-stage checkpoints exit 2 before anything is written (implicit-group-stage design 8.4)."""
+    from tests.test_export import _small_stage_checkpoint
+    ck = _small_stage_checkpoint(str(tmp_path / "stage.pt"), SHAPE)
+    out = tmp_path / "stage.json"
+    res = _diagnose(export, ck, out)
+    assert res.returncode == 2, res.stderr[-2000:]
+    assert "scripts/diagnose_folds.py does not support implicit-stage models yet" in res.stderr, res.stderr[-2000:]
+    assert not out.exists()

@@ -398,6 +398,7 @@ def run(args):
     from inrgroup.dataio import MANIFEST_NAME, TEMPLATE_MASK, case_files, load_fg_mask, read_manifest
     from inrgroup.model import ModelConfig, build_model
     from inrgroup.sampling import PatchSampler
+    from inrgroup.stage import unsupported_message
     from inrgroup.train import git_sha
 
     if not os.path.isfile(args.checkpoint):
@@ -414,6 +415,9 @@ def run(args):
         cfg = ModelConfig.from_dict(ck["model_config"])
     except (KeyError, TypeError, ValueError) as e:
         return _bad("checkpoint %s has no valid model_config: %s" % (args.checkpoint, e))
+    msg = unsupported_message(cfg, "scripts/diagnose_folds.py")
+    if msg:
+        return _bad("%s: %s" % (args.checkpoint, msg))
     rows = read_manifest(manifest)
     try:
         train_files = case_files(rows, args.export_root, "train", args.label_set, shape=cfg.grid_shape)

@@ -45,6 +45,7 @@ from . import compat
 from . import fields as FL
 from . import predict as PR
 from . import recenter as RC
+from . import stage as STG
 from . import stream as ST
 from .coords import Grid
 from .deformation import SVFCoarse
@@ -70,7 +71,12 @@ class StreamOptions:
 
 def streamable_message(stages):
     """None if every stage model can be streamed (svf_coarse without a residual and >= 1
-    integration step), else the error message naming the first offending stage."""
+    integration step), else the error message naming the first offending stage. Implicit-stage
+    models are not streamable yet (`stage.unsupported_message`, implicit-group-stage design 5.4)."""
+    for m in stages:
+        msg = STG.unsupported_message(getattr(m, "cfg", None), "--stream-export")
+        if msg:
+            return msg + "; run without --stream-export"
     for k, m in enumerate(stages, 1):
         d = getattr(m, "deformation", None)
         if not isinstance(d, SVFCoarse):

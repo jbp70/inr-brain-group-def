@@ -94,6 +94,7 @@ def run(args):
     from inrgroup.cascade import CascadeError, load_runtime
     from inrgroup.dataio import MANIFEST_NAME, case_files, read_manifest
     from inrgroup.model import ModelConfig, build_model
+    from inrgroup.stage import unsupported_message
     from inrgroup.train import git_sha
     from inrgroup.validate import build_val_groups
 
@@ -112,6 +113,9 @@ def run(args):
         cfg = ModelConfig.from_dict(ck["model_config"])
     except (KeyError, TypeError, ValueError) as e:
         return _bad("checkpoint %s has no valid model_config: %s" % (args.checkpoint, e))
+    msg = unsupported_message(cfg, "scripts/val_parcel_dice.py")
+    if msg:
+        return _bad("%s: %s; the training run's --val-parcels gives the parcel keys" % (args.checkpoint, msg))
     try:
         files = case_files(read_manifest(manifest), args.export_root, "val", args.label_set, shape=cfg.grid_shape)
     except ValueError as e:

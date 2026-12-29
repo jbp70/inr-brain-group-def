@@ -35,6 +35,14 @@ composed fields and the svf integration flags apply to every stage; --two-pass,
 --svf-velocity-scale != 1 and --svf-integration-steps 0 exit 2, as does a missing or corrupt
 embedded frozen stage. predict.json then also holds ``cascade`` (absent for plain checkpoints).
 
+Implicit-stage checkpoints (``model_config.implicit_stage``, inrgroup.stage; single pass or a
+recursive cascade, also with --cascade-passes K) keep the pass-1 features with the feature heads
+(later passes are encoded without them), form the coarse fields as above and refine them in
+`export_group(..., stage=stage.StageExport(...))`: T_i = phi_i o exp(w_i), inverse
+exp(-w_i) o phi_i^-1, with --recenter planned from the final fields. --two-pass,
+--svf-velocity-scale != 1, --svf-integration-steps 0 and --stream-export exit 2 before anything
+is written. predict.json ``stage`` holds the stage record (null for every other checkpoint).
+
 --stream-export (svf_coarse without a residual: plain, --two-pass, cascades) runs
 `inrgroup.stream_export.export_streamed` instead of steps 2-5: the same files and statistics at
 the same settings, with memory bounded per subject chunk (--field-chunk) and background NIfTI
@@ -62,6 +70,7 @@ from . import cascade as CC
 from . import compat
 from . import fields as FL
 from . import recenter as RC
+from . import stage as STG
 from .coords import Grid
 from .dataio import find_subjects
 from .model import ModelConfig, build_model
@@ -439,7 +448,7 @@ def next_pass(deformation, feats, prior, images, grid, options=None, encode_s=No
 
 
 def export_group(deformation, feats, subjects, images, labels, affine, grid, out, options=None, meta=None,
-                 prior=None):
+                 prior=None, stage=None):
     """Dense fields, inverses, moved images / labels and the group atlas of one group, written to
     ``out`` in the MultiMorph layout; predict.json (``meta`` + export record) is written last.
 
@@ -451,6 +460,14 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     (`TWO_PASS_CONVENTION`; ``prior.fwd`` is overwritten with the composed forward fields).
     For a cascade ``prior`` holds passes 1..K-1 (`next_pass`) and ``feats`` encode pass K; the
     per-subject keys pass<k>_residual_mean_mm / _max_mm / _nonconverged_frac cover k = 1..K.
+
+    ``stage``: a `stage.StageExport` of an implicit-stage model (implicit-group-stage design 5.3;
+    None = no stage). Its dense fields are prepared from the coarse forward fields (``fwd``, or
+    the composed ``prior.fwd`` of a cascade, whose ``prior.parts`` then hold d_1..d_K-1); the
+    written pair is T_i = phi_i o exp(w_i), fwd_i = `stage.compose_forward`(s_i, [d_1, ..., d_K])
+    (training's association), inv_i = compose_mm(coarse inv_i, e_i); --recenter plans from the group
+    mean of these final forward fields. Per-subject keys coarse_residual_* (coarse pair),
+    stage_residual_* (stage pair over the coarsely moved image > 0) and residual_* (final pair).
     Returns the predict.json record."""
     opt = options or ExportOptions()
     grid = grid if isinstance(grid, Grid) else Grid(tuple(grid))
@@ -494,9 +511,29 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         comp = prior.fwd
         log.info("two-pass: composed %d forward fields (%.1f s)", n, compose_s)
 
+    if stage is not None:
+        if prior is not None and not prior.parts:
+            raise ValueError("the implicit stage needs the per-pass fields of the prior passes "
+                             "(first_pass(keep_parts=True))")
+        stage.prepare(comp)
+
+    def stage_parts(i):     # [d_1, ..., d_K] of subject i on the device (single pass [d])
+        head = [] if prior is None else [p[i].to(device) for p in prior.parts]
+        return head + [fwd[i].to(device)]
+
     rc, rc_rec = None, {"rounds": 0}
     if int(opt.recenter) > 0:
-        rc, rc_rec = _plan_recenter(deformation, comp, grid, device, int(opt.recenter))
+        if stage is None:
+            rc, rc_rec = _plan_recenter(deformation, comp, grid, device, int(opt.recenter))
+        else:   # m0 = group mean of the FINAL forward fields (float64 sum, subject by subject)
+            t = time.time()
+            m0 = torch.zeros(grid.shape + (3,), dtype=torch.float64, device=device)
+            for i in range(n):
+                s_i, _ = stage.pair(i)
+                m0 += STG.compose_forward(s_i, stage_parts(i), grid).to(dtype=torch.float64)
+                del s_i
+            rc, rc_rec = _plan_from_mean(deformation, m0 / n, grid, device, int(opt.recenter), t)
+            del m0
         if rc is not None:
             written_sum = torch.zeros(grid.shape + (3,), dtype=torch.float64, device=device)
             count = torch.zeros(grid.shape, dtype=torch.int32, device=device)
@@ -523,6 +560,15 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
                              for key in ("residual_mean_mm", "residual_max_mm", "nonconverged_frac")})
             st.update(RC.pair_residual_stats(f, inv, grid, mask=img > 0))
         del reg_i
+        if stage is not None:   # T_i = phi_i o exp(w_i), T_i^-1 = exp(-w_i) o phi_i^-1 (f, inv: the coarse pair)
+            st = dict(st, coarse_residual_mean_mm=st["residual_mean_mm"], coarse_residual_max_mm=st["residual_max_mm"])
+            s_i, e_i = stage.pair(i)
+            sres = RC.pair_residual_stats(s_i, e_i, grid, mask=FL.warp_linear(img[None], f[None], grid)[0] > 0)
+            st.update(stage_residual_mean_mm=sres["residual_mean_mm"], stage_residual_max_mm=sres["residual_max_mm"])
+            f = STG.compose_forward(s_i, stage_parts(i), grid)
+            inv = RC.compose_mm(inv, e_i, grid)
+            st.update(RC.pair_residual_stats(f, inv, grid, mask=img > 0))
+            del s_i, e_i
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         t_inv += time.time() - t
@@ -550,8 +596,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         nonfinite["inv"] += nf["inv"]
         t = time.time()
         stem = os.path.join(out, s["dir"])
-        write_nifti(stem + "_fwd.nii.gz", fwd[i].numpy() if (rc is None and prior is None) else f.cpu().numpy(),
-                    affine)
+        write_nifti(stem + "_fwd.nii.gz",
+                    fwd[i].numpy() if (rc is None and prior is None and stage is None) else f.cpu().numpy(), affine)
         write_nifti(stem + "_inv.nii.gz", inv.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved.nii.gz", moved.cpu().numpy().astype(np.float32), affine)
         write_nifti(stem + "_moved_seg.nii.gz", moved_seg_all[i].numpy(), affine)
@@ -579,7 +625,7 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
     if prior is not None:
         two_pass = dict(prior.record, convention=TWO_PASS_CONVENTION, compose_s=compose_s)
     record = _export_record(meta, deformation, subjects, per_subject, grid, opt, device, timing, nonfinite, rc_rec,
-                            two_pass)
+                            two_pass, stage_rec=None if stage is None else stage.record(per_subject))
     _write_json(record, done)
     return record
 
@@ -601,8 +647,10 @@ def _recenter_record(rc, rc_rec, written_sum, count, n, t_rc):
     return out
 
 
-def _export_record(meta, deformation, subjects, per_subject, grid, opt, device, timing, nonfinite, rc_rec, two_pass):
-    """The predict.json record: ``meta`` + the export keys (GPU peak read now)."""
+def _export_record(meta, deformation, subjects, per_subject, grid, opt, device, timing, nonfinite, rc_rec, two_pass,
+                   stage_rec=None):
+    """The predict.json record: ``meta`` + the export keys (GPU peak read now); ``stage`` is
+    ``stage_rec`` (`stage.StageExport.record`; null without an implicit stage)."""
     summary = _inverse_summary(per_subject)
     mem = compat.gpu_memory_stats(device)
     record = dict(meta or {})
@@ -615,7 +663,7 @@ def _export_record(meta, deformation, subjects, per_subject, grid, opt, device, 
                   recenter=rc_rec,
                   svf_integration=deformation.integration_info() if hasattr(deformation, "integration_info") else None,
                   svf_velocity_scale=getattr(deformation, "velocity_scale", None), two_pass=two_pass,
-                  git_sha=git_sha(), torch=torch.__version__)
+                  stage=stage_rec, git_sha=git_sha(), torch=torch.__version__)
     return record
 
 
@@ -666,15 +714,19 @@ def build_parser():
     return p
 
 
-def _encode(model, images, encoder_chunk, device, store):
+def _encode(model, images, encoder_chunk, device, store, heads=True):
     """GroupFeatures of images float32 numpy [N, X, Y, Z] (no grad; encoder chunks of
-    ``encoder_chunk`` subjects, 0 / None = the whole group on ``device``)."""
+    ``encoder_chunk`` subjects, 0 / None = the whole group on ``device``); ``heads`` False skips
+    the feature heads (passes >= 2 of an implicit-stage cascade)."""
     with torch.no_grad():
         x = torch.from_numpy(images)[:, None]
         chunk = encoder_chunk if encoder_chunk and encoder_chunk > 0 else None
         if chunk is None:
             x = x.to(device)
-        feats = model.encode(x, chunk=chunk, store_device=store)
+        if heads:
+            feats = model.encode(x, chunk=chunk, store_device=store)
+        else:
+            feats = model.encode(x, chunk=chunk, store_device=store, heads=False)
         del x
     return feats
 
@@ -690,19 +742,37 @@ def _cascade_rejection(args, scale):
     return None
 
 
-def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, store):
+def _stage_rejection(args, scale):
+    """The message for a flag combination a single-pass implicit-stage checkpoint does not accept
+    (implicit-group-stage design 5.3), else None; cascades use `_cascade_rejection`."""
+    if args.two_pass:
+        return "--two-pass is not supported (a stage model is not defined on its own moved images)"
+    if scale != 1.0:
+        return "--svf-velocity-scale %g is not defined for implicit-stage models (the stage was trained on the " \
+               "unscaled coarse map; use 1)" % scale
+    if args.svf_integration_steps == 0:
+        return "--svf-integration-steps 0 has no exp and no factorised inverse (use >= 1)"
+    return None
+
+
+def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, store, stage=False):
     """Passes 1..K-1 of a cascade (stage models ``stages``; ``feats`` encode the original
     images with stage 1): `first_pass`, then `next_pass` for k = 2..K-1, each on the moved images
     of the passes before. Returns (the `FirstPass`, the GroupFeatures of pass K). The pass-K
-    encode time goes to the last prior record as ``pass<K>_encode_s`` (K = 2: --two-pass's key)."""
+    encode time goes to the last prior record as ``pass<K>_encode_s`` (K = 2: --two-pass's key).
+    ``stage`` (implicit-stage cascades): keep the per-pass fields for every K, clear the pass-1
+    features' cache after `first_pass` (the caller keeps the features for the stage) and encode
+    passes >= 2 without the feature heads."""
     k_last = len(stages)
-    fp = first_pass(stages[0].deformation, feats, images, grid, opt, keep_parts=k_last >= 3)
+    fp = first_pass(stages[0].deformation, feats, images, grid, opt, keep_parts=stage or k_last >= 3)
+    if stage:
+        feats.cache.clear()
     del feats
     for k in range(2, k_last + 1):
         if device.type == "cuda":
             torch.cuda.empty_cache()
         t = time.time()
-        feats = _encode(stages[k - 1], fp.moved.numpy(), encoder_chunk, device, store)
+        feats = _encode(stages[k - 1], fp.moved.numpy(), encoder_chunk, device, store, heads=not stage)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         enc_s = time.time() - t
@@ -851,6 +921,7 @@ def run(argv=None):
     model = build_model(cfg).to(device).eval()
     model.load_state_dict(ck["model"])
     step = ck.get("step")
+    stage_ck = ck.get("stage")
     try:
         runtime = CC.load_runtime(ck, model, device)
     except CC.CascadeError as e:
@@ -873,6 +944,10 @@ def run(argv=None):
     scale = float(args.svf_velocity_scale)
     stages = None
     if runtime is None:
+        bad = _stage_rejection(args, scale) if getattr(model, "stage", None) is not None else None
+        if bad:
+            print("error: implicit-stage checkpoint %s: %s" % (args.checkpoint, bad), file=sys.stderr)
+            return EXIT_BAD_INPUT
         if scale != 1.0 and not hasattr(model.deformation, "set_integration"):
             print("error: --svf-velocity-scale needs an svf_coarse deformation (got %s)" % cfg.deformation,
                   file=sys.stderr)
@@ -940,6 +1015,11 @@ def run(argv=None):
             "label_name": args.label_name, "subjects_file": args.subjects_file, "encoder_chunk": args.encoder_chunk,
             "store_device": str(store), "gpu_peak_encode": enc_mem, "timing_s": timing}
     fp = None
+    stage = None
+    if getattr(model, "stage", None) is not None:   # keeps the pass-1 features (with heads) for the implicit stage
+        stage = STG.StageExport(model.stage, feats, opt, device, train_record=stage_ck)
+        log.info("implicit stage: context %s, steps %d, train %s", model.stage.context, model.stage.steps,
+                 None if stage_ck is None else stage_ck.get("train"))
     if args.two_pass:
         fp = first_pass(model.deformation, feats, images, model.grid, opt)
         del feats
@@ -952,10 +1032,11 @@ def run(argv=None):
         fp.record["timing_s"]["pass2_encode_s"] = time.time() - t
         log.info("two-pass: encoded the pass-1 moved images: %.1f s", fp.record["timing_s"]["pass2_encode_s"])
     elif stages is not None:
-        fp, feats = _cascade_passes(stages, feats, images, model.grid, opt, args.encoder_chunk, device, store)
+        fp, feats = _cascade_passes(stages, feats, images, model.grid, opt, args.encoder_chunk, device, store,
+                                    stage=stage is not None)
         meta["cascade"] = _cascade_record(runtime, stages, fp)
     rec = export_group(model.deformation, feats, subjects, images, labels, affine, model.grid, out, opt, meta,
-                       prior=fp)
+                       prior=fp, stage=stage)
     log.info("wrote %s (%d subjects); inverse residual mean %.4f mm, max %.4f mm", out, rec["n"],
              rec["inverse"]["summary"]["residual_mean_mm"], rec["inverse"]["summary"]["residual_max_mm"])
     return 0

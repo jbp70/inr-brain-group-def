@@ -20,6 +20,8 @@ with the one formula `ImplicitStage._decode`.
 Conventions: points and displacements in centred mm (`coords`); lattice fields [B, 3, k', k', k']
 with lattice axis a = world axis a (the `sampling.PatchSampler` order); dense fields [X, Y, Z, 3].
 This module imports only compat, coords, decoders, fields, recenter and svf (model imports it)."""
+import logging
+import math
 import time
 from dataclasses import asdict, dataclass, fields
 from typing import Optional
@@ -42,6 +44,8 @@ STAGE_DENSE_ROWS = 2 ** 21      # decoder rows per call in the dense sweeps (5.1
 STAGE_VAL_PATCHES = 32          # lattices of the validation stage keys (5.2)
 STAGE_VAL_PATCH_SIZE = 11
 TRAINABLE_PREFIXES = ("encoder.heads.", "stage.")   # parameters that train in mode "stage" (4.3)
+
+log = logging.getLogger("inrgroup.stage")
 
 
 def _acc_dtype(t):
@@ -408,3 +412,75 @@ class ImplicitStage(nn.Module):
             _sync(device)
             timing["decode_s"] = time.perf_counter() - t1
         return StageFields(w_t, w_sum, n, grid, self.steps, device, timing, rows, int(nonfinite))
+
+
+# ------------------------------------------------------------------ predict hook
+class StageExport:
+    """The stage in `predict.export_group` (design 5.3).
+
+    ``stage``: the model's `ImplicitStage`; ``feats1``: the pass-1 `GroupFeatures` (with the feature
+    heads; released after `prepare`); ``options``: a `predict.ExportOptions` (only ``subject_chunk`` and
+    ``point_chunk`` are read); ``device``: where the sweeps and the pairs run; ``train_record``: the
+    checkpoint's ``stage`` record (`StageTrainConfig.to_dict`; None -> train / margin recorded as None,
+    one WARNING).
+
+    `prepare(comp_fwd)` runs sweeps 1-2 of design 5.1 on the coarse forward fields comp_fwd
+    [N, X, Y, Z, 3] mm (w~ on the host); `pair(i)` gives (s_i, e_i) [X, Y, Z, 3] float32 on ``device``;
+    `record(per_subject)` the predict.json ``stage`` record."""
+
+    def __init__(self, stage, feats1, options, device, train_record=None):
+        self.stage = stage
+        self.feats1 = feats1
+        self.subject_chunk = int(options.subject_chunk)
+        self.point_chunk = int(options.point_chunk)
+        self.device = torch.device(device)
+        self.train_record = None if train_record is None else dict(train_record)
+        if self.train_record is None:
+            log.warning("the checkpoint has no 'stage' record: predict.json records stage train / margin as None")
+        self.fields = None
+        self.gpu_peak = None
+        self.pairs_s = 0.0
+
+    def prepare(self, comp_fwd):
+        """Dense stage fields of the group from the coarse forward fields ``comp_fwd`` (design 5.1
+        sweeps 1-2; `ImplicitStage.dense_fields` with out_device cpu). Releases ``feats1``."""
+        if self.feats1 is None:
+            raise RuntimeError("StageExport.prepare runs once per group")
+        self.fields = self.stage.dense_fields(self.feats1, comp_fwd, self.device, subject_chunk=self.subject_chunk,
+                                              point_chunk=self.point_chunk, out_device="cpu")
+        self.feats1 = None
+        self.gpu_peak = compat.gpu_memory_stats(self.device)
+        log.info("implicit stage (%s): aligned field %.1f s, decode %.1f s, %d decoder rows, %d non-finite",
+                 self.stage.context, self.fields.timing["aligned_field_s"], self.fields.timing["decode_s"],
+                 self.fields.rows, self.fields.nonfinite)
+
+    def pair(self, i):
+        """(s_i, e_i) = (exp(+w_i) - id, exp(-w_i) - id) [X, Y, Z, 3] float32 mm on ``device``."""
+        if self.fields is None:
+            raise RuntimeError("StageExport.pair before prepare")
+        t = time.perf_counter()
+        s, e = self.fields.pair(i)
+        _sync(self.device)
+        self.pairs_s += time.perf_counter() - t
+        return s, e
+
+    def record(self, per_subject):
+        """The predict.json ``stage`` record: context, steps, train / margin (checkpoint record),
+        diffeomorphic_by_construction, timing_s {aligned_field_s, decode_s, pairs_s}, gpu_peak (the
+        export's peak after the sweeps), dense_rows, nonfinite (w~) and the stage-pair residual summary
+        over the per-subject ``stage_residual_mean_mm`` / ``stage_residual_max_mm``."""
+        def _agg(key, fn):
+            v = [p[key] for p in per_subject if p.get(key) is not None and math.isfinite(p[key])]
+            return fn(v) if v else float("nan")
+
+        tr = self.train_record or {}
+        f = self.fields
+        return {"context": self.stage.context, "steps": self.stage.steps, "train": tr.get("train"),
+                "margin": tr.get("margin"), "diffeomorphic_by_construction": True,
+                "timing_s": {"aligned_field_s": None if f is None else f.timing["aligned_field_s"],
+                             "decode_s": None if f is None else f.timing["decode_s"], "pairs_s": self.pairs_s},
+                "gpu_peak": self.gpu_peak, "dense_rows": None if f is None else f.rows,
+                "nonfinite": None if f is None else f.nonfinite,
+                "residual": {"stage_residual_mean_mm": _agg("stage_residual_mean_mm",
+                                                            lambda v: sum(v) / len(v)),
+                             "stage_residual_max_mm": _agg("stage_residual_max_mm", max)}}

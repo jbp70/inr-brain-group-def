@@ -79,6 +79,7 @@ from inrgroup import compat  # noqa: E402
 from inrgroup import fields as FL  # noqa: E402
 from inrgroup import predict as PR  # noqa: E402
 from inrgroup import recenter as RC  # noqa: E402
+from inrgroup import stage as STG  # noqa: E402
 from inrgroup import stream as ST  # noqa: E402
 from inrgroup import stream_export as SE  # noqa: E402
 from inrgroup.coords import Grid  # noqa: E402
@@ -491,9 +492,13 @@ def _load_model(path, device, args):
     """(model, cfg, step, stages, runtime): ``runtime`` = the `cascade.CascadeRuntime` of a cascade
     checkpoint (None for a plain one; a corrupt cascade record raises CascadeError, a ValueError),
     ``stages`` = runtime.stages() or [model]; the integration settings are applied to every
-    distinct deformation (as inrgroup.predict.run)."""
+    distinct deformation (as inrgroup.predict.run). Implicit-stage checkpoints raise ValueError (not
+    benchmarked yet)."""
     ck = compat.torch_load(path)
     cfg = ModelConfig.from_dict(ck["model_config"])
+    msg = STG.unsupported_message(cfg, "scripts/scaling_bench.py")
+    if msg:
+        raise ValueError(msg)
     model = build_model(cfg).to(device).eval()
     model.load_state_dict(ck["model"])
     step = ck.get("step")
@@ -707,6 +712,10 @@ def cmd_lists(args):
 def cmd_estimate(args):
     if args.checkpoint:
         cfg = ModelConfig.from_dict(compat.torch_load(args.checkpoint)["model_config"])
+        msg = STG.unsupported_message(cfg, "scripts/scaling_bench.py estimate")
+        if msg:
+            print("error: %s: %s" % (args.checkpoint, msg), file=sys.stderr)
+            return BC.EXIT_BAD_INPUT
     else:  # x2_svf2_nores: default widths, svf_coarse factor 2, no residual
         cfg = ModelConfig(deformation="svf_coarse", svf_factor=2, svf_steps=7, svf_residual=bool(args.residual))
     model = build_model(cfg).eval()

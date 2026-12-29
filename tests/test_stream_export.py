@@ -19,7 +19,8 @@ from inrgroup.evaluator import find_bgr_repo
 from inrgroup.model import ModelConfig, build_model
 from inrgroup.synthetic import write_processed
 from tests.test_export import (SHAPE, _cascade_checkpoint, _convention_best, _expected_files, _small_checkpoint,
-                               _small_svf_checkpoint, _small_svf_nores_checkpoint, _template_eval, processed)  # noqa: F401
+                               _small_stage_checkpoint, _small_svf_checkpoint, _small_svf_nores_checkpoint,
+                               _template_eval, processed)  # noqa: F401
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
@@ -58,7 +59,9 @@ def ckpts(tmp_path_factory):
     _small_svf_checkpoint(res, SHAPE)
     _small_checkpoint(cd, SHAPE)
     f1 = _nores_ckpt(p("nores_f1"), 1, vel_seed=7)
-    return {"nores": nores, "stage1": s1, "res": res, "cd": cd,
+    stg = _small_stage_checkpoint(p("stage"), SHAPE)
+    return {"nores": nores, "stage1": s1, "res": res, "cd": cd, "stage": stg,
+            "stage_v2": _cascade_checkpoint(p("stage_v2"), stg, "recursive", 2),
             "v1": _cascade_checkpoint(p("v1"), nores, "frozen", stage1=s1),
             "v2k2": _cascade_checkpoint(p("v2k2"), nores, "recursive", 2),
             "v2k3": _cascade_checkpoint(p("v2k3"), nores, "recursive", 3),
@@ -179,6 +182,9 @@ REJECT = {
     "v1res": ("v1res", RC2_FINE, "stage 1: svf_coarse with a residual"),
     "steps0": ("nores", ["--svf-integration-steps", "0"], "integration steps 0"),
     "enc0": ("nores", ["--encoder-chunk", "0"], "--encoder-chunk"),
+    "stage": ("stage", [], "does not support implicit-stage models yet (ModelConfig implicit_stage true); run "
+                           "without --stream-export"),
+    "stage_v2": ("stage_v2", RC2_FINE, "does not support implicit-stage models yet"),
 }
 
 

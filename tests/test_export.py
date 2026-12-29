@@ -1,5 +1,6 @@
 """Export in the MultiMorph layout, checked by the sibling project's own evaluator (design 12)."""
 import json
+import math
 import os
 import subprocess
 import sys
@@ -15,8 +16,9 @@ from inrgroup import fields as FL
 from inrgroup import predict as PR
 from inrgroup import recenter as RC
 from inrgroup import svf
-from inrgroup.cascade import CascadeConfig, FrozenStage
-from inrgroup.coords import Grid, coarse_shape, sample_features, voxel_center_points
+from inrgroup import stage as STG
+from inrgroup.cascade import CascadeConfig, FrozenStage, load_runtime
+from inrgroup.coords import Grid, coarse_shape, mm_to_norm, sample_features, sample_features_points, voxel_center_points
 from inrgroup.dataio import find_subjects
 from inrgroup.deformation import DeformationModel, SVFCoarse
 from inrgroup.encoder import GroupFeatures
@@ -956,3 +958,246 @@ def test_predict_cli_cascade_rejections(processed, cascade_runs, tmp_path, capsy
         assert rc == 2, (ck_path, extra, err[-2000:])
         assert needle in err, err[-2000:]
         assert not os.path.exists(bad)
+
+
+# ------------------------------------------------------------------ implicit group stage (T13 / AC 9, T19 / AC 14)
+STAGE_RC0 = ["--encoder-chunk", "0"]        # whole-group encode, as the in-test reference
+STAGE_KEYS = {"coarse_residual_mean_mm", "coarse_residual_max_mm", "stage_residual_mean_mm", "stage_residual_max_mm"}
+
+
+def _small_stage_checkpoint(path, grid_shape, images=None, context="aligned", stage_mm=1.0, coarse_mm=0.5,
+                            vel_seed=3):
+    """svf_coarse checkpoint without residual plus an implicit stage (n_freqs 2, design 1.4 test setup):
+    random velocity head scaled as `_small_svf_nores_checkpoint`, random stage output layer scaled so
+    that max dense |w| = ``stage_mm`` on ``images`` [N, X, Y, Z] (default: random images); ck["stage"]
+    = StageTrainConfig()."""
+    cfg = ModelConfig(grid_shape=grid_shape, enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8,
+                      hidden=16, layers=2, n_freqs=2, deformation="svf_coarse", svf_factor=2, svf_steps=7,
+                      svf_residual=False, implicit_stage=True, stage_context=context)
+    torch.manual_seed(0)
+    model = build_model(cfg).eval()
+    vel = model.encoder.vel_head.conv
+    out = model.stage.decoder.out
+    g = torch.Generator().manual_seed(vel_seed + 100)
+    with torch.no_grad():
+        vel.weight.copy_(torch.randn(vel.weight.shape, generator=torch.Generator().manual_seed(vel_seed)))
+        rnd = torch.rand((3, 1) + tuple(grid_shape), generator=torch.Generator().manual_seed(2))
+        feats = model.encode(rnd)
+        vel.weight.mul_(coarse_mm / max(float(feats.velocity.abs().max()), 1e-8))
+        out.weight.copy_(torch.randn(out.weight.shape, generator=g) * 0.05)
+        out.bias.copy_(torch.randn(out.bias.shape, generator=g) * 0.05)
+        imgs = rnd if images is None else torch.as_tensor(np.asarray(images, np.float32))[:, None]
+        feats = model.encode(imgs)
+        sf = model.stage.dense_fields(feats, FL.dense_maps(model, feats, device="cpu"), "cpu")
+        wmax = max(float(torch.linalg.vector_norm(sf.velocity(i), dim=-1).max()) for i in range(sf.n))
+        out.weight.mul_(stage_mm / wmax)
+        out.bias.mul_(stage_mm / wmax)
+    torch.save({"model": model.state_dict(), "model_config": cfg.to_dict(), "step": 4,
+                "stage": STG.StageTrainConfig().to_dict()}, path)
+    return path
+
+
+@pytest.fixture(scope="module")
+def stage_runs(processed, tmp_path_factory):
+    """Single-pass and V2 (recursive K 2) stage checkpoints and their predicts: rc0 coarse (whole-group
+    encode) and --recenter 2 --svf-integration-grid fine."""
+    d = tmp_path_factory.mktemp("stage_cli")
+    images, _, _ = load_group(find_subjects(processed), SHAPE, 1.0)
+    single = _small_stage_checkpoint(str(d / "stage.pt"), SHAPE, images)
+    cks = {"single": single, "v2": _cascade_checkpoint(str(d / "stage_v2.pt"), single, "recursive", 2)}
+    outs, done = {}, {}
+    for name, ck in sorted(cks.items()):
+        for tag, flags in (("rc0", STAGE_RC0), ("rc2f", CASCADE_FLAGS)):
+            out = str(d / ("pred_%s_%s" % (name, tag)))
+            _ok(_predict(_cli_base(ck, processed) + ["--out", out] + flags), "predict stage %s %s" % (name, tag))
+            outs[name, tag] = out
+            with open(os.path.join(out, "predict.json")) as f:
+                done[name, tag] = json.load(f)
+    return {"ckpt": cks, "out": outs, "done": done, "dir": d}
+
+
+def _naive_stage_pairs(model, feats1, comp):
+    """AC 9 (a) reference: (s_i, e_i) [X, Y, Z, 3] from one whole-group dense decode per subject (no
+    chunks): a_j = x + comp_j(x), m = mean_j f_j(a_j) (aligned), w~_i = decoder(x_n, f_i(a_i), m),
+    w_i = w~_i - mean_j w~_j, (e, s) = recenter.exp_pair(w_i)."""
+    grid = model.grid
+    v = int(np.prod(SHAPE))
+    n = int(comp.shape[0])
+    _, x = next(FL.grid_points(grid, v))
+    f = sample_features_points(feats1.grids, feats1.factors, x[None] + comp.reshape(n, v, 3), grid)
+    if model.stage.context == "aligned":
+        m = f.mean(0)
+    elif model.stage.context == "same_voxel":
+        m = sample_features(feats1.means, feats1.factors, x, grid)[0]
+    else:
+        m = x.new_zeros((v, 0))
+    xn = mm_to_norm(x, grid)
+    wt = torch.stack([model.stage.decoder(xn, f[i:i + 1], m)[0] for i in range(n)])
+    w = wt - wt.mean(0, keepdim=True)
+    pairs = []
+    for i in range(n):
+        e, s = RC.exp_pair(w[i].reshape(SHAPE + (3,)), grid, model.stage.steps)
+        pairs.append((s, e))
+    return pairs
+
+
+def _stage_reference(ck_path, images):
+    """Coarse per-pass fields, coarse inverses, pass-1 features of a stage checkpoint (whole group, cpu)."""
+    ck = compat.torch_load(ck_path)
+    model = build_model(ModelConfig.from_dict(ck["model_config"])).eval()
+    model.load_state_dict(ck["model"])
+    runtime = load_runtime(ck, model, "cpu")
+    x = torch.from_numpy(images)[:, None]
+    with torch.no_grad():
+        if runtime is None:
+            feats1 = model.encode(x)
+            d = FL.dense_maps(model, feats1, GRID, device="cpu")
+            inv_c = torch.stack([model.deformation.invert(feats1, i, d[i], None, GRID)[0] for i in range(N)])
+            parts, comp = [d], d
+        else:
+            cf = runtime.dense_fields(x, inverses=True, device="cpu", keep_feats1=True)
+            feats1, parts, comp, inv_c = cf.feats1, cf.parts, cf.fwd, cf.inv
+        pairs = _naive_stage_pairs(model, feats1, comp)
+    return model, parts, inv_c, pairs
+
+
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_predict_cli_stage_composition(processed, stage_runs, name):
+    """AC 9 (a): --recenter 0, coarse integration: written fwd_i = compose_mm(s_i, d_i) (V2:
+    compose_mm(compose_mm(s_i, d_2,i), d_1,i)) and inv_i = compose_mm(inv_c,i, e_i) within 1e-5 mm, with
+    (s_i, e_i) from a naive whole-group dense decode; predict.json stage record and per-subject keys."""
+    subjects = find_subjects(processed)
+    images, _, _ = load_group(subjects, SHAPE, 1.0)
+    out = stage_runs["out"][name, "rc0"]
+    assert set(os.listdir(out)) == _expected_files(subjects)
+    model, parts, inv_c, pairs = _stage_reference(stage_runs["ckpt"][name], images)
+    fwd_w = torch.from_numpy(_written_fwd(out, subjects))
+    inv_w = torch.from_numpy(_written_inv(out, subjects))
+    err_f = err_i = smax = 0.0
+    for i, (s, e) in enumerate(pairs):
+        ref = RC.compose_mm(s, parts[-1][i], GRID)
+        if len(parts) == 2:
+            ref = RC.compose_mm(ref, parts[0][i], GRID)
+        err_f = max(err_f, float((fwd_w[i] - ref).abs().max()))
+        err_i = max(err_i, float((inv_w[i] - RC.compose_mm(inv_c[i], e, GRID)).abs().max()))
+        smax = max(smax, float(torch.linalg.vector_norm(s, dim=-1).max()))
+    done = stage_runs["done"][name, "rc0"]
+    st = done["stage"]
+    per = done["inverse"]["per_subject"]
+    print("\nstage export %s (rc0 coarse): max |fwd - ref| %.3g mm, max |inv - ref| %.3g mm, max |s| %.3g mm, "
+          "max |coarse| %.3g mm; stage residual %s; coarse residual mean %s; final residual mean %s"
+          % (name, err_f, err_i, smax, max(float(p.abs().max()) for p in parts), st["residual"],
+             [round(p["coarse_residual_mean_mm"], 5) for p in per], [round(p["residual_mean_mm"], 5) for p in per]))
+    assert err_f <= 1e-5 and err_i <= 1e-5
+    assert 0.3 < smax < 2.0
+    assert set(st) == {"context", "steps", "train", "margin", "diffeomorphic_by_construction", "timing_s", "gpu_peak",
+                       "dense_rows", "nonfinite", "residual"}
+    assert (st["context"], st["steps"], st["train"], st["margin"]) == ("aligned", 7, "stage", 3)
+    assert st["diffeomorphic_by_construction"] is True and st["nonfinite"] == 0
+    assert st["dense_rows"] == N * int(np.prod(SHAPE))
+    assert set(st["timing_s"]) == {"aligned_field_s", "decode_s", "pairs_s"} and st["gpu_peak"] is None
+    assert st["residual"]["stage_residual_max_mm"] == max(p["stage_residual_max_mm"] for p in per)
+    assert done["nonfinite"] == {"fwd": 0, "inv": 0} and done["recenter"] == {"rounds": 0}
+    for p in per:
+        assert STAGE_KEYS <= set(p) and all(math.isfinite(p[k]) for k in STAGE_KEYS)
+    assert ("cascade" in done) is (name == "v2")
+    if name == "v2":
+        assert done["cascade"]["passes"] == 2 and done["cascade"]["diffeomorphic_by_construction"] is True
+
+
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_predict_cli_stage_quality(processed, stage_runs, tmp_path, name):
+    """AC 9 (b): --recenter 2 --svf-integration-grid fine: interior inverse residual mean <= 0.05 mm, no
+    det J <= 0 in fwd (moved image > 0) and inv (image > 0); check-convention xyz +++ mm and a
+    template-only evaluator run (skipped without the sibling repo)."""
+    subjects = find_subjects(processed)
+    images, _, _ = load_group(subjects, SHAPE, 1.0)
+    out = stage_runs["out"][name, "rc2f"]
+    assert set(os.listdir(out)) == _expected_files(subjects)
+    done = stage_runs["done"][name, "rc2f"]
+    assert done["recenter"]["status"] == "ok" and done["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert done["svf_integration"] == FINE_INFO and done["stage"]["context"] == "aligned"
+    fwd_w = torch.from_numpy(_written_fwd(out, subjects))
+    inv_w = torch.from_numpy(_written_inv(out, subjects))
+    interior = torch.zeros(SHAPE, dtype=torch.bool)
+    interior[4:-4, 4:-4, 4:-4] = True
+    inner, folds = [], []
+    for i, s in enumerate(subjects):
+        inner.append(RC.pair_residual_stats(fwd_w[i], inv_w[i], GRID, mask=interior)["residual_mean_mm"])
+        moved = torch.from_numpy(np.asanyarray(nib.load(os.path.join(out, s["dir"] + "_moved.nii.gz")).dataobj))
+        det_f = FL.jacobian_det_grid(fwd_w[i])
+        det_i = FL.jacobian_det_grid(inv_w[i])
+        folds.append((int((det_f[moved > 0] <= 0).sum()), int((det_i[torch.from_numpy(images[i]) > 0] <= 0).sum()),
+                      float(det_f[moved > 0].min()), float(det_i[torch.from_numpy(images[i]) > 0].min())))
+    print("\nstage export %s (rc2 fine): interior residual mean %s mm; (fwd folds, inv folds, min det fwd, inv) %s; "
+          "centrality written %s; stage residual %s" % (name, [round(v, 5) for v in inner], folds,
+                                                        done["recenter"]["centrality_written"],
+                                                        done["stage"]["residual"]))
+    assert max(inner) <= 0.05
+    assert all(f[0] == 0 and f[1] == 0 for f in folds)
+    bgr = _bgr()
+    _convention_best(bgr, processed, out, tmp_path, "stage_" + name)
+    ev = _template_eval(bgr, processed, out, tmp_path, "stage_" + name)
+    print("stage export %s (rc2 fine): evaluator %s" % (name, ev))
+    assert ev["inv_inv"] < 0.05
+
+
+def test_predict_cli_stage_cascade_passes(processed, stage_runs, tmp_path):
+    """--cascade-passes 3 on the V2 stage checkpoint: the stage acts on the 3-pass composition."""
+    subjects = find_subjects(processed)
+    out = str(tmp_path / "stage_v2_k3")
+    _ok(_predict(_cli_base(stage_runs["ckpt"]["v2"], processed) + ["--out", out, "--cascade-passes", "3"]
+                 + CASCADE_FLAGS), "predict stage v2 --cascade-passes 3")
+    assert set(os.listdir(out)) == _expected_files(subjects)
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    c = done["cascade"]
+    assert c["passes"] == 3 and c["trained_passes"] == 2 and len(c["pass_records"]) == 2
+    assert done["nonfinite"] == {"fwd": 0, "inv": 0} and done["stage"]["nonfinite"] == 0
+    assert all(STAGE_KEYS <= set(p) for p in done["inverse"]["per_subject"])
+    a, b = _niftis(out), _niftis(stage_runs["out"]["v2", "rc2f"])
+    assert any(not np.array_equal(a[k], b[k]) for k in a)
+
+
+def test_predict_cli_stage_rejections(processed, stage_runs, cli_runs, tmp_path, capsys):
+    """Stage checkpoints exit 2 before the output folder exists for --two-pass, --svf-velocity-scale
+    != 1, --svf-integration-steps 0 and --stream-export (design 8.3); a frozen-cascade checkpoint with a
+    stage model as stage 1 (frozen_stage entry and fingerprint replaced) or stage 2 exits 2 (8.4, T19)."""
+    cks = stage_runs["ckpt"]
+    d = stage_runs["dir"]
+    nores = cli_runs["ckpt"]["nores"]
+    s1 = str(d / "plain_s1.pt")
+    _small_svf_nores_checkpoint(s1, SHAPE, vel_seed=5)
+    v1 = _cascade_checkpoint(str(d / "v1_plain.pt"), nores, "frozen", stage1=s1)
+    ck = compat.torch_load(v1)
+    fr = FrozenStage.from_checkpoint(cks["single"], "cpu")
+    ck["frozen_stage"] = fr.embedded()
+    ck["cascade"]["stage1_fingerprint"] = fr.fingerprint
+    frozen_s1 = str(tmp_path / "frozen_stage1_is_stage.pt")
+    torch.save(ck, frozen_s1)
+    frozen_s2 = _cascade_checkpoint(str(tmp_path / "frozen_stage2_is_stage.pt"), cks["single"], "frozen", stage1=s1)
+    msg = "does not support implicit-stage models yet"
+    cases = ((cks["single"], ["--two-pass"], "--two-pass is not supported"),
+             (cks["single"], ["--svf-velocity-scale", "1.3"], "--svf-velocity-scale 1.3 is not defined"),
+             (cks["single"], ["--svf-integration-steps", "0"], "--svf-integration-steps 0"),
+             (cks["single"], ["--stream-export"], "--stream-export " + msg),
+             (cks["v2"], ["--stream-export"] + CASCADE_FLAGS, "--stream-export " + msg),
+             (cks["v2"], ["--two-pass"], "--two-pass"),
+             (cks["v2"], ["--svf-velocity-scale", "1.3"], "--svf-velocity-scale"),
+             (cks["v2"], ["--svf-integration-steps", "0"], "--svf-integration-steps 0"),
+             (frozen_s1, [], "--cascade frozen (stage 1) " + msg),
+             (frozen_s2, [], "--cascade frozen (stage 2) " + msg))
+    for ck_path, extra, needle in cases:
+        bad = str(tmp_path / "bad")
+        rc = PR.run(_cli_base(ck_path, processed) + ["--out", bad] + extra)
+        err = capsys.readouterr().err
+        assert rc == 2, (ck_path, extra, err[-2000:])
+        assert needle in err, err[-2000:]
+        assert not os.path.exists(bad)
+
+
+def test_predict_json_stage_null_without_stage(cli_runs):
+    """predict.json of every other checkpoint gains only 'stage': null."""
+    with open(os.path.join(cli_runs["default"], "predict.json")) as f:
+        done = json.load(f)
+    assert "stage" in done and done["stage"] is None
