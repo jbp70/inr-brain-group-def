@@ -151,6 +151,61 @@ def test_voxel_alignment_rejects_bad_settings():
         PatchSampler(GRID, 4, 5, align="grid")
 
 
+FLIPS = [(False, False, False), (True, False, True), (False, True, False)]
+
+
+@pytest.mark.parametrize("align", ["off", "voxel"])
+def test_margin_zero_equals_default_sampler(device, align):
+    for seed in (0, 3):
+        ref = PatchSampler(BIG, 6, 5, seed=seed, align=align)
+        zero = PatchSampler(BIG, 6, 5, seed=seed, align=align, margin=0)
+        for step in (0, 4):
+            for flips in FLIPS:
+                x_ref, shape = ref.sample(step, flips, device=device)
+                assert torch.equal(zero.sample(step, flips, device=device)[0], x_ref)
+                x, ps, x_enl, es = zero.sample_stage(step, flips, device=device)
+                assert ps == shape and es == shape
+                assert torch.equal(x, x_ref) and torch.equal(x_enl, x_ref)
+
+
+@pytest.mark.parametrize("align", ["off", "voxel"])
+@pytest.mark.parametrize("grid,k,h,margin", [(BIG, 5, 1.0, 3), (BIG, 11, 1.0, 3), (BIG, 4, 2.0, 2),
+                                             (ODD_ANISO, 2, 2.0, 1)])
+def test_sample_stage_enlarged_lattices(device, align, grid, k, h, margin):
+    """The inner block of every enlarged lattice equals the patch bit for bit (and `sample`'s points),
+    the enlarged lattices lie inside the grid (on voxel centres with align 'voxel') and increase along
+    every axis, also for flipped groups."""
+    sampler = PatchSampler(grid, 7, k, patch_spacing=h, seed=2, align=align, margin=margin)
+    k2 = k + 2 * margin
+    half = torch.tensor(grid.half_extent_mm(), dtype=torch.float64)
+    for step in (0, 1, 5):
+        for flips in FLIPS:
+            x, ps, x_enl, es = sampler.sample_stage(step, flips, device=device)
+            assert ps == (7, k, k, k) and es == (7, k2, k2, k2) and es == sampler.enl_shape
+            assert x_enl.shape == (7 * k2 ** 3, 3) and x_enl.dtype == torch.float32
+            assert torch.equal(x, sampler.sample(step, flips, device=device)[0])
+            lat = x_enl.reshape(7, k2, k2, k2, 3)
+            inner = lat[:, margin:margin + k, margin:margin + k, margin:margin + k].reshape(-1, 3)
+            assert torch.equal(inner, x)
+            assert bool((x_enl.double().abs().cpu() <= half + 1e-5).all())
+            if align == "voxel":
+                assert _on_voxel_centers(x_enl, grid)
+            for a in range(3):
+                diff = lat.narrow(a + 1, 1, k2 - 1) - lat.narrow(a + 1, 0, k2 - 1)
+                expect = torch.zeros(3, device=device)
+                expect[a] = h
+                assert torch.allclose(diff, expect.expand_as(diff), atol=1e-4)
+
+
+def test_margin_rejections():
+    with pytest.raises(ValueError, match="margin of 3"):
+        PatchSampler(GRID, 4, 5, margin=3)          # radius 2 + 3 > half extent 4.5 of the 10-voxel axis
+    PatchSampler(GRID, 4, 5, margin=2)              # 2 + 2 <= 4.5 fits
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            PatchSampler(GRID, 4, 3, margin=bad)
+
+
 def test_flip_negation(device):
     sampler = PatchSampler(GRID, 6, 5, patch_spacing=1.0, seed=2)
     flips = (True, False, True)

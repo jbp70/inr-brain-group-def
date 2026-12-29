@@ -167,6 +167,35 @@ def _max_vel_diff(a, b):
     return torch.max(torch.abs(a.velocity.to(b.velocity.device) - b.velocity)).item()
 
 
+def test_heads_false_and_trunk_grad_false(device):
+    """Implicit-stage options (design 11.1): heads=False gives the layout of a model without heads and
+    the default call's velocity; trunk_grad=False gives the default call's velocity and grids; in
+    training with ckpt the velocity then has no grad and the feature grids have."""
+    torch.manual_seed(0)
+    enc = GroupUNet(velocity_factor=2, **SMALL).to(device).eval()
+    _perturb_vel_head(enc)
+    images = _images(3, ODD).to(device)
+    with torch.no_grad():
+        ref = enc(images)
+        nh = enc(images, heads=False)
+        ng = enc(images, trunk_grad=False)
+        ch = enc(images, chunk=2, heads=False)
+    tol = 0.0 if device.type == "cpu" else 1e-6
+    assert nh.grids == [] and nh.means == [] and nh.factors == () and nh.velocity_factor == 2 and nh.n_subjects == 3
+    assert _max_vel_diff(nh, ref) <= tol and _max_vel_diff(ng, ref) <= tol
+    assert ng.factors == ref.factors and _max_diff(ng, ref) <= tol
+    assert ch.grids == [] and ch.means == [] and ch.factors == () and _max_vel_diff(ch, ref) <= 1e-5
+    enc.ckpt = True
+    enc.train()
+    feats = enc(images, trunk_grad=False)
+    assert not feats.velocity.requires_grad and all(g.requires_grad for g in feats.grids)
+    sum(g.square().sum() for g in feats.grids).backward()
+    for name, p in enc.named_parameters():
+        assert (p.grad is not None) == name.startswith("heads."), name
+    with torch.no_grad():
+        assert _max_vel_diff(feats, ref) <= tol and _max_diff(feats, ref) <= tol
+
+
 @pytest.mark.parametrize("factor,level", [(2, 0), (4, 1)])
 def test_velocity_head_level_shape_and_zero_init(device, factor, level):
     torch.manual_seed(0)

@@ -61,12 +61,17 @@ class PatchSampler:
     patch is shifted (by at most half a voxel per axis) so that every lattice point is a voxel
     center of ``grid``, i.e. the points where dense maps and the evaluator are computed. The
     random draws are identical in both modes, so "off" is unchanged; "voxel" needs a patch
-    spacing that is an integer multiple of the grid spacing on every axis."""
+    spacing that is an integer multiple of the grid spacing on every axis.
+
+    ``margin`` E (default 0; implicit-group-stage design 4.1): each patch also has an enlarged
+    lattice of k + 2E points per axis with the same centre and spacing (`sample_stage`). The centre
+    clamp and the fit check use the enlarged radius (k - 1) / 2 h + E h, so the whole enlarged lattice
+    lies inside the grid; margin 0 gives the original samples bit for bit."""
 
     ALIGNS = ("off", "voxel")
 
     def __init__(self, grid, n_patches, patch_size, patch_spacing=1.0, fg_mask=None, fg_fraction=0.9, seed=0,
-                 align="off"):
+                 align="off", margin=0):
         self.grid = grid
         self.n_patches = int(n_patches)
         self.patch_size = int(patch_size)
@@ -74,6 +79,9 @@ class PatchSampler:
         self.fg_fraction = float(fg_fraction)
         self.seed = int(seed)
         self.align = str(align)
+        if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
+            raise ValueError("margin must be an int >= 0, got {!r}".format(margin))
+        self.margin = margin
         if self.n_patches < 1 or self.patch_size < 1 or self.patch_spacing <= 0:
             raise ValueError("invalid patch sampler settings")
         if not 0.0 <= self.fg_fraction <= 1.0:
@@ -88,11 +96,21 @@ class PatchSampler:
                 raise ValueError("align='voxel' needs a patch spacing that is a multiple of the grid spacing {}, "
                                  "got {}".format(tuple(grid.spacing), self.patch_spacing))
         self.radius = (self.patch_size - 1) / 2.0 * self.patch_spacing
-        if bool((self.half < self.radius).any()):
+        # Radius of the enlarged lattice (the clamp radius); the patch radius itself for margin 0.
+        self.enl_radius = self.radius + self.margin * self.patch_spacing if self.margin else self.radius
+        if bool((self.half < self.enl_radius).any()):
+            if self.margin:
+                raise ValueError("patch of {} x {} mm plus a margin of {} lattice steps per side does not fit the "
+                                 "grid {}".format(self.patch_size, self.patch_spacing, self.margin, grid.shape))
             raise ValueError("patch of {} x {} mm does not fit the grid {}".format(
                 self.patch_size, self.patch_spacing, grid.shape))
         r = (torch.arange(self.patch_size, dtype=torch.float64) - (self.patch_size - 1) / 2.0) * self.patch_spacing
         self.offsets = torch.stack(torch.meshgrid(r, r, r, indexing="ij"), dim=-1).reshape(-1, 3)
+        self.offsets_enl = self.offsets
+        if self.margin:
+            k2 = self.patch_size + 2 * self.margin
+            r2 = (torch.arange(k2, dtype=torch.float64) - (k2 - 1) / 2.0) * self.patch_spacing
+            self.offsets_enl = torch.stack(torch.meshgrid(r2, r2, r2, indexing="ij"), dim=-1).reshape(-1, 3)
         self.fg_mm = None
         if fg_mask is not None:
             mask = fg_mask.detach().cpu().numpy() if torch.is_tensor(fg_mask) else np.asarray(fg_mask)
@@ -110,6 +128,11 @@ class PatchSampler:
         k = self.patch_size
         return (self.n_patches, k, k, k)
 
+    @property
+    def enl_shape(self):
+        k = self.patch_size + 2 * self.margin
+        return (self.n_patches, k, k, k)
+
     def sample(self, step, flip_axes=(False, False, False), device=None):
         """(x [P * k^3, 3] float32 mm on ``device``, patch_shape (P, k, k, k)).
 
@@ -118,6 +141,23 @@ class PatchSampler:
         x_a -> -x_a; the patch centers are negated on those axes, which gives the point-wise
         negation of the unflipped sample with the lattice index reversed along the flipped
         axes (same point set, lattice still increasing, so finite differences need no sign)."""
+        c = self._centers(step, flip_axes)
+        x = c[:, None, :] + self.offsets[None]
+        return x.reshape(-1, 3).to(device=device, dtype=torch.float32), self.patch_shape
+
+    def sample_stage(self, step, flip_axes=(False, False, False), device=None):
+        """(x [P k^3, 3], patch_shape (P, k, k, k), x_enl [P k'^3, 3], enl_shape (P, k', k', k')),
+        k' = k + 2 margin, float32 mm on ``device``: `sample`'s patches and their enlarged lattices
+        from the same centres with float64 offsets, so the inner block of every enlarged lattice equals
+        its patch bit for bit (margin 0: x_enl equals x). Same order and flip rule as `sample`."""
+        c = self._centers(step, flip_axes)
+        x = (c[:, None, :] + self.offsets[None]).reshape(-1, 3).to(device=device, dtype=torch.float32)
+        x_enl = (c[:, None, :] + self.offsets_enl[None]).reshape(-1, 3).to(device=device, dtype=torch.float32)
+        return x, self.patch_shape, x_enl, self.enl_shape
+
+    def _centers(self, step, flip_axes):
+        """Signed patch centres [P, 3] float64 mm of ``step`` (random draws, jitter, clamp with the
+        enlarged radius, voxel snap, flip sign)."""
         gen = torch.Generator().manual_seed(_step_seed(self.seed, step))
         p = self.n_patches
         n_fg = int(round(self.fg_fraction * p)) if self.fg_mm is not None else 0
@@ -130,16 +170,15 @@ class PatchSampler:
             centers.append((2.0 * u - 1.0) * self.half)
         c = torch.cat(centers, dim=0)
         c = c + torch.rand((p, 3), generator=gen, dtype=torch.float64) - 0.5
-        lim = self.half - self.radius
+        lim = self.half - self.enl_radius
         c = torch.maximum(torch.minimum(c, lim), -lim)
         if self.align == "voxel":
             # Snap the first lattice point to a voxel center (voxel i at -half + i s). The clamp
-            # bounds of the first point, -half and half - 2 radius, are voxel centers, so the
-            # snapped patch stays inside the grid; voxel centers are symmetric about 0, so the
-            # flip negation below keeps the alignment.
+            # bounds of the first point, -half + E h and half - 2 radius - E h, are voxel centers
+            # (E h is a multiple of the spacing), so the snapped (enlarged) patch stays inside the
+            # grid; voxel centers are symmetric about 0, so the flip negation keeps the alignment.
             first = c - self.radius
             first = torch.round((first + self.half) / self.vox) * self.vox - self.half
             c = first + self.radius
         sign = torch.tensor([-1.0 if f else 1.0 for f in flip_axes], dtype=torch.float64)
-        x = (c * sign)[:, None, :] + self.offsets[None]
-        return x.reshape(-1, 3).to(device=device, dtype=torch.float32), self.patch_shape
+        return c * sign

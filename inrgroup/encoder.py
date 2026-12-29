@@ -23,7 +23,13 @@ image stem ``full_stem`` (Conv3d(in_ch, FULLRES_WIDTH, 3)) is added and the zero
 reads concat(trilinear upsample of the 2 mm decoder output to the image size, full_stem(images)).
 In training with grad and ``ckpt`` the head runs per subject chunk of ``fullres_chunk``, each
 chunk one checkpoint; the streaming path runs it per encoder chunk.
+
+Optional calls for the implicit group stage (implicit-group-stage design 4.2, 4.3):
+``forward(..., heads=False)`` skips the feature heads (later cascade passes), ``trunk_grad=False``
+runs everything but the feature heads without grad (frozen coarse model). The defaults run the
+original code.
 """
+import contextlib
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -220,37 +226,45 @@ class GroupUNet(nn.Module):
         return torch.cat([compat.checkpoint(self._vel_fullres, out0[s:s + c], images[s:s + c])
                           for s in range(0, n, c)], dim=0)
 
-    def forward(self, images, chunk=None, store_device=None):
+    def forward(self, images, chunk=None, store_device=None, heads=True, trunk_grad=True):
         """images [N, in_ch, X, Y, Z] -> GroupFeatures.
 
         ``chunk`` None: the whole group at once. ``chunk`` c: exact streaming over subject chunks
         of size c, activations and outputs stored on ``store_device`` (default: the parameters'
-        device). The chunked path does not use autograd internals; wrap it in torch.no_grad()."""
+        device). The chunked path does not use autograd internals; wrap it in torch.no_grad().
+
+        ``heads`` False: the feature heads are skipped and the result has the layout of a model
+        without heads, GroupFeatures([], [], (), velocity, velocity_factor). ``trunk_grad`` False
+        (whole-group path): stem .. decoder and the velocity head run under torch.no_grad(), the
+        feature heads with grad (a frozen coarse model under the implicit stage, design 4.3)."""
         if images.dim() != 5:
             raise ValueError("images must be [N, C, X, Y, Z], got {}".format(tuple(images.shape)))
         if chunk is not None:
-            return self._forward_chunked(images, int(chunk), store_device)
-        n_levels = len(self.enc_widths)
-        h = self._call(self.stem, images)
-        skips = []
-        for l in range(n_levels):
-            if l > 0:
-                h = self._call(self.down[l - 1], h)
-            h = self._call(self.enc[l], h)
-            skips.append(h)
-        outs = {n_levels - 1: h}
-        for l in range(n_levels - 2, self.min_level - 1, -1):
-            h = self._call(lambda a, b, blk=self.dec[l]: blk(self._up_cat(a, b)), h, skips[l])
-            outs[l] = h
-        grids = [self._call(head, outs[l]) for head, l in zip(self.heads, self.head_levels)]
-        if self.velocity_factor == 1:
-            vel = self._vel_fullres_group(outs[0], images)
-        else:
-            vel = self._call(self.vel_head, outs[self.vel_level]) if self.velocity_factor else None
-        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
+            return self._forward_chunked(images, int(chunk), store_device, heads=heads)
+        no_grad = contextlib.nullcontext if trunk_grad else torch.no_grad
+        with no_grad():
+            n_levels = len(self.enc_widths)
+            h = self._call(self.stem, images)
+            skips = []
+            for l in range(n_levels):
+                if l > 0:
+                    h = self._call(self.down[l - 1], h)
+                h = self._call(self.enc[l], h)
+                skips.append(h)
+            outs = {n_levels - 1: h}
+            for l in range(n_levels - 2, self.min_level - 1, -1):
+                h = self._call(lambda a, b, blk=self.dec[l]: blk(self._up_cat(a, b)), h, skips[l])
+                outs[l] = h
+        grids = [self._call(head, outs[l]) for head, l in zip(self.heads, self.head_levels)] if heads else []
+        with no_grad():
+            if self.velocity_factor == 1:
+                vel = self._vel_fullres_group(outs[0], images)
+            else:
+                vel = self._call(self.vel_head, outs[self.vel_level]) if self.velocity_factor else None
+        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales if heads else (),
                              velocity=vel, velocity_factor=self.velocity_factor)
 
-    def _forward_chunked(self, images, chunk, store_device):
+    def _forward_chunked(self, images, chunk, store_device, heads=True):
         if chunk < 1:
             raise ValueError("chunk must be >= 1, got {}".format(chunk))
         dev = self.stem.weight.device
@@ -289,12 +303,12 @@ class GroupUNet(nn.Module):
             h = run(self.dec[l], lambda i, a=h, b=skips[l]: self._up_cat(a[i].to(dev), b[i].to(dev)))
             outs[l] = h
         grids = [torch.cat(run(head, from_list(outs[l])), dim=0)
-                 for head, l in zip(self.heads, self.head_levels)]
+                 for head, l in zip(self.heads, self.head_levels)] if heads else []
         vel = None
         if self.velocity_factor == 1:
             vel = torch.cat([self._vel_fullres(outs[0][i].to(dev), images[s:e].to(dev)).to(store)
                              for i, (s, e) in enumerate(bounds)], dim=0)
         elif self.velocity_factor:
             vel = torch.cat(run(self.vel_head, from_list(outs[self.vel_level])), dim=0)
-        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales,
+        return GroupFeatures(grids, [g.mean(0, keepdim=True) for g in grids], self.feature_scales if heads else (),
                              velocity=vel, velocity_factor=self.velocity_factor)

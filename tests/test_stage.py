@@ -1,0 +1,511 @@
+"""Implicit group stage core (implicit-group-stage design 1.4, 12): lattice integration (AC 2, AC 3, T12),
+chain points, StageTrainConfig, ModelConfig rules (T11), centring (AC 1), chunked aligned field (AC 6),
+chunk views in the autograd graph (AC 15), model keys / parameter counts, the coarse-only guard and the
+zero stage.
+
+Tests with random non-zero stage weights use n_freqs 2 and an output layer scaled so that max |w| is
+about 1 mm (design 1.4 "Test setup")."""
+import dataclasses
+
+import numpy as np
+import pytest
+import torch
+from scipy import ndimage
+
+from inrgroup import cascade as C
+from inrgroup import compat
+from inrgroup import fields as FL
+from inrgroup import recenter as RC
+from inrgroup import stage as STG
+from inrgroup import svf as SVF
+from inrgroup.coords import Grid, coarse_shape, sample_features_points, voxel_center_points
+from inrgroup.decoders import FiLMSiren, FourierMLP
+from inrgroup.encoder import GroupFeatures
+from inrgroup.model import ModelConfig, build_model
+from inrgroup.sampling import PatchSampler
+from inrgroup.synthetic import make_phantom_group
+
+SHAPE = (24, 28, 24)
+GRID = Grid(SHAPE)
+MODEL = dict(enc_widths=(8, 16, 16), feature_scales=(2, 4, 8), feature_dim=8, hidden=32, layers=3)
+FACTORS = (2, 4, 8)
+K_PATCH, MARGIN = 5, 3
+
+
+# ------------------------------------------------------------------ helpers
+def _field(shape, amp, seed, sigma=4.0, dtype=torch.float64):
+    """Gaussian-smoothed noise [1, 3, X, Y, Z] mm (spacing 1) with max Euclidean |w| = amp
+    (`.agents/tmp/igs_lattice_check.py`, the generator of the design's AC 2 / AC 3 measurements)."""
+    rng = np.random.default_rng(seed)
+    f = np.stack([ndimage.gaussian_filter(rng.standard_normal(shape), sigma, mode="nearest") for _ in range(3)], 0)
+    f *= amp / np.sqrt((f ** 2).sum(0)).max()
+    return torch.tensor(f, dtype=dtype)[None]
+
+
+def _starts(shape, k, margin):
+    """Inner-block corners: enlarged lattices at the low border, the centre, the high border and mixed."""
+    out = [tuple(margin for _ in shape), tuple((n - k) // 2 for n in shape), tuple(n - k - margin for n in shape),
+           (margin, (shape[1] - k) // 2, shape[2] - k - margin)]
+    return out
+
+
+def _blocks(w, k, margin, starts):
+    """Enlarged blocks [B, 3, k', k', k'] of w [1, 3, X, Y, Z] around the inner blocks at ``starts``."""
+    return torch.cat([w[:, :, p[0] - margin:p[0] + k + margin, p[1] - margin:p[1] + k + margin,
+                        p[2] - margin:p[2] + k + margin] for p in starts], dim=0)
+
+
+def _lattice_vs_grid(w, k, margin, steps=7):
+    starts = _starts(tuple(w.shape[2:]), k, margin)
+    full = SVF.integrate_svf(w, 1.0, steps)
+    s, _ = STG.lattice_exp(_blocks(w, k, margin, starts), 1.0, steps)
+    worst = 0.0
+    for b, p in enumerate(starts):
+        inner = s[b, :, margin:margin + k, margin:margin + k, margin:margin + k]
+        ref = full[0, :, p[0]:p[0] + k, p[1]:p[1] + k, p[2]:p[2] + k]
+        worst = max(worst, float((inner - ref).abs().max()))
+    return worst
+
+
+def _cfg(context="aligned", shape=SHAPE, **kw):
+    base = dict(grid_shape=shape, deformation="svf_coarse", svf_residual=False, svf_factor=2, svf_steps=7,
+                implicit_stage=True, stage_context=context, n_freqs=2, **MODEL)
+    base.update(kw)
+    return ModelConfig(**base)
+
+
+def _stage_model(context="aligned", seed=0, vel_std=0.2, out_std=0.05, **kw):
+    """A tiny stage model with a random velocity head and (out_std > 0) a random stage output layer."""
+    compat.seed_all(seed)
+    model = build_model(_cfg(context, **kw))
+    g = torch.Generator().manual_seed(seed + 1)
+    with torch.no_grad():
+        w = model.encoder.vel_head.conv.weight
+        w.copy_(torch.randn(w.shape, generator=g) * vel_std)
+        if out_std:
+            o = model.stage.decoder.out
+            o.weight.copy_(torch.randn(o.weight.shape, generator=g) * out_std)
+            o.bias.copy_(torch.randn(o.bias.shape, generator=g) * out_std)
+    return model
+
+
+def _group(n, device, dtype=torch.float32):
+    _, _, images, _, _ = make_phantom_group(n, SHAPE, seed=0, max_disp_vox=2.0, n_classes=4)
+    return torch.from_numpy(images)[:, None].to(device=device, dtype=dtype)
+
+
+def _scale_out(model, feats, device, target=1.0):
+    """Scale the stage output layer so that max |w| over the dense grid is ``target`` mm (w is linear in
+    the output layer, centring included)."""
+    coarse = FL.dense_maps(model, feats, device=device)
+    sf = model.stage.dense_fields(feats, coarse, device)
+    wmax = max(float(torch.linalg.vector_norm(sf.velocity(i), dim=-1).max()) for i in range(sf.n))
+    with torch.no_grad():
+        model.stage.decoder.out.weight.mul_(target / wmax)
+        model.stage.decoder.out.bias.mul_(target / wmax)
+
+
+def _sampler(n_patches=4, k=K_PATCH, margin=MARGIN, seed=0):
+    return PatchSampler(GRID, n_patches, k, 1.0, seed=seed, align="voxel", margin=margin)
+
+
+def _consumers(root, target):
+    """Type names of the nodes reachable from ``root`` whose next functions include ``target``. Every
+    visited node is kept alive in ``visited`` so that no id() is reused during the walk (review 14)."""
+    seen, visited, out, stack = set(), [], [], [root]
+    while stack:
+        node = stack.pop()
+        if node is None or id(node) in seen:
+            continue
+        seen.add(id(node))
+        visited.append(node)
+        nxt = [f for f, _ in node.next_functions]
+        if any(f is target for f in nxt):
+            out.append(type(node).__name__)
+        stack.extend(f for f in nxt if f is not None)
+    return sorted(out)
+
+
+# ------------------------------------------------------------------ AC 2: lattice vs grid integration
+@pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-13), (torch.float32, 2e-6)])
+def test_lattice_exp_margin7_equals_grid(device, dtype, tol):
+    w = _field((32, 40, 36), 1.5, seed=1).to(device=device, dtype=dtype)
+    err = _lattice_vs_grid(w, 11, 7)
+    print("\nAC 2 (a) margin 7 %s %s: %.2e mm" % (device.type, dtype, err))
+    assert err <= tol
+
+
+@pytest.mark.parametrize("shape", [(25, 29, 23), (32, 40, 36)])
+@pytest.mark.parametrize("dtype,tol", [(torch.float64, 1e-6), (torch.float32, 2e-6)])
+def test_lattice_exp_margin3_equals_grid(device, shape, dtype, tol):
+    w = _field(shape, 2.0, seed=1).to(device=device, dtype=dtype)
+    err = _lattice_vs_grid(w, 11, 3)
+    print("\nAC 2 (b) margin 3 %s %s %s: %.2e mm" % (shape, device.type, dtype, err))
+    assert err <= tol
+
+
+@pytest.mark.parametrize("shape", [(25, 29, 23), (32, 40, 36)])
+def test_lattice_exp_margin0_differs(device, shape):
+    w = _field(shape, 2.0, seed=1).to(device)
+    err = _lattice_vs_grid(w, 11, 0)
+    print("\nAC 2 (c) margin 0 %s %s: %.2e mm" % (shape, device.type, err))
+    assert err > 1e-3
+
+
+# ------------------------------------------------------------------ AC 3: inverse accuracy
+def test_inverse_accuracy_grid_and_lattice(device):
+    shape = (32, 40, 36)
+    w = _field(shape, 2.0, seed=2, dtype=torch.float32).to(device)
+    e, s = RC.exp_pair(w[0].permute(1, 2, 3, 0), Grid(shape), 7)
+    mask = torch.zeros(shape, dtype=torch.bool, device=device)
+    mask[4:-4, 4:-4, 4:-4] = True
+    st = RC.pair_residual_stats(s, e, Grid(shape), mask=mask)
+    print("\nAC 3 grid %s: mean %.2e max %.2e mm" % (device.type, st["residual_mean_mm"], st["residual_max_mm"]))
+    assert st["residual_mean_mm"] <= 2e-3 and st["residual_max_mm"] <= 1e-2
+    k, m = 11, 3
+    blocks = _blocks(w, k, m, _starts(shape, k, m))
+    s_l, _ = STG.lattice_exp(blocks, 1.0, 7)
+    e_l, _ = STG.lattice_exp(-blocks, 1.0, 7)
+    res = []
+    for b in range(blocks.shape[0]):
+        sb, eb = s_l[b].permute(1, 2, 3, 0), e_l[b].permute(1, 2, 3, 0)
+        p = FL._identity_vox(tuple(sb.shape[:3]), sb)
+        r = torch.linalg.vector_norm(eb + FL._sample_border(sb, p + eb), dim=-1)
+        res.append(r[m:m + k, m:m + k, m:m + k].reshape(-1))
+    res = torch.cat(res)
+    print("AC 3 lattice %s: mean %.2e max %.2e mm" % (device.type, float(res.mean()), float(res.max())))
+    assert float(res.mean()) <= 2e-3 and float(res.max()) <= 1e-2
+
+
+# ------------------------------------------------------------------ T12: reach
+@pytest.mark.parametrize("h", [1.0, 2.0])
+def test_lattice_exp_reach_constant_field(device, h):
+    steps = 7
+    c = torch.tensor([[0.5, -4.0, 1.0], [0.3, 0.2, -1.0]], dtype=torch.float64, device=device)
+    w = c[:, :, None, None, None].expand(2, 3, 9, 9, 9).contiguous()
+    s, reach = STG.lattice_exp(w, h, steps)
+    expect = c.abs().amax(1) * (1.0 - 2.0 ** -steps)
+    assert not reach.requires_grad and reach.shape == (2,)
+    assert torch.allclose(reach, expect, rtol=0, atol=1e-12)
+    assert torch.allclose(s, w, rtol=0, atol=1e-12)                    # exp of a constant field is the shift
+    over = float((reach > MARGIN * 1.0).double().mean())               # E 3 at h 1 mm: 3.97 > 3, 0.99 < 3
+    assert over == 0.5
+
+
+def test_lattice_exp_checkpoint_matches(device):
+    w0 = _field((11, 11, 11), 2.0, seed=4, sigma=2.0).repeat(2, 1, 1, 1, 1).to(device)
+    w0[1] *= -0.5
+    r = torch.randn(w0.shape, generator=torch.Generator().manual_seed(0), dtype=torch.float64).to(device)
+    out = []
+    for ckpt in (False, True):
+        w = w0.clone().requires_grad_(True)
+        s, reach = STG.lattice_exp(w, 1.0, 7, checkpoint=ckpt)
+        (s * r).sum().backward()
+        out.append((s.detach(), reach, w.grad))
+    assert torch.equal(out[0][0], out[1][0]) and torch.equal(out[0][1], out[1][1])
+    assert torch.allclose(out[0][2], out[1][2], rtol=0, atol=1e-12)
+    assert float(out[0][2].abs().max()) > 0
+
+
+def test_lattice_exp_rejections():
+    w = torch.zeros(1, 3, 5, 5, 5)
+    with pytest.raises(ValueError):
+        STG.lattice_exp(w, 1.0, 0)
+    with pytest.raises(ValueError):
+        STG.lattice_exp(torch.zeros(1, 2, 5, 5, 5), 1.0, 7)
+    with pytest.raises(ValueError):
+        STG.lattice_exp(w, 0.0, 7)
+
+
+# ------------------------------------------------------------------ chain points, compose_forward
+@pytest.mark.parametrize("k", [1, 2, 3])
+def test_chain_points_from_equals_cascade_chain_points(device, k):
+    g = torch.Generator().manual_seed(k)
+    cs = coarse_shape(SHAPE, 2)
+    us = [(torch.randn((3, 3) + cs, generator=g) * 1.5).to(device) for _ in range(k)]
+    half = torch.tensor(GRID.half_extent_mm())
+    x = ((torch.rand(500, 3, generator=g) * 2 - 1) * 1.05 * half).to(device)
+    ref = C.chain_points(us, 2, x, GRID)
+    got = STG.chain_points_from(us, 2, x[None].expand(3, -1, -1), GRID)
+    assert torch.equal(got, ref)
+
+
+def test_compose_forward_association(device):
+    g = torch.Generator().manual_seed(0)
+    s, d1, d2 = [(torch.randn(SHAPE + (3,), generator=g) * 0.5).to(device) for _ in range(3)]
+    assert torch.equal(STG.compose_forward(s, [d1], GRID), RC.compose_mm(s, d1, GRID))
+    assert torch.equal(STG.compose_forward(s, [d1, d2], GRID),
+                       RC.compose_mm(RC.compose_mm(s, d2, GRID), d1, GRID))
+
+
+# ------------------------------------------------------------------ StageTrainConfig, unsupported_message
+def test_stage_train_config_round_trip_and_rejections():
+    cfg = STG.StageTrainConfig()
+    assert cfg.to_dict() == {"train": "stage", "margin": 3, "chunk": 1}
+    assert STG.StageTrainConfig.from_dict(cfg.to_dict()) == cfg
+    other = STG.StageTrainConfig(train="all", margin=8, chunk=4)
+    assert STG.StageTrainConfig.from_dict(other.to_dict()) == other
+    bad = [{"extra": 1}, {"train": "coarse"}, {"margin": 0}, {"margin": 9}, {"margin": True}, {"margin": 3.0},
+           {"chunk": 0}, {"chunk": True}, {"chunk": 1.5}]
+    for d in bad:
+        with pytest.raises(ValueError):
+            STG.StageTrainConfig.from_dict(dict(cfg.to_dict(), **d))
+    assert STG.TRAINABLE_PREFIXES == ("encoder.heads.", "stage.") and STG.MAX_MARGIN == 8
+    assert STG.STAGE_CONTEXTS == ("aligned", "same_voxel", "none") and STG.STAGE_TRAIN_MODES == ("stage", "all")
+
+
+def test_unsupported_message():
+    assert STG.unsupported_message(ModelConfig(), "tool") is None
+    assert STG.unsupported_message(object(), "tool") is None
+    msg = STG.unsupported_message(_cfg(), "--stream-export")
+    assert msg == "--stream-export does not support implicit-stage models yet (ModelConfig implicit_stage true)"
+
+
+# ------------------------------------------------------------------ T11: ModelConfig rules
+def test_model_config_stage_rules():
+    cfg = _cfg()
+    cfg.validate()
+    d = cfg.to_dict()
+    assert d["implicit_stage"] is True and d["stage_context"] == "aligned" and d["stage_steps"] == 7
+    assert ModelConfig.from_dict(d) == cfg
+    assert cfg.stage_cond_dim == 48 and _cfg("same_voxel").stage_cond_dim == 48 and _cfg("none").stage_cond_dim == 24
+    bad = [dict(implicit_stage=1), dict(deformation="centered_disp"), dict(svf_residual=True), dict(svf_steps=0),
+           dict(svf_factor=1), dict(stage_context="mean"), dict(stage_steps=0), dict(stage_steps=13),
+           dict(stage_steps=True), dict(stage_steps=7.0), dict(spacing=(1.0, 1.0, 2.0))]
+    for kw in bad:
+        with pytest.raises(ValueError):
+            _cfg(**kw).validate()
+    _cfg(spacing=2.0).validate()                              # isotropic, not 1 mm: allowed
+    # Old configs (no stage keys) load with the defaults; the stage settings are not validated
+    # while implicit_stage is false.
+    old = ModelConfig(deformation="svf_coarse", svf_residual=False).to_dict()
+    for k in ("implicit_stage", "stage_context", "stage_steps"):
+        del old[k]
+    loaded = ModelConfig.from_dict(old)
+    assert (loaded.implicit_stage, loaded.stage_context, loaded.stage_steps) == (False, "aligned", 7)
+    ModelConfig(stage_context="bogus", stage_steps=99).validate()
+    with pytest.raises(ValueError):
+        ModelConfig(implicit_stage=None).validate()
+
+
+# ------------------------------------------------------------------ model keys, parameters, guard
+def test_stage_model_keys_and_parameter_counts():
+    base = ModelConfig(deformation="svf_coarse", svf_residual=False, enc_widths=(20, 40, 80, 120, 160))
+    m0 = build_model(base)
+    k0 = m0.state_dict()
+    assert m0.stage is None and m0.coarse_frozen is False
+    assert not any(k.startswith(("encoder.heads.", "stage.")) for k in k0)
+    for context, dec_params in (("aligned", 109187), ("same_voxel", 109187), ("none", 84611)):
+        m = build_model(dataclasses.replace(base, implicit_stage=True, stage_context=context))
+        sd = m.state_dict()
+        new = [k for k in sd if k not in k0]
+        assert all(k in sd and sd[k].shape == v.shape for k, v in k0.items())
+        assert new and all(k.startswith(("encoder.heads.", "stage.decoder.")) for k in new)
+        heads = sum(p.numel() for n, p in m.named_parameters() if n.startswith("encoder.heads."))
+        dec = sum(p.numel() for n, p in m.named_parameters() if n.startswith("stage."))
+        assert heads == 4856 and dec == dec_params, (context, heads, dec)
+        assert m.n_parameters() == m0.n_parameters() + heads + dec
+        assert torch.equal(m.stage.decoder.out.weight, torch.zeros_like(m.stage.decoder.out.weight))
+
+
+def test_coarse_only_guard_and_freeze(device):
+    model = _stage_model().to(device)
+    images = _group(2, device)
+    x = torch.zeros(10, 3, device=device)
+    with torch.no_grad():
+        feats = model.encode(images)
+    for call in (lambda: model.maps(feats, x), lambda: model.maps_parts(feats, x), lambda: model(images, x)):
+        with pytest.raises(ValueError, match="GroupRegNet.(maps|maps_parts|forward) does not support implicit-stage"):
+            call()
+    with pytest.raises(ValueError):
+        build_model(_cfg(implicit_stage=False)).freeze_coarse()
+    model.encoder.ckpt = True
+    model.freeze_coarse()
+    assert model.coarse_frozen
+    for name, p in model.named_parameters():
+        assert p.requires_grad == name.startswith(STG.TRAINABLE_PREFIXES), name
+    model.train()
+    feats = model.encode(images)
+    assert not feats.velocity.requires_grad and all(g.requires_grad for g in feats.grids)
+    sum(g.square().sum() for g in feats.grids).backward()
+    for name, p in model.named_parameters():
+        assert (p.grad is not None) == name.startswith("encoder.heads."), name
+
+
+# ------------------------------------------------------------------ AC 1: exact centring
+@pytest.mark.parametrize("n", [2, 3, 8])
+@pytest.mark.parametrize("double", [False, True], ids=["float32", "float64"])
+def test_exact_centering_lattice_and_dense(device, n, double):
+    dtype = torch.float64 if double else torch.float32
+    model = _stage_model().to(device).eval()
+    images = _group(n, device)
+    if double:
+        model, images = model.double(), images.double()
+    with torch.no_grad():
+        feats = model.encode(images)
+        us = [model.deformation.coarse(feats, device)]
+        _, _, x_enl, _ = _sampler().sample_stage(0, device=device)
+        w_t, w = model.stage.lattice_velocity(feats, us, 2, x_enl, 2)
+        coarse = FL.dense_maps(model, feats, device=device)
+        sf = model.stage.dense_fields(feats, coarse, device)
+        vd = torch.stack([sf.velocity(i) for i in range(n)])
+    assert w.dtype == dtype and vd.dtype == dtype
+    for wt, wc in ((w_t, w), (sf.w_tilde, vd)):
+        wmax = float(wt.abs().max())
+        err = float(wc.sum(0).abs().max())
+        assert float(wc.abs().max()) > 1e-3
+        if double:
+            assert err <= 1e-12 * max(1.0, wmax), err
+        else:
+            assert err <= 1e-6 * wmax + 1e-7, err
+
+
+# ------------------------------------------------------------------ AC 6: chunked aligned field
+@pytest.mark.parametrize("double", [False, True], ids=["float32", "float64"])
+def test_chunked_aligned_field(device, double):
+    n = 5
+    model = _stage_model().to(device).eval()
+    images = _group(n, device)
+    if double:
+        model, images = model.double(), images.double()
+    rel = 1e-12 if double else 1e-6
+    with torch.no_grad():
+        feats = model.encode(images)
+        u = model.deformation.coarse(feats, device)
+        _, _, x_enl, _ = _sampler().sample_stage(0, device=device)
+        a = STG.chain_points_from([u], 2, x_enl[None].expand(n, -1, -1), GRID)
+        ref = sample_features_points(feats.grids, FACTORS, a, GRID).mean(0)
+    grids = [g.detach().clone().requires_grad_(True) for g in feats.grids]
+    for chunk in (1, 2, 3, n):
+        with torch.enable_grad():
+            m = STG.train_aligned_field([torch.split(g, chunk, dim=0) for g in grids], torch.split(a, chunk, dim=0),
+                                        FACTORS, GRID, n)
+        assert m.requires_grad and m.shape == ref.shape
+        assert float((m.detach() - ref).abs().max()) <= rel * float(ref.abs().max()), chunk
+    with torch.no_grad():
+        coarse = FL.dense_maps(model, feats, device=device)
+        x = voxel_center_points(GRID, device=device, dtype=torch.float32).to(feats.grids[0].dtype)
+        pos = x[None] + coarse.reshape(n, -1, 3).to(x.dtype)
+        dref = sample_features_points(feats.grids, FACTORS, pos, GRID).mean(0)
+        for sc in (1, 3, n):
+            md = STG.dense_aligned_field(feats, coarse, GRID, device, subject_chunk=sc, point_chunk=5000)
+            assert md.shape == dref.shape and md.device.type == device.type
+            assert float((md - dref).abs().max()) <= rel * float(dref.abs().max()), sc
+
+
+def test_decoders_accept_zero_width_context():
+    g = torch.Generator().manual_seed(0)
+    x_n = torch.rand(50, 3, generator=g) * 2 - 1
+    f = torch.randn(3, 50, 24, generator=g)
+    m = torch.zeros(50, 0)
+    for dec in (FourierMLP(24, hidden=16, layers=2, n_freqs=2), FiLMSiren(24, hidden=16, layers=2)):
+        with torch.no_grad():
+            dec.out.weight.copy_(torch.randn(dec.out.weight.shape, generator=g) * 0.1)
+            out = dec(x_n, f, m)
+            ref = dec._mlp(x_n[None].expand(3, -1, -1).reshape(-1, 3), f.reshape(-1, 24)).reshape(3, 50, 3)
+        assert out.shape == (3, 50, 3) and torch.equal(out, ref) and float(out.abs().max()) > 0
+
+
+# ------------------------------------------------------------------ AC 15: chunk views in the graph
+@pytest.mark.parametrize("context", STG.STAGE_CONTEXTS)
+@pytest.mark.parametrize("chunk", [1, 2])
+def test_chunk_views_graph(device, context, chunk):
+    n = 4
+    model = _stage_model(context).to(device).train()
+    g = torch.Generator().manual_seed(3)
+    leaves = [torch.randn((n, 8) + coarse_shape(SHAPE, f), generator=g).to(device).requires_grad_(True)
+              for f in FACTORS]
+    grids = [lf * 1.0 for lf in leaves]                         # non-leaf feature grids
+    feats = GroupFeatures(grids, [gr.mean(0, keepdim=True) for gr in grids], FACTORS)
+    us = [(torch.randn((n, 3) + coarse_shape(SHAPE, 2), generator=g) * 0.5).to(device)]
+    x, ps, x_enl, es = _sampler(n_patches=2).sample_stage(0, device=device)
+    s, _ = model.stage.train_maps(feats, us, 2, x, x_enl, ps, es, chunk)
+    allowed = {"SplitBackward0"} | ({"MeanBackward1"} if context == "same_voxel" else set())
+    for gr in grids:
+        names = _consumers(s.grad_fn, gr.grad_fn)
+        assert names.count("SplitBackward0") == 1, names
+        assert "SliceBackward0" not in names and "SelectBackward0" not in names, names
+        assert set(names) <= allowed, names
+    # Negative control: basic slices show up as one SliceBackward0 per chunk.
+    a = STG.chain_points_from(us, 2, x_enl[None].expand(n, -1, -1), GRID).detach()
+    sliced = [tuple(gr[i:i + chunk] for i in range(0, n, chunk)) for gr in grids]
+    m = STG.train_aligned_field(sliced, torch.split(a, chunk, dim=0), FACTORS, GRID, n)
+    names = _consumers(m.grad_fn, grids[0].grad_fn)
+    assert names.count("SliceBackward0") == n // chunk, names
+
+
+# ------------------------------------------------------------------ train_maps: values, stats, zero stage
+def test_train_maps_inner_points_and_stats(device):
+    n = 3
+    model = _stage_model().to(device).eval()
+    images = _group(n, device)
+    with torch.no_grad():
+        feats = model.encode(images)
+        _scale_out(model, feats, device, target=1.0)
+        us = [model.deformation.coarse(feats, device)]
+        sampler = _sampler()
+        x, ps, x_enl, es = sampler.sample_stage(0, device=device)
+        s, stats = model.stage.train_maps(feats, us, 2, x, x_enl, ps, es, 2)
+        _, w = model.stage.lattice_velocity(feats, us, 2, x_enl, 2)
+    p, k, k2 = ps[0], ps[1], es[1]
+    assert s.shape == (n, p * k ** 3, 3)
+    wl = w.reshape(n, p, k2, k2, k2, 3)
+    g = torch.Generator().manual_seed(0)
+    for _ in range(5):          # inner node (i, j, l) of lattice q = the integration of that lattice alone
+        sub, q = int(torch.randint(n, (1,), generator=g)), int(torch.randint(p, (1,), generator=g))
+        i, j, l = (int(v) for v in torch.randint(k, (3,), generator=g))
+        ref = SVF.integrate_svf(wl[sub, q].permute(3, 0, 1, 2)[None], 1.0, 7)[0]
+        got = s[sub, q * k ** 3 + (i * k + j) * k + l]
+        assert torch.allclose(got, ref[:, MARGIN + i, MARGIN + j, MARGIN + l], rtol=0, atol=1e-6)
+    _, reach = STG.lattice_exp(wl.reshape(n * p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3), 1.0, 7)
+    assert set(stats) == {"stage_disp_mm", "stage_w_max_mm", "stage_reach_mm", "stage_reach_over_frac",
+                          "stage_nonfinite"}
+    assert stats["stage_reach_mm"] == pytest.approx(float(reach.max()), rel=1e-6)
+    assert stats["stage_reach_over_frac"] == float((reach > MARGIN).double().mean())
+    assert stats["stage_w_max_mm"] == pytest.approx(float(torch.linalg.vector_norm(w, dim=-1).max()), rel=1e-6)
+    assert stats["stage_disp_mm"] == pytest.approx(float(torch.linalg.vector_norm(s, dim=-1).mean()), rel=1e-6)
+    assert 0.05 < stats["stage_w_max_mm"] <= 1.0 + 1e-4 and stats["stage_nonfinite"] == 0.0
+    with pytest.raises(ValueError):
+        model.stage.train_maps(feats, us, 2, x, x_enl, ps, (p, k2 + 1, k2 + 1, k2 + 1), 2)
+    with pytest.raises(ValueError):
+        model.stage.lattice_velocity(feats, us, 2, x_enl, 0)
+
+
+def test_zero_stage_gives_zero_displacement(device):
+    n = 3
+    model = _stage_model(out_std=0.0).to(device).train()
+    images = _group(n, device)
+    feats = model.encode(images)
+    us = [model.deformation.coarse(feats, device)]
+    x, ps, x_enl, es = _sampler().sample_stage(0, device=device)
+    s, stats = model.stage.train_maps(feats, us, 2, x, x_enl, ps, es, 1)
+    assert torch.equal(s, torch.zeros_like(s)) and stats["stage_disp_mm"] == 0.0
+    s.sum().backward()                                     # the graph reaches the stage decoder
+    assert model.stage.decoder.out.weight.grad is not None
+    with torch.no_grad():
+        coarse = FL.dense_maps(model.eval(), feats, device=device)
+        sf = model.stage.dense_fields(feats, coarse, device, subject_chunk=2, point_chunk=4000)
+    assert sf.rows == n * GRID.shape[0] * GRID.shape[1] * GRID.shape[2] and sf.nonfinite == 0
+    assert set(sf.timing) == {"aligned_field_s", "decode_s"}
+    for i in range(n):
+        si, ei = sf.pair(i)
+        assert si.shape == SHAPE + (3,) and si.dtype == torch.float32
+        assert torch.equal(si, torch.zeros_like(si)) and torch.equal(ei, torch.zeros_like(ei))
+
+
+@pytest.mark.parametrize("context", STG.STAGE_CONTEXTS)
+def test_dense_fields_chunking_and_out_device(device, context):
+    """Subject / point chunks and the host store give the same dense velocities (float rounding)."""
+    n = 4
+    model = _stage_model(context).to(device).eval()
+    images = _group(n, device)
+    with torch.no_grad():
+        feats = model.encode(images)
+        coarse = FL.dense_maps(model, feats, device=device)
+        ref = model.stage.dense_fields(feats, coarse, device)
+        other = model.stage.dense_fields(feats.to(device="cpu"), coarse.cpu(), device, subject_chunk=3,
+                                         point_chunk=3000, out_device="cpu")
+    assert other.w_tilde.device.type == "cpu" and other.w_sum.device.type == device.type
+    assert float(ref.w_tilde.abs().max()) > 1e-3
+    for i in range(n):
+        assert float((ref.velocity(i) - other.velocity(i)).abs().max()) <= 1e-6
