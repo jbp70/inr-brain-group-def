@@ -752,3 +752,88 @@ def test_v1_train_step_finite(device, factor2, residual2):
     for k, p in s2.named_parameters():
         assert p.grad is not None and bool(torch.isfinite(p.grad).all()), k
     assert all(p.grad is None for p in fs.model.parameters())
+
+
+# ------------------------------------------------------------------ implicit group stage (design 4.2, 5.2, 8.4)
+def _stage_v2(seed=0, vel_std=0.3, **kw):
+    """A tiny implicit-stage model (aligned context) with a random velocity head."""
+    compat.seed_all(seed)
+    cfg = ModelConfig(grid_shape=SHAPE, deformation="svf_coarse", svf_residual=False, svf_factor=2, svf_steps=7,
+                      implicit_stage=True, n_freqs=2, **MODEL)
+    model = build_model(cfg, **kw)
+    g = torch.Generator().manual_seed(seed + 1)
+    with torch.no_grad():
+        w = model.encoder.vel_head.conv.weight
+        w.copy_(torch.randn(w.shape, generator=g) * vel_std)
+    return model
+
+
+def test_frozen_pair_rejects_stage_models():
+    stage_cfg, x2 = _stage_v2().cfg, _cfg()
+    with pytest.raises(C.CascadeError, match=r"--cascade frozen \(stage 1\) does not support implicit-stage"):
+        C.check_frozen_pair(stage_cfg, x2)
+    with pytest.raises(C.CascadeError, match=r"--cascade frozen \(stage 2\) does not support implicit-stage"):
+        C.check_frozen_pair(x2, stage_cfg)
+    C.check_recursive(stage_cfg)                       # the recursive cascade supports the stage
+
+
+def _record_encodes(model, monkeypatch):
+    seen = []
+    real = model.encode
+
+    def encode(*args, **kw):
+        feats = real(*args, **kw)
+        seen.append(feats)
+        return feats
+
+    monkeypatch.setattr(model, "encode", encode)
+    return seen
+
+
+def test_stage_coarse_frozen_and_tracked(device, monkeypatch):
+    """stage_coarse: frozen -> no u carries a graph, the pass-1 grids do, passes >= 2 have no grids and no
+    extras are built; not frozen -> its us equal the per-pass u records of _train_recursive."""
+    images, _ = _group(device=device)
+    x = voxel_center_points(Grid(SHAPE), device=device)[:500]
+    tracked = _stage_v2().to(device).train()
+    rt = C.CascadeRuntime("recursive", tracked, passes=2, lambda_smooth_coarse=1.0)
+    _, _, _, _, records = rt._train_recursive(images, x, amp=False, keep_fields=True)
+    seen = _record_encodes(tracked, monkeypatch)
+    feats1, us, extra, stats = rt.stage_coarse(images, amp=False, frozen=False)
+    assert len(seen) == 2 and seen[0] is feats1 and len(feats1.grids) == 3 and seen[1].grids == []
+    assert all(u.requires_grad for u in us) and set(extra) == {"loss_smooth_coarse_pass1"}
+    assert set(stats) == {"pass1_disp_mm", "pass2_disp_mm", "prewarp_nonfinite"} and stats["pass1_disp_mm"] > 0.05
+    for u, rec in zip(us, records):
+        if device.type == "cpu":
+            assert torch.equal(u, rec.u)
+        else:
+            assert _max((u - rec.u).detach()) <= 1e-6
+    monkeypatch.undo()
+    frozen = _stage_v2().to(device)
+    frozen.freeze_coarse()
+    frozen.train()
+    rt = C.CascadeRuntime("recursive", frozen, passes=2, lambda_smooth_coarse=1.0)
+    seen = _record_encodes(frozen, monkeypatch)
+    feats1, us, extra, stats = rt.stage_coarse(images, amp=False, frozen=True)
+    assert not any(u.requires_grad for u in us) and extra == {}
+    assert all(g.requires_grad for g in feats1.grids) and not feats1.velocity.requires_grad
+    assert seen[1].grids == [] and seen[1].factors == ()
+    with pytest.raises(C.CascadeError, match="recursive"):
+        C.CascadeRuntime("frozen", frozen, frozen=C.FrozenStage(_svf())).stage_coarse(images, False, True)
+
+
+def test_dense_fields_keep_feats1(device, monkeypatch):
+    """keep_feats1: the same fwd / inv bitwise, parts[0] == pass1_fwd, feats1 with the feature grids, pass 2
+    encoded without heads."""
+    images, _ = _group(device=device)
+    model = _stage_v2().to(device)
+    rt = C.CascadeRuntime("recursive", model, passes=2)
+    ref = rt.dense_fields(images, inverses=True)
+    assert ref.feats1 is None and ref.parts is None
+    seen = _record_encodes(model, monkeypatch)
+    got = rt.dense_fields(images, inverses=True, keep_feats1=True)
+    assert torch.equal(got.fwd, ref.fwd) and torch.equal(got.inv, ref.inv)
+    assert torch.equal(got.pass1_fwd, ref.pass1_fwd) and torch.equal(got.pass1_inv, ref.pass1_inv)
+    assert len(got.parts) == 2 and got.parts[0] is got.pass1_fwd
+    assert torch.equal(got.fwd[0], RC.compose_mm(got.parts[1][0], got.parts[0][0], Grid(SHAPE)))
+    assert got.feats1 is seen[0] and len(got.feats1.grids) == 3 and seen[1].grids == []

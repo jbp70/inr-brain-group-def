@@ -25,12 +25,17 @@ which samples only the per-pass fields d_j (trilinear interpolants of the coarse
 voxel-centre values equal `chain_points` up to float rounding, design 3.3); for K = 2 it is
 compose_mm(d2, d1), the `--two-pass` rule. Inverses fold as inv_{1..k} = compose_mm(inv_{1..k-1},
 e_k), e_k = the pass-k inverse of the deformation model (mask: the pass-k input image > 0).
+
+Implicit group stage (implicit-group-stage design 4.2, 5.2, 8.4): a recursive cascade of a stage
+model trains through `CascadeRuntime.stage_coarse` (pass 1 keeps its feature heads, passes >= 2
+are encoded without them) and validates through ``dense_fields(..., keep_feats1=True)``; frozen
+cascades reject stage models in either stage (`check_frozen_pair`).
 """
 import hashlib
 import math
 import time
 from dataclasses import asdict, dataclass, fields
-from typing import Optional
+from typing import Any, Optional
 
 import torch
 import torch.nn.functional as F
@@ -39,6 +44,7 @@ from . import compat
 from . import fields as FL
 from . import losses as LS
 from . import recenter as RC
+from . import stage as STG
 from .coords import Grid, sample_features, sample_features_points, voxel_center_points
 from .deformation import DeformationParts
 from .model import ModelConfig, build_model
@@ -140,7 +146,12 @@ def _stage_grid(cfg):
 def check_frozen_pair(stage1_cfg, stage2_cfg):
     """Allowed V1 stage combination (design 4.2): both svf_coarse with svf_steps >= 1 and the
     same grid_shape / spacing; residual 0 or 1 in either stage; any valid stage-2 factor (1 or 2
-    are the useful ones). Raises CascadeError."""
+    are the useful ones). Implicit-stage models are rejected in either stage first (design 8.4).
+    Raises CascadeError."""
+    for name, cfg in (("stage 1", stage1_cfg), ("stage 2", stage2_cfg)):
+        msg = STG.unsupported_message(cfg, "--cascade frozen ({})".format(name))
+        if msg is not None:
+            raise CascadeError(msg)
     for name, cfg in (("stage 1", stage1_cfg), ("stage 2", stage2_cfg)):
         if cfg.deformation != "svf_coarse":
             raise CascadeError("cascade {} must be svf_coarse (exact inverse exp(-v)), got {}".format(
@@ -349,11 +360,15 @@ def _nonfinite(t):
 class CascadeFields:
     """`CascadeRuntime.dense_fields` output on the device: ``fwd`` / ``inv`` the composed dense
     displacements [N, X, Y, Z, 3] float32 mm (``inv`` None without inverses), ``pass1_fwd`` /
-    ``pass1_inv`` those of pass 1 / stage 1 alone."""
+    ``pass1_inv`` those of pass 1 / stage 1 alone. With ``keep_feats1`` (implicit stage):
+    ``feats1`` the pass-1 `GroupFeatures` (feature heads included) and ``parts`` the per-pass dense
+    fields [d_1, ..., d_K], each [N, X, Y, Z, 3]; None otherwise."""
     fwd: torch.Tensor
     inv: Optional[torch.Tensor]
     pass1_fwd: torch.Tensor
     pass1_inv: Optional[torch.Tensor]
+    feats1: Optional[Any] = None
+    parts: Optional[list] = None
 
 
 class CascadeRuntime:
@@ -466,9 +481,52 @@ class CascadeRuntime:
             return phi, parts, extra, stats, records
         return phi, parts, extra, stats
 
+    def stage_coarse(self, images, amp, frozen):
+        """Coarse part of a training step of a recursive cascade with the implicit stage
+        (implicit-group-stage design 4.2): returns (feats1, us, extra_losses, stats) with ``feats1``
+        the pass-1 `GroupFeatures` of the ORIGINAL images (feature heads included; with a frozen
+        model the trunk runs without grad, the heads with grad), ``us`` the coarse displacements
+        [N, 3, X', Y', Z'] of passes 1..K and the extras / stats of `_train_recursive`
+        (``loss_smooth_coarse_pass<k>``, ``pass<k>_disp_mm``, ``prewarp_nonfinite``). Passes >= 2 are
+        encoded without feature heads. A pass is tracked (grad) when grad is enabled, ``frozen`` is
+        False and ``recursive_grad`` is "full" or it is the last pass; with ``frozen`` every u, the
+        pre-warps and the extras carry no graph (no extras are built)."""
+        if self.mode != "recursive":
+            raise CascadeError("stage_coarse needs --cascade recursive (frozen cascades do not support the stage)")
+        model = self.model
+        dfm = model.deformation
+        grid = model.grid
+        f = dfm._int_factor()
+        k_last = self.passes
+        grad = torch.is_grad_enabled()
+        inp = images
+        feats1 = None
+        us, extra, stats = [], {}, {}
+        nonfinite = 0
+        for k in range(1, k_last + 1):
+            track = grad and not frozen and (self.recursive_grad == "full" or k == k_last)
+            if k == 1:
+                feats = model.encode(inp, amp=amp)
+                feats1 = feats
+            with torch.set_grad_enabled(track):
+                if k > 1:
+                    feats = model.encode(inp, amp=amp, heads=False)
+                u = dfm.coarse(feats, images.device)
+                us.append(u)
+                if k < k_last:
+                    if track and self.lambda_smooth_coarse > 0:
+                        extra["loss_smooth_coarse_pass%d" % k] = compat.checkpoint(LS.smoothness_grid, u,
+                                                                                   dfm._int_spacing())
+                    inp = prewarp_points(images, us, f, grid, self.fullres_chunk, checkpoint=track)
+                    nonfinite += _nonfinite(inp)
+            del feats
+            stats["pass%d_disp_mm" % k] = _mean_norm(u, 1)
+        stats["prewarp_nonfinite"] = nonfinite
+        return feats1, us, extra, stats
+
     # -------------------------------------------------------------- dense (validation, tools)
     def dense_fields(self, images, encoder_chunk=None, point_chunk=131072, subject_chunk=None, inverses=False,
-                     device=None):
+                     device=None, keep_feats1=False):
         """Composed dense fields of a group images [N, 1, X, Y, Z] (no grad, eval mode, no
         flips) as a `CascadeFields` on ``device`` (default: the images' device). Pass k is
         encoded on the moved images of passes 1..k-1 (warp_linear of the ORIGINAL images through
@@ -476,7 +534,13 @@ class CascadeRuntime:
         trained passes ``encoder_chunk`` (None: the whole group), ``point_chunk`` and
         ``subject_chunk``. Composition: module docstring. With ``inverses`` the per-pass inverses
         e_k = deformation.invert(..., 50 iterations, tol 1e-4, mask = pass-k input image > 0) are
-        folded as inv_{1..k} = compose_mm(inv_{1..k-1}, e_k)."""
+        folded as inv_{1..k} = compose_mm(inv_{1..k-1}, e_k).
+
+        ``keep_feats1`` (implicit stage, recursive only): keep the pass-1 `GroupFeatures` (with the
+        feature heads), encode passes >= 2 without heads, and return ``feats1`` and ``parts`` (the
+        per-pass dense fields d_1 .. d_K); the composed fields are the same."""
+        if keep_feats1 and self.mode != "recursive":
+            raise CascadeError("keep_feats1 needs --cascade recursive (frozen cascades do not support the stage)")
         device = torch.device(device) if device is not None else images.device
         images = images.to(device)
         grid = self.model.grid
@@ -489,10 +553,17 @@ class CascadeRuntime:
             with torch.no_grad():
                 inp = images
                 ds = []
-                fwd = inv = pass1_fwd = pass1_inv = None
+                fwd = inv = pass1_fwd = pass1_inv = feats1 = None
                 for k, stage in enumerate(stages, 1):
                     if self.mode == "frozen" and k == 1:
                         feats, (d, reg) = self.frozen._encode_dense(inp, with_parts=True)
+                    elif keep_feats1:
+                        feats = stage.encode(inp, chunk=encoder_chunk, store_device=device if encoder_chunk else None,
+                                             heads=k == 1)
+                        if k == 1:
+                            feats1 = feats
+                        d, reg = FL.dense_maps(stage, feats, grid, point_chunk=point_chunk,
+                                               subject_chunk=subject_chunk, device=device, with_parts=True)
                     else:
                         feats = stage.encode(inp, chunk=encoder_chunk, store_device=device if encoder_chunk else None)
                         d, reg = FL.dense_maps(stage, feats, grid, point_chunk=point_chunk,
@@ -524,6 +595,8 @@ class CascadeRuntime:
         finally:
             for m, was in modes:
                 m.train(was)
+        if keep_feats1:
+            return CascadeFields(fwd, inv, pass1_fwd, pass1_inv, feats1=feats1, parts=ds)
         return CascadeFields(fwd, inv, pass1_fwd, pass1_inv)
 
 

@@ -31,6 +31,7 @@ terms built with fg_mask = union of images > 0 and fg_fraction 1.
 
 The composition tests use the cascade suite's `_FieldNet` (prescribed smooth ~3 mm velocity
 fields, so points leave the grid and border clamping is exercised)."""
+import dataclasses
 import math
 import types
 
@@ -495,6 +496,15 @@ def test_t7_check_supported():
     for cfg, mode, loss_cfg, n, match in cases:
         with pytest.raises(ValueError, match=match):
             PF.check_supported(cfg, mode, loss_cfg=loss_cfg, group_size=n)
+
+
+def test_check_supported_rejects_implicit_stage():
+    """implicit-group-stage design 8.4: the term sees only the coarse maps, so stage models are rejected first."""
+    stage = dataclasses.replace(_cfg(), implicit_stage=True)
+    stage.validate()
+    for mode in ("none", "recursive"):
+        with pytest.raises(ValueError, match="--lambda-pair-fold does not support implicit-stage models"):
+            PF.check_supported(stage, mode)
 
 
 # ================================================================== part 2: training with the term

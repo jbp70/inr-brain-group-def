@@ -36,6 +36,19 @@ residual (--svf-residual 0, --svf-steps >= 1, --svf-factor >= 2), single pass or
 recursive; other models exit 2 at startup. Train records add loss_pair_fold, pair_fold_frac,
 pair_neardet_frac, pair_inv_fold_frac, pair_logdet_std and pair_det_points. Weight 0 (default)
 builds nothing and leaves training unchanged.
+
+Implicit group stage (implicit-group-stage design 4, 6, 8.1; `inrgroup.stage`): --implicit-stage 1 on
+a svf_coarse model without residual (single pass or --cascade recursive) refines the coarse maps
+phi_i with a group-conditioned velocity w_i, T_i = phi_i o exp(w_i) (--stage-context aligned |
+same_voxel | none, --stage-steps squarings). Training decodes w on enlarged voxel-aligned lattices
+(--patch-align voxel, --stage-margin E per side, --stage-chunk subjects per checkpointed decode
+chunk), integrates exp(w) there and computes the losses at the inner points; the lattice smoothness
+and fold penalty (--lambda-smooth / --lambda-fold) act on s = exp(w) - id. --stage-train stage
+(default) freezes the coarse model (only encoder.heads.* and stage.* train; a fresh run needs
+--init-from, which may leave only those tensors fresh), all trains jointly. Stage checkpoints and
+config.json add ``stage`` (StageTrainConfig); resume needs the same --stage-train (else exit 2;
+margin / chunk may change). Validation adds <key>_coarse, stage_disp_mm and stage_lattice_err_mm.
+Not supported with the stage: --cascade frozen and --lambda-pair-fold (exit 2).
 """
 import argparse
 import json
@@ -54,8 +67,9 @@ import torch.nn.functional as F
 from . import cascade as CC
 from . import compat
 from . import pairfold
+from . import stage as STG
 from .coords import Grid, coarse_shape, sample_volume
-from .deformation import DEFORMATION_MODELS
+from .deformation import DEFORMATION_MODELS, DeformationParts
 from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatchSampler, GroupDataset,
                      case_files, default_workers, load_fg_mask, make_loader, read_manifest)
 from .losses import LossConfig, compute_losses
@@ -99,8 +113,28 @@ class Trainer:
 
     def __init__(self, model, loss_cfg, sampler, device, lr=1e-4, weight_decay=0.0, warmup=500, steps=20000,
                  clip=10.0, amp=False, seed=0, flip_prob=0.5, n_classes=19, betas=(0.9, 0.999), coarse_mask=None,
-                 cascade=None, pair_fold=None):
+                 cascade=None, pair_fold=None, stage_cfg=None):
         self.model = model
+        # stage.StageTrainConfig for implicit-stage models (implicit-group-stage design 4.2, 4.3), else None
+        has_stage = getattr(model, "stage", None) is not None
+        if has_stage:
+            if not isinstance(stage_cfg, STG.StageTrainConfig):
+                raise ValueError("an implicit-stage model needs stage_cfg (a stage.StageTrainConfig)")
+            stage_cfg.validate()
+            if bool(model.coarse_frozen) != (stage_cfg.train == "stage"):
+                raise ValueError("stage train mode %r needs model.coarse_frozen %s (call model.freeze_coarse() for "
+                                 "mode 'stage' before building the Trainer)" % (stage_cfg.train,
+                                                                                stage_cfg.train == "stage"))
+            if cascade is not None and cascade.mode != "recursive":
+                raise ValueError(STG.unsupported_message(model.cfg, "--cascade %s" % cascade.mode))
+            if (cascade is not None and stage_cfg.train == "all" and cascade.recursive_grad != "full"):
+                raise ValueError("--stage-train all with --cascade recursive needs --recursive-grad full (pass 1 "
+                                 "carries the feature heads)")
+            if pair_fold is not None or loss_cfg.lambda_pair_fold > 0:
+                raise ValueError(STG.unsupported_message(model.cfg, "--lambda-pair-fold"))
+        elif stage_cfg is not None:
+            raise ValueError("stage_cfg is only for models with an implicit stage")
+        self.stage_cfg = stage_cfg
         # cascade.CascadeRuntime or None. Its frozen stage is a separate model, so the optimizer
         # below (over model.parameters()) never sees it.
         self.cascade = cascade
@@ -122,8 +156,10 @@ class Trainer:
         self.seed = int(seed)
         self.flip_prob = float(flip_prob)
         self.n_classes = int(n_classes)
-        self.optimizer = torch.optim.AdamW(model.parameters(), lr=float(lr), betas=tuple(betas),
-                                           weight_decay=float(weight_decay))
+        # Trainable parameters only: every parameter of an existing model (same list, same order); a
+        # frozen coarse model (mode "stage") leaves only the feature heads and the stage decoder.
+        self.optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=float(lr),
+                                           betas=tuple(betas), weight_decay=float(weight_decay))
         self.scheduler = torch.optim.lr_scheduler.LambdaLR(
             self.optimizer, lambda s: lr_factor(s, int(warmup), int(steps)))
         self.scaler = compat.grad_scaler(self.amp)
@@ -143,7 +179,13 @@ class Trainer:
             images = torch.flip(images, [2 + a for a in dims])
             labels = torch.flip(labels, [1 + a for a in dims])
         self.optimizer.zero_grad(set_to_none=True)
-        if self.cascade is not None:         # cascade: the composed map of all stages at the points
+        staged = getattr(model, "stage", None) is not None
+        if staged:                           # implicit stage: T_i = phi_i o exp(w_i) at the inner points
+            x, patch_shape, phi, parts, extra, cstats = self._stage_maps(images, step, flips)
+            coarse_mask = None
+            if self.coarse_mask is not None:  # the flipped group sees the mirrored template
+                coarse_mask = torch.flip(self.coarse_mask, [2 + a for a in dims]) if dims else self.coarse_mask
+        elif self.cascade is not None:       # cascade: the composed map of all stages at the points
             x, patch_shape = self.sampler.sample(step, flips, device=self.device)
             if self.pair_fold is None:
                 phi, parts, extra, cstats = self.cascade.train_forward(images, x, self.amp)
@@ -201,9 +243,38 @@ class Trainer:
         out = {k: float(v.detach()) for k, v in losses.items()}
         out.update(grad_norm=grad_norm, lr=lr, nonfinite=0 if finite else 1, k_points=int(x.shape[0]),
                    flips="".join("xyz"[a] for a in dims))
-        if self.cascade is not None:
+        if self.cascade is not None or staged:
             out.update(cstats)
         return out
+
+    def _stage_maps(self, images, step, flips):
+        """Composed maps of an implicit-stage step (implicit-group-stage design 4.2): returns (x
+        [P k^3, 3], patch_shape, phi [N, P k^3, 3], parts, extra_losses, stats). Coarse part: single
+        pass ``model.encode`` + ``deformation.coarse`` (under no_grad in mode "stage"), recursive
+        `CascadeRuntime.stage_coarse`; stage displacement s = exp(w) - id at the inner points
+        (`ImplicitStage.train_maps` on the enlarged lattices of `PatchSampler.sample_stage`);
+        phi = `stage.chain_points_from(us, factor, x + s)` (T_i(x) = phi_i(x + s_i(x))) and parts =
+        DeformationParts(phi, s, u_K, spacing), so the lattice regularisers act on s. ``stats``: the
+        stage stats of `train_maps` plus, for a cascade, its pass stats."""
+        model, dfm = self.model, self.model.deformation
+        frozen = self.stage_cfg.train == "stage"
+        if self.cascade is None:
+            feats1 = model.encode(images, amp=self.amp)
+            with torch.set_grad_enabled(torch.is_grad_enabled() and not frozen):
+                us = [dfm.coarse(feats1, self.device)]
+            extra, stats = {}, {}
+        else:
+            feats1, us, extra, stats = self.cascade.stage_coarse(images, self.amp, frozen)
+        x, patch_shape, x_enl, enl_shape = self.sampler.sample_stage(step, flips, device=self.device)
+        factor = dfm._int_factor()
+        s_stage, sstats = model.stage.train_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape,
+                                                 self.stage_cfg.chunk)
+        del feats1
+        phi = STG.chain_points_from(us, factor, x.to(s_stage.dtype)[None] + s_stage, model.grid)
+        parts = DeformationParts(phi, s_stage, us[-1], dfm._int_spacing())
+        stats = dict(stats)
+        stats.update(sstats)
+        return x, patch_shape, phi, parts, extra, stats
 
     def state_dict(self):
         return {"model": self.model.state_dict(), "optimizer": self.optimizer.state_dict(),
@@ -294,6 +365,22 @@ def build_parser():
     a("--init-allow-fresh-trunk", action="store_true",
       help="--init-from: accept a partial init that leaves encoder trunk tensors (stem / enc / down) fresh, e.g. "
            "a checkpoint of other --enc-widths (default: exit 2)")
+    # Implicit group stage (implicit-group-stage design 8.1); the --stage-* flags need --implicit-stage 1
+    a("--implicit-stage", type=int, choices=(0, 1), default=int(mc.implicit_stage),
+      help="1 = correspondence-aware implicit group stage T_i = phi_i o exp(w_i) on a svf_coarse model without "
+           "residual (needs --patch-align voxel)")
+    a("--stage-context", default=None, choices=STG.STAGE_CONTEXTS,
+      help="--implicit-stage 1: group context of the stage decoder (default %s)" % mc.stage_context)
+    a("--stage-steps", type=int, default=None,
+      help="--implicit-stage 1: scaling-and-squaring steps of exp(w), 1-12 (default %d)" % mc.stage_steps)
+    a("--stage-margin", type=int, default=None,
+      help="--implicit-stage 1: lattice enlargement E per side, 1-%d (default %d)" % (STG.MAX_MARGIN,
+                                                                                     STG.DEFAULT_MARGIN))
+    a("--stage-train", default=None, choices=STG.STAGE_TRAIN_MODES,
+      help="--implicit-stage 1: stage = coarse model frozen, only the feature heads and the stage decoder train "
+           "(default; needs --init-from on a fresh run), all = joint")
+    a("--stage-chunk", type=int, default=None,
+      help="--implicit-stage 1: subjects per checkpointed stage decode chunk (default 1; a memory knob)")
     # Validation options
     a("--val-subject-pairs", action="store_true", help="add the subject-space pair keys (spair_*, inv_residual_mm)")
     a("--val-at-start", action="store_true", help="fresh run: validate once at step 0 (best.pt not updated)")
@@ -310,7 +397,10 @@ def model_config_from_args(args):
                       group_blocks=args.group_blocks, norm=args.norm, feature_scales=tuple(args.feature_scales),
                       feature_dim=args.feature_dim, decoder=args.mlp, hidden=args.hidden, layers=args.layers,
                       n_freqs=args.n_freqs, omega0=args.omega0, deformation=args.deformation,
-                      svf_factor=args.svf_factor, svf_steps=args.svf_steps, svf_residual=bool(args.svf_residual))
+                      svf_factor=args.svf_factor, svf_steps=args.svf_steps, svf_residual=bool(args.svf_residual),
+                      implicit_stage=bool(args.implicit_stage),
+                      stage_context=args.stage_context if args.stage_context is not None else ModelConfig.stage_context,
+                      stage_steps=args.stage_steps if args.stage_steps is not None else ModelConfig.stage_steps)
     cfg.validate()
     return cfg
 
@@ -339,6 +429,49 @@ def check_cascade_args(args, cfg):
                              "inverse), got %d" % cfg.svf_steps)
     elif mode == "recursive":
         CC.check_recursive(cfg)
+
+
+STAGE_ONLY_FLAGS = ("stage_context", "stage_steps", "stage_margin", "stage_train", "stage_chunk")
+
+
+def check_stage_args(args, cfg):
+    """Command-level implicit-stage checks (implicit-group-stage design 8.1); raises ValueError.
+    Returns the run's `stage.StageTrainConfig`, or None without --implicit-stage 1. The ModelConfig
+    rules (svf_coarse, no residual, steps, factor, isotropic spacing) are checked by
+    `model_config_from_args`, the pair-fold term by `pairfold.check_supported`."""
+    given = ["--" + f.replace("_", "-") for f in STAGE_ONLY_FLAGS if getattr(args, f, None) is not None]
+    if not args.implicit_stage:
+        if given:
+            raise ValueError("%s %s only for --implicit-stage 1" % (" / ".join(given),
+                                                                    "is" if len(given) == 1 else "are"))
+        return None
+    margin = STG.DEFAULT_MARGIN if args.stage_margin is None else int(args.stage_margin)
+    chunk = 1 if args.stage_chunk is None else int(args.stage_chunk)
+    train = "stage" if args.stage_train is None else args.stage_train
+    if not 1 <= margin <= STG.MAX_MARGIN:
+        raise ValueError("--stage-margin must be in [1, %d], got %d" % (STG.MAX_MARGIN, margin))
+    if chunk < 1:
+        raise ValueError("--stage-chunk must be >= 1, got %d" % chunk)
+    if args.cascade == "frozen":
+        raise ValueError(STG.unsupported_message(cfg, "--cascade frozen") + " (use --cascade none or recursive)")
+    if getattr(args, "patch_align", "off") != "voxel":
+        raise ValueError("--implicit-stage 1 needs --patch-align voxel (the stage lattices are sub-blocks of the "
+                         "template grid)")
+    grid = Grid(cfg.grid_shape, cfg.spacing)
+    h = float(grid.spacing[0])
+    if float(args.patch_spacing) != h:
+        raise ValueError("--implicit-stage 1 needs --patch-spacing equal to the grid spacing %g, got %g"
+                         % (h, args.patch_spacing))
+    k = int(args.patch_size)
+    if any(half < (k - 1) / 2.0 * h + margin * h for half in grid.half_extent_mm()):
+        raise ValueError("patch of %d plus 2 x margin %d does not fit the grid %s (--patch-size / --stage-margin)"
+                         % (k, margin, tuple(grid.shape)))
+    if train == "all" and args.cascade == "recursive" and (args.recursive_grad or "full") == "detach":
+        raise ValueError("--stage-train all needs --recursive-grad full (with detach pass 1, which carries the "
+                         "feature heads, has no graph)")
+    st = STG.StageTrainConfig(train=train, margin=margin, chunk=chunk)
+    st.validate()
+    return st
 
 
 def cascade_settings_from_args(args):
@@ -462,6 +595,7 @@ def run(argv=None):
             raise ValueError("--lambda-smooth-coarse > 0 needs a deformation with a coarse field (svf_coarse), "
                              "got --deformation %s" % cfg.deformation)
         check_cascade_args(args, cfg)
+        stage_cfg = check_stage_args(args, cfg)
         if loss_cfg.lambda_pair_fold > 0:   # pair-fold design 8.1: model rules only with the term on
             pairfold.check_supported(cfg, args.cascade, loss_cfg=loss_cfg, group_size=args.group_size)
     except ValueError as e:
@@ -473,10 +607,23 @@ def run(argv=None):
                  "residual %s%s", coarse_shape(cfg.grid_shape, cfg.svf_factor), cfg.svf_factor,
                  tuple(cfg.svf_factor * s for s in Grid(cfg.grid_shape, cfg.spacing).spacing), cfg.svf_steps,
                  "on" if cfg.svf_residual else "off",
-                 "" if cfg.svf_residual else " (feature_scales %s unused)" % (tuple(cfg.feature_scales),))
-        if not cfg.svf_residual and (loss_cfg.lambda_smooth > 0 or loss_cfg.lambda_fold > 0):
+                 "" if cfg.svf_residual or stage_cfg is not None
+                 else " (feature_scales %s unused)" % (tuple(cfg.feature_scales),))
+        if (not cfg.svf_residual and stage_cfg is None
+                and (loss_cfg.lambda_smooth > 0 or loss_cfg.lambda_fold > 0)):
             log.warning("--lambda-smooth %g / --lambda-fold %g are ignored without a residual (--svf-residual 0); "
                         "use --lambda-smooth-coarse", loss_cfg.lambda_smooth, loss_cfg.lambda_fold)
+    if stage_cfg is not None:           # implicit-group-stage design 8.1
+        if stage_cfg.train == "stage" and loss_cfg.lambda_smooth_coarse > 0:
+            log.warning("--lambda-smooth-coarse %g has no effect with --stage-train stage (the coarse model is "
+                        "frozen; the term is a logged constant)", loss_cfg.lambda_smooth_coarse)
+        if stage_cfg.train == "all" and args.init_from is None and not os.path.isfile(
+                os.path.join(os.path.abspath(args.run_dir), "ckpt", "last.pt")):
+            log.warning("--stage-train all without --init-from: the coarse model and the stage train from scratch")
+        if loss_cfg.lambda_smooth == 0 and loss_cfg.lambda_fold == 0:
+            log.warning("--lambda-smooth 0 and --lambda-fold 0: the stage displacement is not regularised")
+        if stage_cfg.train == "stage" and args.cascade == "recursive":
+            log.info("--recursive-grad has no effect with --stage-train stage (the coarse passes carry no graph)")
     if loss_cfg.fold_form == "barrier" and loss_cfg.fold_tau == LossConfig().fold_tau:
         log.warning("--fold-form barrier with the hinge default --fold-tau %g: the barrier's margin zone is "
                     "(%g, %g); the design's barrier uses --fold-tau 0.3", loss_cfg.fold_tau, loss_cfg.fold_delta,
@@ -493,6 +640,9 @@ def run(argv=None):
     fresh = not os.path.isfile(last_path)
     frozen, parcel_table, parcel_files, init_src, init_info = None, None, None, None, None
     try:
+        if stage_cfg is not None and stage_cfg.train == "stage" and fresh and args.init_from is None:
+            raise ValueError("--stage-train stage needs --init-from on a fresh run (the coarse model is frozen; "
+                             "initialise it from a trained svf_coarse checkpoint)")
         if args.cascade == "frozen" and fresh:
             if args.stage1_checkpoint is None:
                 raise ValueError("--cascade frozen needs --stage1-checkpoint on a fresh run")
@@ -519,7 +669,15 @@ def run(argv=None):
             except ValueError as e:
                 raise ValueError("--init-from %s: %s" % (args.init_from, e))
             trunk = [k for k in fresh_names if k.startswith(INIT_TRUNK_PREFIXES)]
-            if mode == "partial" and trunk and not args.init_allow_fresh_trunk:
+            if stage_cfg is not None and stage_cfg.train == "stage":
+                # Mode "stage" freezes everything outside the heads / stage: no frozen tensor may stay fresh.
+                others = [k for k in fresh_names if not k.startswith(STG.TRAINABLE_PREFIXES)]
+                if others:
+                    allowed = " / ".join(p + "*" for p in STG.TRAINABLE_PREFIXES)
+                    raise ValueError("--init-from %s: --stage-train stage freezes the coarse model, but %d tensors "
+                                     "outside %s would keep their fresh initialisation (e.g. %s)"
+                                     % (args.init_from, len(others), allowed, ", ".join(others[:5])))
+            elif mode == "partial" and trunk and not args.init_allow_fresh_trunk:
                 raise ValueError("--init-from %s: partial init would leave %d encoder trunk tensors fresh (e.g. %s; "
                                  "a checkpoint of other --enc-widths?); pass --init-allow-fresh-trunk to accept"
                                  % (args.init_from, len(trunk), ", ".join(trunk[:3])))
@@ -568,6 +726,20 @@ def run(argv=None):
                       "use a new --run-dir or the checkpoint's settings" % (
                           last_path, _settings(old_cascade), _settings(cmd_cascade)), file=sys.stderr)
                 return EXIT_CONFIG_MISMATCH
+        if stage_cfg is not None and ck.get("stage") is not None:      # implicit-group-stage design 6.4
+            try:
+                old_stage = STG.StageTrainConfig.from_dict(ck["stage"])
+            except (TypeError, ValueError) as e:
+                print("error: %s: invalid stage record: %s" % (last_path, e), file=sys.stderr)
+                return EXIT_CONFIG_MISMATCH
+            if old_stage.train != stage_cfg.train:
+                print("error: stage training mode of %s differs from this command:\n  checkpoint: --stage-train %s\n"
+                      "  command:    --stage-train %s\nuse a new --run-dir or the checkpoint's setting" % (
+                          last_path, old_stage.train, stage_cfg.train), file=sys.stderr)
+                return EXIT_CONFIG_MISMATCH
+            if (old_stage.margin, old_stage.chunk) != (stage_cfg.margin, stage_cfg.chunk):
+                log.info("stage margin / chunk differ from the checkpoint's (%d / %d): using this command's %d / %d",
+                         old_stage.margin, old_stage.chunk, stage_cfg.margin, stage_cfg.chunk)
         if args.init_from is not None:
             log.info("--init-from %s ignored on resume (the weights come from %s)", args.init_from, last_path)
 
@@ -599,6 +771,15 @@ def run(argv=None):
             if trunk:
                 log.warning("--init-from: encoder trunk tensors keep their fresh initialisation: %s", ", ".join(trunk))
         init_info = {k: init_info[k] for k in ("path", "mode", "copied", "fresh")}
+    if stage_cfg is not None:           # implicit-group-stage design 4.3, 8.1 (fresh runs and resumes alike)
+        if stage_cfg.train == "stage":
+            model.freeze_coarse()
+        n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        k, k2 = args.patch_size, args.patch_size + 2 * stage_cfg.margin
+        log.info("implicit stage: context %s, steps %d, cond_dim %d, margin %d (lattice %d -> %d, %d decoder rows per "
+                 "step), chunk %d, train %s; %d trainable / %d frozen parameters", cfg.stage_context, cfg.stage_steps,
+                 cfg.stage_cond_dim, stage_cfg.margin, k, k2, args.group_size * args.patches * k2 ** 3,
+                 stage_cfg.chunk, stage_cfg.train, n_train, model.n_parameters() - n_train)
 
     runtime, cascade_cfg, ck_extra = None, None, {}
     if args.cascade != "none":
@@ -648,8 +829,11 @@ def run(argv=None):
             log.info("cascade recursive: %d passes, gradients %s", cascade_cfg.passes, cascade_cfg.recursive_grad)
         log.info("cascade diffeomorphic_by_construction %s%s", diffeo,
                  "" if diffeo else " (a stage has the INR residual: its inverse is a fixed-point inversion)")
+    stage_kw = {} if stage_cfg is None else {"margin": stage_cfg.margin}
+    if stage_cfg is not None:
+        ck_extra["stage"] = stage_cfg.to_dict()
     sampler = PatchSampler(model.grid, args.patches, args.patch_size, args.patch_spacing, fg_mask,
-                           args.fg_fraction, args.seed, align=getattr(args, "patch_align", "off"))
+                           args.fg_fraction, args.seed, align=getattr(args, "patch_align", "off"), **stage_kw)
     pair_fold = None
     if loss_cfg.lambda_pair_fold > 0:
         pair_fold = pairfold.PairFoldTerm(model.grid, loss_cfg, seed=args.seed, fg_mask=fg_mask,
@@ -672,7 +856,7 @@ def run(argv=None):
     trainer = Trainer(model, loss_cfg, sampler, device, lr=args.lr, weight_decay=args.weight_decay,
                       warmup=args.warmup, steps=args.steps, clip=args.clip, amp=args.amp, seed=args.seed,
                       flip_prob=args.flip_prob, n_classes=args.n_classes, coarse_mask=coarse_mask, cascade=runtime,
-                      pair_fold=pair_fold)
+                      pair_fold=pair_fold, stage_cfg=stage_cfg)
     step, best = 0, -float("inf")
     resumed = ck is not None
     if ck is not None:
@@ -690,6 +874,8 @@ def run(argv=None):
               "resumed_at_step": step, "k_points": args.patches * args.patch_size ** 3}
     if runtime is not None:
         config.update(cascade=cascade_cfg.to_dict(), diffeomorphic_by_construction=diffeo)
+    if stage_cfg is not None:
+        config["stage"] = stage_cfg.to_dict()
     if init_info is not None:
         config["init_from"] = init_info
     elif resumed:       # keep the record of the first start
@@ -720,6 +906,8 @@ def run(argv=None):
         with open(metrics_path, "a") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
 
+    val_kw = {} if stage_cfg is None else {"stage_lattice": (args.patch_size, stage_cfg.margin)}
+
     def run_validation(update_best=True):
         nonlocal best
         if not val_groups:
@@ -727,7 +915,7 @@ def run(argv=None):
         t0 = time.time()
         res = validate(model, val_groups, model.grid, device, ncc_window=loss_cfg.ncc_window,
                        n_classes=args.n_classes, point_chunk=args.val_point_chunk, cascade=runtime,
-                       subject_pairs=args.val_subject_pairs, parcels=parcel_table)
+                       subject_pairs=args.val_subject_pairs, parcels=parcel_table, **val_kw)
         rec = dict(res, type="val", step=step, val_s=time.time() - t0)
         write(rec)
         log.info("val step %d: %s", step, " ".join("%s=%.4f" % (k[4:], v) for k, v in sorted(res.items())))

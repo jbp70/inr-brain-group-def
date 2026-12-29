@@ -396,3 +396,92 @@ def test_cascade_validation_keys(device, rng, mode, monkeypatch):
           "inv residual %.4f mm" % (mode, device.type, out["val/pair_dice"], out["val/pair_dice_pass1"],
                                     out["val/pair_dice_identity"], out["val/spair_dice"], out["val/spair_dice_pass1"],
                                     out["val/inv_residual_mm"]))
+
+
+# ------------------------------------------------------------------ implicit group stage (FEAT-002, design 5.2)
+def _stage_model_val(device, frozen):
+    """A stage model on SHAPE with a random velocity head and stage output (max dense |w| ~1 mm)."""
+    from tests.test_stage import _scale_out, _stage_model
+    model = _stage_model("aligned", vel_std=0.3, shape=SHAPE).to(device).eval()
+    with torch.no_grad():
+        images = torch.rand((3, 1) + SHAPE, generator=torch.Generator().manual_seed(2)).to(device)
+        _scale_out(model, model.encode(images), device, 1.0)
+    if frozen:
+        model.freeze_coarse()
+    return model
+
+
+@pytest.mark.parametrize("passes", [1, 2], ids=["single", "v2"])
+@pytest.mark.parametrize("frozen", [True, False], ids=["stage", "all"])
+def test_stage_validation_keys(device, rng, passes, frozen, monkeypatch):
+    """Every key of metric_names(True, True) plus _coarse (and _pass1 for V2) and the two stage keys, all
+    finite; the coarse metrics are computed once over two calls with a frozen coarse model, twice otherwise;
+    stage_lattice with a plain model raises."""
+    model = _stage_model_val(device, frozen)
+    rt = C.CascadeRuntime("recursive", model, passes=2) if passes == 2 else None
+    images, labels, _ = _group(rng, n=3)
+    g = _val_group(images, labels)
+    calls = []
+    real = V._field_metrics
+
+    def counting(*a, **k):
+        calls.append(1)
+        return real(*a, **k)
+
+    monkeypatch.setattr(V, "_field_metrics", counting)
+    kw = dict(ncc_window=W, n_classes=5, cascade=rt, subject_pairs=True, parcels=PTABLE)
+    out = validate(model, [g], model.grid, device, **kw)
+    first = len(calls)
+    again = validate(model, [g], model.grid, device, stage_lattice=(5, 2), **kw)
+    second = len(calls) - first
+    per_call = 2 + (passes == 2)
+    assert (first, second) == (per_call, per_call - 1 if frozen else per_call)
+    names = metric_names(True, True)
+    suffixes = ("", "_identity", "_coarse") + (("_pass1",) if passes == 2 else ())
+    assert set(out) == {"val/%s%s" % (m, s) for m in names for s in suffixes} | {"val/stage_disp_mm",
+                                                                                  "val/stage_lattice_err_mm"}
+    assert set(again) == set(out)
+    assert all(math.isfinite(v) for v in out.values()), {k: v for k, v in out.items() if not math.isfinite(v)}
+    assert 0.02 < out["val/stage_disp_mm"] < 2.0 and out["val/stage_lattice_err_mm"] <= 1e-3
+    assert again["val/stage_lattice_err_mm"] <= 1e-3
+    for m in names:
+        assert abs(again["val/" + m] - out["val/" + m]) <= 1e-9, m
+        if frozen:
+            assert again["val/%s_coarse" % m] == out["val/%s_coarse" % m], m
+    assert out["val/lncc_tmpl"] != out["val/lncc_tmpl_coarse"]
+    print("\nstage val %s %s %s: pair Dice %.4f (coarse %.4f), LNCC %.4f (coarse %.4f), stage disp %.3f mm, "
+          "lattice err %.2e / %.2e mm" % (device.type, "V2" if passes == 2 else "single", "stage" if frozen else "all",
+                                          out["val/pair_dice"], out["val/pair_dice_coarse"], out["val/lncc_tmpl"],
+                                          out["val/lncc_tmpl_coarse"], out["val/stage_disp_mm"],
+                                          out["val/stage_lattice_err_mm"], again["val/stage_lattice_err_mm"]))
+    plain = _plain_model("svf_nores", device)
+    with pytest.raises(ValueError, match="stage_lattice"):
+        validate(plain, [g], plain.grid, device, ncc_window=W, n_classes=5, stage_lattice=(11, 3))
+
+
+def test_stage_dense_fields_composition(device, rng):
+    """stage_dense_fields: fwd_i = compose_forward(s_i, parts_i), inv_i = compose_mm(inv_c_i, e_i) with the
+    pairs of StageFields; the stage metrics read the same pairs."""
+    model = _stage_model_val(device, frozen=True)
+    images, _, _ = _group(rng, n=3)
+    img = torch.from_numpy(images)[:, None].to(device)
+    lat = V.stage_val_lattice(img, model.grid, 5, 3)
+    assert lat[0].shape == (32 * 125, 3) and lat[1].shape == (32 * 11 ** 3, 3) and lat[2] == (32, 5, 5, 5)
+    assert int(lat[1].min()) >= 0 and all(int(lat[1][:, a].max()) < SHAPE[a] for a in range(3))
+    with torch.no_grad():
+        sd = V.stage_dense_fields(model, img, model.grid, device, inverses=True, lattice=lat)
+        for i in range(3):
+            s_i, e_i = sd.fields.pair(i)
+            assert torch.equal(sd.fwd[i], RC.compose_mm(s_i, sd.fwd_coarse[i], model.grid))
+            assert torch.equal(sd.inv[i], RC.compose_mm(sd.inv_coarse[i], e_i, model.grid))
+    assert sd.pass1_fwd is None and len(sd.parts) == 1 and sd.parts[0] is sd.fwd_coarse
+    assert set(sd.stage_metrics) == {"stage_disp_mm", "stage_lattice_err_mm"}
+    def resid(f, i):
+        return RC.pair_residual_stats(f[0], f[1], model.grid, mask=img[i, 0] > 0)["residual_mean_mm"]
+    final = [resid((sd.fwd[i], sd.inv[i]), i) for i in range(3)]
+    coarse = [resid((sd.fwd_coarse[i], sd.inv_coarse[i]), i) for i in range(3)]
+    stage = [resid(sd.fields.pair(i), i) for i in range(3)]
+    print("\nstage dense %s: inverse residual mean final %s / coarse %s / stage pair %s mm" % (
+        device.type, ["%.2e" % r for r in final], ["%.2e" % r for r in coarse], ["%.2e" % r for r in stage]))
+    # The random coarse model is rough (residual ~0.4 mm); the stage pair itself inverts to ~1e-2 mm.
+    assert max(stage) <= 0.03 and all(f <= c + 0.05 for f, c in zip(final, coarse))

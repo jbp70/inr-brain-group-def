@@ -34,9 +34,20 @@ Opt-in keys (cascade design 8; `validate` with its default arguments runs only t
   `CascadeRuntime.dense_fields` and ``<key>_pass1`` of the pass-1 / stage-1 field alone (cached on
   the `ValGroup` for a frozen stage 1, recomputed for a recursive model).
 New keys get ``_identity`` versions from zero fields (cached on the `ValGroup` next to today's).
+
+Implicit-stage models (``model.stage`` not None; implicit-group-stage design 5.2) always take the
+extended path: every key above on the final fields of `stage_dense_fields` (T_i = phi_i o exp(w_i),
+T_i^-1 = exp(-w_i) o phi_i^-1), ``<key>_coarse`` on the coarse fields phi_i alone (cached on the
+`ValGroup` while the coarse model is frozen, ``model.coarse_frozen``), ``_pass1`` / ``_identity`` as
+above, and the stage keys (no ``_identity`` / ``_coarse`` versions) on STAGE_VAL_PATCHES fixed
+voxel-aligned lattices per group: ``stage_disp_mm`` (mean |s_i| at the inner points, mean over the
+groups) and ``stage_lattice_err_mm`` (max over subjects and inner points of |lattice_exp(w_i) - s_i|,
+the train / inference integration mismatch; max over the groups).
 """
 import logging
 import math
+from dataclasses import dataclass
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -45,7 +56,10 @@ import torch.nn.functional as F
 from . import fields as FL
 from . import parcels as PA
 from . import recenter as RC
+from . import stage as STG
+from .coords import mm_to_vox
 from .dataio import GroupDataset, collate_group, load_case
+from .sampling import PatchSampler
 
 log = logging.getLogger("inrgroup.validate")
 
@@ -63,10 +77,12 @@ INVERT_ITERS, INVERT_TOL = 50, 1e-4
 class ValGroup:
     """One validation group: images [N, 1, X, Y, Z] float32 and labels [N, X, Y, Z] uint8 (CPU),
     and the cached identity metrics. ``parcels``: optional parcel maps [N, X, Y, Z] uint8 (CPU,
-    `attach_parcels`); ``pass1``: the cached stage-1 metrics of a frozen cascade (`validate`)."""
+    `attach_parcels`); ``pass1``: the cached stage-1 metrics of a frozen cascade (`validate`);
+    ``coarse``: the cached coarse metrics of a frozen-coarse implicit-stage model."""
 
     parcels = None
     pass1 = None
+    coarse = None
 
     def __init__(self, images, labels, names=None):
         if images.shape[0] < 2:
@@ -303,9 +319,120 @@ def _identity_extra(g, images, labels, parcels, grid, n_classes, subject_pairs, 
     return unknown
 
 
+@dataclass
+class StageDense:
+    """`stage_dense_fields` output (all [N, X, Y, Z, 3] float32 mm on the device): ``fwd`` / ``inv``
+    the final fields (``inv`` None without inverses), ``fwd_coarse`` / ``inv_coarse`` the coarse
+    fields phi_i / phi_i^-1, ``pass1_fwd`` / ``pass1_inv`` the pass-1 fields of a cascade (None for a
+    single pass), ``parts`` the per-pass dense coarse fields [d_1, ..., d_K] (single pass [fwd_coarse]),
+    ``fields`` the `stage.StageFields`, ``stage_metrics`` {stage_disp_mm, stage_lattice_err_mm} when
+    `stage_dense_fields` got a ``lattice`` (else None)."""
+    fwd: torch.Tensor
+    inv: Optional[torch.Tensor]
+    fwd_coarse: torch.Tensor
+    inv_coarse: Optional[torch.Tensor]
+    pass1_fwd: Optional[torch.Tensor]
+    pass1_inv: Optional[torch.Tensor]
+    parts: list
+    fields: Any
+    stage_metrics: Optional[dict] = None
+
+
+def stage_val_lattice(images, grid, patch_size, margin, n_patches=STG.STAGE_VAL_PATCHES):
+    """The fixed validation lattices of the stage keys (design 5.2) as voxel indices:
+    (inner [P k^3, 3] long, enlarged [P k'^3, 3] long, patch_shape, enl_shape) from
+    `PatchSampler(grid, n_patches, k, h, fg_mask, 1.0, seed 0, align "voxel", margin).sample_stage(0)`,
+    fg_mask = voxels where >= 50 % of the group's images are > 0 (uniform centres if there is none)."""
+    imgs = images[:, 0] if images.dim() == 5 else images
+    n = int(imgs.shape[0])
+    mask = ((imgs > 0).sum(0) * 2 >= n).cpu()
+    sampler = PatchSampler(grid, n_patches, int(patch_size), float(grid.spacing[0]),
+                           mask if bool(mask.any()) else None, 1.0, 0, align="voxel", margin=int(margin))
+    x, ps, x_enl, es = sampler.sample_stage(0)
+
+    def vox(p):
+        return torch.round(mm_to_vox(p.double(), grid)).long()
+    return vox(x), vox(x_enl), ps, es
+
+
+def _stage_lattice_metrics(sf, s_all, lattice):
+    """stage_disp_mm / stage_lattice_err_mm of one group: s_all [N, P k^3, 3] the dense s_i at the
+    inner nodes, the lattice integration of the dense w_i at the enlarged nodes."""
+    inner, enl, ps, es = lattice
+    p, k, k2 = int(ps[0]), int(ps[1]), int(es[1])
+    e_m = (k2 - k) // 2
+    h = float(sf.grid.spacing[0])
+    err = 0.0
+    for i in range(sf.n):
+        w = sf.velocity(i)
+        wl = w[enl[:, 0], enl[:, 1], enl[:, 2]].reshape(p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3)
+        s_lat, _ = STG.lattice_exp(wl, h, sf.steps)
+        s_in = s_lat[:, :, e_m:e_m + k, e_m:e_m + k, e_m:e_m + k].permute(0, 2, 3, 4, 1).reshape(p * k ** 3, 3)
+        err = max(err, float((s_in.float() - s_all[i]).abs().max()))
+    disp = float(torch.linalg.vector_norm(s_all, dim=-1).mean())
+    return {"stage_disp_mm": disp, "stage_lattice_err_mm": err}
+
+
+def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_chunk=None, encoder_chunk=None,
+                       cascade=None, inverses=False, lattice=None):
+    """Dense fields of an implicit-stage model for a group images [N, 1, X, Y, Z] on ``device``
+    (no grad; the caller sets eval mode) as a `StageDense` (design 5.2):
+
+    * coarse: single pass ``feats1 = model.encode(images, chunk=encoder_chunk)``, fwd_c from
+      `fields.dense_maps`, inv_c = exp(-v_i) by ``deformation.invert``; cascade
+      `CascadeRuntime.dense_fields(..., keep_feats1=True)` (composed fwd / inv, per-pass parts);
+    * stage: ``model.stage.dense_fields(feats1, fwd_c, ...)``, per subject (s_i, e_i) =
+      ``StageFields.pair(i)``, fwd_i = `stage.compose_forward(s_i, parts_i)` (training's association),
+      inv_i = compose_mm(inv_c_i, e_i).
+    ``lattice`` (`stage_val_lattice`): also compute ``stage_metrics`` from the same pairs."""
+    grid = grid if grid is not None else model.grid
+    device = torch.device(device)
+    with torch.no_grad():
+        p1f = p1i = None
+        if cascade is not None:
+            cf = cascade.dense_fields(images, encoder_chunk=encoder_chunk, point_chunk=point_chunk,
+                                      subject_chunk=subject_chunk, inverses=inverses, device=device, keep_feats1=True)
+            feats1, fwd_c, inv_c, parts = cf.feats1, cf.fwd, cf.inv, cf.parts
+            p1f, p1i = cf.pass1_fwd, cf.pass1_inv
+            del cf
+        else:
+            feats1 = model.encode(images, chunk=encoder_chunk)
+            fwd_c, reg = FL.dense_maps(model, feats1, grid, point_chunk, subject_chunk, device=device, with_parts=True)
+            inv_c = None
+            if inverses:
+                inv_c = torch.empty_like(fwd_c)
+                for i in range(int(fwd_c.shape[0])):
+                    inv_c[i], _ = model.deformation.invert(feats1, i, fwd_c[i], None if reg is None else reg[i],
+                                                           grid, INVERT_ITERS, INVERT_TOL, mask=images[i, 0] > 0)
+            del reg
+            parts = [fwd_c]
+        sf = model.stage.dense_fields(feats1, fwd_c, device, subject_chunk=subject_chunk, point_chunk=point_chunk)
+        del feats1
+        n = int(fwd_c.shape[0])
+        fwd = torch.empty_like(fwd_c)
+        inv = torch.empty_like(fwd_c) if inverses else None
+        s_lat = None
+        if lattice is not None:
+            inner = lattice[0].to(device)
+            s_lat = torch.empty((n, int(inner.shape[0]), 3), dtype=torch.float32, device=device)
+        for i in range(n):
+            s_i, e_i = sf.pair(i)
+            fwd[i] = STG.compose_forward(s_i, [d[i] for d in parts], grid)
+            if inverses:
+                inv[i] = RC.compose_mm(inv_c[i], e_i, grid)
+            if s_lat is not None:
+                s_lat[i] = s_i[inner[:, 0], inner[:, 1], inner[:, 2]]
+            del s_i, e_i
+        metrics = None
+        if lattice is not None:
+            metrics = _stage_lattice_metrics(sf, s_lat, (inner, lattice[1].to(device), lattice[2], lattice[3]))
+    return StageDense(fwd, inv, fwd_c, inv_c, p1f, p1i, parts, sf, metrics)
+
+
 def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk, encoder_chunk,
-                       cascade, subject_pairs, table):
-    """`validate` with a cascade, subject-space pair keys and / or parcel keys (module docstring)."""
+                       cascade, subject_pairs, table, stage_lattice_cfg=None):
+    """`validate` with a cascade, subject-space pair keys, parcel keys and / or an implicit stage
+    (module docstring)."""
     grid = grid if grid is not None else model.grid
     if device is None:
         device = next(model.parameters()).device
@@ -318,6 +445,13 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
                              "groups without: %s" % missing)
     names = metric_names(subject_pairs, table is not None)
     frozen = cascade is not None and cascade.mode == "frozen"
+    has_stage = getattr(model, "stage", None) is not None
+    if has_stage:
+        k_lat, e_lat = stage_lattice_cfg if stage_lattice_cfg is not None else (STG.STAGE_VAL_PATCH_SIZE,
+                                                                                STG.DEFAULT_MARGIN)
+        cache_coarse = bool(model.coarse_frozen)
+        coarse = {m: [] for m in names}
+        skeys = {"stage_disp_mm": [], "stage_lattice_err_mm": []}
     per = {m: [] for m in names}
     ident = {m: [] for m in names}
     first = {m: [] for m in names}
@@ -334,6 +468,36 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
                 g.identity = group_metrics(images, labels, zero, grid, n_classes, ncc_window)
                 del zero
             unknown |= _identity_extra(g, images, labels, parc, grid, n_classes, subject_pairs, table)
+            if has_stage:       # implicit stage (design 5.2): final, coarse and stage keys
+                with torch.no_grad():
+                    sd = stage_dense_fields(model, images, grid, device, point_chunk, subject_chunk, encoder_chunk,
+                                            cascade, subject_pairs, lattice=stage_val_lattice(images, grid, k_lat,
+                                                                                              e_lat))
+                    res = _field_metrics(images, labels, parc, sd.fwd, sd.inv, grid, n_classes, ncc_window,
+                                         subject_pairs, table)
+                    cached = g.coarse if cache_coarse else None
+                    if (cached is not None and cached["model"] is model
+                            and all(m in cached["metrics"] for m in names)):
+                        rc = cached["metrics"]
+                    else:
+                        rc = _field_metrics(images, labels, parc, sd.fwd_coarse, sd.inv_coarse, grid, n_classes,
+                                            ncc_window, subject_pairs, table)
+                        g.coarse = {"model": model, "metrics": rc} if cache_coarse else None
+                    for m in names:
+                        coarse[m].append(rc[m])
+                    for key in skeys:
+                        skeys[key].append(sd.stage_metrics[key])
+                    if cascade is not None:
+                        r1 = _field_metrics(images, labels, parc, sd.pass1_fwd, sd.pass1_inv, grid, n_classes,
+                                            ncc_window, subject_pairs, table)
+                        for m in names:
+                            first[m].append(r1[m])
+                    del sd
+                del images, labels, parc
+                for m in names:
+                    per[m].append(res[m])
+                    ident[m].append(g.identity[m])
+                continue
             with torch.no_grad():
                 cf = None
                 if cascade is not None:
@@ -381,19 +545,32 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
         out["val/%s_identity" % m] = sum(ident[m]) / len(ident[m]) if ident[m] else float("nan")
         if cascade is not None:
             out["val/%s_pass1" % m] = sum(first[m]) / len(first[m]) if first[m] else float("nan")
+        if has_stage:
+            out["val/%s_coarse" % m] = sum(coarse[m]) / len(coarse[m]) if coarse[m] else float("nan")
+    if has_stage:
+        d, e = skeys["stage_disp_mm"], skeys["stage_lattice_err_mm"]
+        out["val/stage_disp_mm"] = sum(d) / len(d) if d else float("nan")
+        out["val/stage_lattice_err_mm"] = max(e) if e else float("nan")
     return out
 
 
 def validate(model, groups, grid=None, device=None, ncc_window=9, n_classes=19, point_chunk=131072,
-             subject_chunk=None, encoder_chunk=None, cascade=None, subject_pairs=False, parcels=None):
+             subject_chunk=None, encoder_chunk=None, cascade=None, subject_pairs=False, parcels=None,
+             stage_lattice=None):
     """Dense validation metrics averaged over ``groups`` (list of `ValGroup`): {'val/<m>': v,
     'val/<m>_identity': v}. The model is put in eval mode and restored afterwards.
     ``cascade`` (`cascade.CascadeRuntime` of ``model``), ``subject_pairs`` and ``parcels`` (a
     `parcels.read_label_table` table; the groups need `attach_parcels`) add the opt-in keys of
-    the module docstring; with the defaults only today's keys are computed, by today's code."""
-    if cascade is not None or subject_pairs or parcels is not None:
+    the module docstring; with the defaults only today's keys are computed, by today's code.
+    Implicit-stage models always take the extended path (``_coarse`` and stage keys); ``stage_lattice``
+    (k, E) sets the patch size and margin of the stage keys' lattices (None: STAGE_VAL_PATCH_SIZE,
+    DEFAULT_MARGIN; ValueError for a model without a stage)."""
+    has_stage = getattr(model, "stage", None) is not None
+    if stage_lattice is not None and not has_stage:
+        raise ValueError("stage_lattice is only for models with an implicit stage")
+    if has_stage or cascade is not None or subject_pairs or parcels is not None:
         return _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk,
-                                  encoder_chunk, cascade, subject_pairs, parcels)
+                                  encoder_chunk, cascade, subject_pairs, parcels, stage_lattice)
     grid = grid if grid is not None else model.grid
     if device is None:
         device = next(model.parameters()).device

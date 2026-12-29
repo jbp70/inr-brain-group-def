@@ -630,3 +630,149 @@ def test_train_cli_val_at_start_plain(fine_export, tmp_path):
     assert [r["step"] for r in _records(run, "val")] == [0, 2]
     assert _ck(run, "best.pt")["step"] == 2
     assert "cascade" not in _ck(run) and "cascade" not in _config(run)
+    assert "stage" not in _ck(run) and "stage" not in _config(run)
+
+
+# ------------------------------------------------------------------ implicit group stage (T14 / AC 10, design 8.1)
+STAGE = NORES + ["--implicit-stage", "1", "--patch-align", "voxel", "--n-freqs", "2", "--lambda-smooth", "1",
+                 "--lambda-fold", "10"]
+STAGE_VAL = ["--val-every", "2", "--val-subject-pairs", "--val-at-start"]
+STAGE_TRAIN_KEYS = ("stage_disp_mm", "stage_w_max_mm", "stage_reach_mm", "stage_reach_over_frac", "stage_nonfinite")
+STAGE_PREFIXES = ("encoder.heads.", "stage.")
+
+
+def _stage_args(name, context="aligned", mode="stage", init=None):
+    out = (["--cascade", "recursive"] if name == "v2" else []) + STAGE + ["--stage-context", context,
+                                                                        "--stage-train", mode]
+    if mode == "stage":
+        out += ["--lambda-smooth-coarse", "0"]
+    if init is not None:
+        out += ["--init-from", init]
+    return out
+
+
+def _fresh_names(stderr):
+    """The fresh tensor names of the --init-from INFO line."""
+    line = [l for l in stderr.splitlines() if "tensors copied" in l][0]
+    return line.split(" fresh: ", 1)[1].split(", ") if " fresh: " in line else []
+
+
+@pytest.mark.parametrize("mode", ["stage", "all"])
+@pytest.mark.parametrize("context", ["aligned", "same_voxel", "none"])
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_train_cli_implicit_stage(fine_export, stage1, tmp_path, name, context, mode):
+    """T14: stage runs train, validate (stage, _coarse and subject-pair keys) and checkpoint; the init line
+    lists only encoder.heads.* / stage.* as fresh; mode stage keeps every coarse tensor of the init source."""
+    from inrgroup.validate import metric_names
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, *_stage_args(name, context, mode, stage1["nores"]))
+    _ok(res)
+    assert "implicit stage: context %s, steps 7" % context in res.stderr, res.stderr[-3000:]
+    assert ("train %s;" % mode) in res.stderr
+    fresh = _fresh_names(res.stderr)
+    assert fresh and all(k.startswith(STAGE_PREFIXES) for k in fresh), fresh
+    assert "--lambda-smooth 1 / --lambda-fold 10 are ignored" not in res.stderr
+    assert ("--recursive-grad has no effect" in res.stderr) == (name == "v2" and mode == "stage")
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["stage_nonfinite"] == 0
+        assert all(math.isfinite(r[k]) for k in STAGE_TRAIN_KEYS + ("loss_smooth", "loss_fold", "total"))
+        assert ("pass2_disp_mm" in r) == (name == "v2")
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    names = metric_names(subject_pairs=True)
+    suffixes = ("", "_identity", "_coarse") + (("_pass1",) if name == "v2" else ())
+    for v in val:
+        for m in names:
+            for s in suffixes:
+                assert math.isfinite(v["val/%s%s" % (m, s)]), m + s
+        assert v["val/stage_lattice_err_mm"] <= 1e-3
+    assert val[0]["val/stage_disp_mm"] == 0.0                          # zero output layer at step 0
+    assert abs(val[0]["val/lncc_tmpl"] - val[0]["val/lncc_tmpl_coarse"]) <= 1e-5
+    if mode == "stage":                                                 # frozen coarse model: same coarse keys
+        assert all(val[0]["val/%s_coarse" % m] == val[1]["val/%s_coarse" % m] for m in names)
+    ck, src = _ck(run), compat.torch_load(stage1["nores"])["model"]
+    assert ck["stage"] == {"train": mode, "margin": 3, "chunk": 1} == _config(run)["stage"]
+    assert _ck(run, "best.pt")["stage"] == ck["stage"]
+    mc = ck["model_config"]
+    assert mc["implicit_stage"] is True and mc["stage_context"] == context and mc["stage_steps"] == 7
+    assert set(ck["model"]) == set(src) | set(fresh)
+    coarse_same = [torch.equal(ck["model"][k], src[k]) for k in src]
+    assert all(coarse_same) if mode == "stage" else not all(coarse_same)
+    assert _config(run)["init_from"]["mode"] == "partial"
+
+
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_train_implicit_stage_resume_is_exact(fine_export, stage1, tmp_path, name):
+    """T14: --max-steps-this-run 2 then the same command == one uninterrupted 4-step run; another
+    --stage-train exits 2 (both printed); another margin / chunk resumes with the INFO line."""
+    common = ["--val-every", "0", "--ckpt-every", "100"] + _stage_args(name, init=stage1["nores"])
+    args = ["--steps", "4"] + common
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2
+    res = _train(fine_export, a, "--steps", "4", "--val-every", "0", *_stage_args(name, mode="all"))
+    assert res.returncode == 2 and "stage training mode" in res.stderr, res.stderr[-2000:]
+    assert "--stage-train stage" in res.stderr and "--stage-train all" in res.stderr and _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total", "stage_disp_mm", "loss_smooth"):
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+    assert sa["stage"] == sb["stage"]
+    res = _train(fine_export, a, "--steps", "5", *common, "--stage-margin", "4", "--stage-chunk", "2")
+    _ok(res)
+    assert "stage margin / chunk differ from the checkpoint's (3 / 1): using this command's 4 / 2" in res.stderr
+    assert _ck(a)["step"] == 5 and _ck(a)["stage"] == {"train": "stage", "margin": 4, "chunk": 2}
+
+
+def test_train_cli_implicit_stage_startup_errors(fine_export, stage1, tmp_path):
+    """Design 8.1 / 9: every stage startup error exits 2 with its message and leaves no run directory."""
+    from inrgroup.model import ModelConfig, build_model
+    nores = stage1["nores"]
+    novel = str(tmp_path / "novel.pt")                                   # leaves encoder.vel_head.* fresh
+    ck = compat.torch_load(nores)
+    ck["model"] = {k: v for k, v in ck["model"].items() if not k.startswith("encoder.vel_head.")}
+    torch.save(ck, novel)
+    stage_ck = str(tmp_path / "stage_model.pt")                          # a stage model as stage 1
+    cfg = ModelConfig.from_dict(dict(ck["model_config"], implicit_stage=True))
+    torch.save({"model_config": cfg.to_dict(), "model": build_model(cfg).state_dict(), "step": 1}, stage_ck)
+    st = _stage_args("single", init=nores)
+    no_align = [a for a in st if a not in ("--patch-align", "voxel")]
+    cases = [
+        (NORES + ["--stage-context", "aligned"], "--stage-context is only for --implicit-stage 1"),
+        (NORES + ["--stage-margin", "3", "--stage-chunk", "2"], "--stage-margin / --stage-chunk are only for"),
+        (no_align, "--patch-align voxel"),
+        (st + ["--patch-spacing", "2"], "--patch-spacing equal to the grid spacing"),
+        (st + ["--patch-size", "9", "--stage-margin", "8"], "patch of 9 plus 2 x margin 8 does not fit the grid"),
+        (st + ["--stage-margin", "9"], "--stage-margin must be in [1, 8]"),
+        (st + ["--stage-margin", "0"], "--stage-margin must be in [1, 8]"),
+        (st + ["--stage-chunk", "0"], "--stage-chunk must be >= 1"),
+        (st + ["--stage-steps", "13"], "stage_steps must be an int in [1, 12]"),
+        (st + ["--svf-residual", "1"], "implicit_stage needs svf_residual false"),
+        (st + ["--deformation", "centered_disp"], "implicit_stage needs deformation 'svf_coarse'"),
+        (st + ["--svf-factor", "1"], "implicit_stage needs svf_factor >= 2"),
+        (st + ["--svf-steps", "0"], "implicit_stage needs svf_steps >= 1"),
+        (st + ["--cascade", "frozen", "--stage1-checkpoint", nores],
+         "--cascade frozen does not support implicit-stage"),
+        (_stage_args("v2", mode="all", init=nores) + ["--recursive-grad", "detach"], "--recursive-grad full"),
+        ([a for a in st if a not in ("--init-from", nores)], "--stage-train stage needs --init-from"),
+        (_stage_args("single", init=novel), "encoder.vel_head."),
+        (st + ["--lambda-pair-fold", "1"], "--lambda-pair-fold does not support implicit-stage"),
+        (["--cascade", "frozen", "--stage1-checkpoint", stage_ck] + NORES,
+         "--cascade frozen (stage 1) does not support implicit-stage"),
+        (st + ["--stage-context", "mean"], "invalid choice"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra

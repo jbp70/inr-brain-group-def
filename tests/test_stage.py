@@ -5,7 +5,9 @@ zero stage.
 
 Tests with random non-zero stage weights use n_freqs 2 and an output layer scaled so that max |w| is
 about 1 mm (design 1.4 "Test setup")."""
+import copy
 import dataclasses
+import math
 
 import numpy as np
 import pytest
@@ -18,12 +20,14 @@ from inrgroup import fields as FL
 from inrgroup import recenter as RC
 from inrgroup import stage as STG
 from inrgroup import svf as SVF
-from inrgroup.coords import Grid, coarse_shape, sample_features_points, voxel_center_points
+from inrgroup.coords import Grid, coarse_shape, mm_to_vox, sample_features_points, vox_to_mm, voxel_center_points
 from inrgroup.decoders import FiLMSiren, FourierMLP
 from inrgroup.encoder import GroupFeatures
+from inrgroup.losses import LossConfig
 from inrgroup.model import ModelConfig, build_model
 from inrgroup.sampling import PatchSampler
 from inrgroup.synthetic import make_phantom_group
+from inrgroup.train import Trainer
 
 SHAPE = (24, 28, 24)
 GRID = Grid(SHAPE)
@@ -509,3 +513,272 @@ def test_dense_fields_chunking_and_out_device(device, context):
     assert float(ref.w_tilde.abs().max()) > 1e-3
     for i in range(n):
         assert float((ref.velocity(i) - other.velocity(i)).abs().max()) <= 1e-6
+
+
+# ================================================================== training (FEAT-002: AC 4, 5, 7, 8)
+N_CLASSES = 5
+LOSS_ST = LossConfig(ncc_window=5, lambda_smooth=1.0, lambda_fold=10.0, lambda_smooth_coarse=1.0)
+
+
+def _labelled_group(n, dtype=torch.float32):
+    """Phantom group (CPU): images [n, 1, X, Y, Z] and labels [n, X, Y, Z] uint8."""
+    _, _, images, labels, _ = make_phantom_group(n, SHAPE, seed=0, max_disp_vox=2.0, n_classes=N_CLASSES - 1)
+    return torch.from_numpy(images)[:, None].to(dtype), torch.from_numpy(labels)
+
+
+def _stage_trainer(model, device, mode, passes=1, chunk=1, fullres_chunk=4, lr=1e-3, margin=MARGIN, loss=LOSS_ST,
+                   recursive_grad="full"):
+    """Trainer of a stage model (mode "stage" freezes the coarse part first), voxel-aligned sampler with the
+    margin, no flips, single pass or a recursive cascade of ``passes``."""
+    if mode == "stage":
+        model.freeze_coarse()
+    sampler = PatchSampler(model.grid, 2, K_PATCH, 1.0, None, 0.0, seed=0, align="voxel", margin=margin)
+    rt = None
+    if passes > 1:
+        rt = C.CascadeRuntime("recursive", model, passes=passes, recursive_grad=recursive_grad,
+                              fullres_chunk=fullres_chunk, lambda_smooth_coarse=loss.lambda_smooth_coarse)
+    cmask = torch.ones((1, 1) + tuple(model.deformation.coarse_grid_shape), dtype=torch.bool, device=device)
+    return Trainer(model, loss, sampler, device, lr=lr, warmup=0, steps=1000, clip=0.0, amp=False, seed=0,
+                   flip_prob=0.0, n_classes=N_CLASSES, coarse_mask=cmask, cascade=rt,
+                   stage_cfg=STG.StageTrainConfig(train=mode, margin=margin, chunk=chunk))
+
+
+def _scaled_stage_model(context, device, n=3, vel_std=0.3, target=1.0, **kw):
+    """A stage model with random weights whose stage output layer gives max dense |w| ~ ``target`` mm."""
+    model = _stage_model(context, vel_std=vel_std, **kw).to(device).eval()
+    images, _ = _labelled_group(n)
+    with torch.no_grad():
+        _scale_out(model, model.encode(images.to(device)), device, target)
+    return model
+
+
+def _trainable_grads(model):
+    return {k: p.grad.detach().clone() for k, p in model.named_parameters() if p.grad is not None}
+
+
+def _amax(t):
+    return float(t.detach().abs().max())
+
+
+# ------------------------------------------------------------------ AC 4: training maps vs dense fields
+@pytest.mark.parametrize("context", STG.STAGE_CONTEXTS)
+@pytest.mark.parametrize("passes", [1, 2], ids=["single", "v2"])
+def test_training_maps_equal_dense_fields(device, context, passes):
+    """T4: Trainer._stage_maps at the inner points of sample_stage(0) == the dense validation fields
+    (validate.stage_dense_fields) at the same voxel centres, float32, coarse integration, margin 3."""
+    from inrgroup import validate as V
+    n = 3
+    model = _scaled_stage_model(context, device, n)
+    images, _ = _labelled_group(n)
+    images = images.to(device)
+    tr = _stage_trainer(model, device, "stage", passes=passes)
+    model.eval()
+    with torch.no_grad():
+        x, ps, phi, parts, extra, stats = tr._stage_maps(images, 0, (False, False, False))
+        sd = V.stage_dense_fields(model, images, model.grid, device, cascade=tr.cascade)
+    idx = torch.round(mm_to_vox(x.double(), model.grid)).long()
+    assert float((vox_to_mm(idx.double(), model.grid) - x.double()).abs().max()) < 1e-6     # voxel centres
+    dense = x[None] + sd.fwd[:, idx[:, 0], idx[:, 1], idx[:, 2]]
+    err = _amax(phi - dense)
+    print("\nT4 %s %s %s: training vs dense %.2e mm (stage disp %.3f mm, max |w| %.3f mm)" % (
+        device.type, context, "V2" if passes == 2 else "single", err, stats["stage_disp_mm"], stats["stage_w_max_mm"]))
+    assert stats["stage_disp_mm"] > 0.05 and stats["stage_nonfinite"] == 0
+    assert extra == {} and parts.reg_disp.shape == phi.shape and parts.coarse_disp is not None
+    assert err <= 1e-5
+    assert (set(stats) >= {"pass1_disp_mm", "pass2_disp_mm", "prewarp_nonfinite"}) == (passes == 2)
+
+
+# ------------------------------------------------------------------ AC 5: gradients (float64)
+@pytest.mark.parametrize("context", STG.STAGE_CONTEXTS)
+@pytest.mark.parametrize("mode", STG.STAGE_TRAIN_MODES)
+@pytest.mark.parametrize("passes", [1, 2], ids=["single", "v2"])
+def test_stage_gradients_equal_float64_reference(device, context, mode, passes, monkeypatch):
+    """T5: Trainer.train_step with stage chunk 1, encoder checkpointing, per-squaring lattice checkpoints and
+    (V2) per-subject pre-warp checkpoints == the naive float64 reference (compat.checkpoint = identity,
+    stage chunk N, whole-group pre-warp) for every trainable parameter."""
+    n = 3
+    images, labels = _labelled_group(n, torch.float64)
+    src = _scaled_stage_model(context, "cpu", n)
+    plain_m = copy.deepcopy(src).to(device=device, dtype=torch.float64)
+    ck_m = copy.deepcopy(src).to(device=device, dtype=torch.float64)
+    ck_m.encoder.ckpt = True
+    plain = _stage_trainer(plain_m, device, mode, passes, chunk=n, fullres_chunk=n)
+    ck = _stage_trainer(ck_m, device, mode, passes, chunk=1, fullres_chunk=1)
+    real = compat.checkpoint
+    monkeypatch.setattr(compat, "checkpoint", lambda fn, *args: fn(*args))
+    out_ref = plain.train_step(images, labels, 0)
+    ref = _trainable_grads(plain_m)
+    calls = []
+
+    def counting(fn, *args):
+        calls.append(getattr(fn, "__name__", repr(fn)))
+        return real(fn, *args)
+
+    monkeypatch.setattr(compat, "checkpoint", counting)
+    out = ck.train_step(images, labels, 0)
+    got = _trainable_grads(ck_m)
+    assert out["nonfinite"] == 0 and out_ref["nonfinite"] == 0 and out["stage_nonfinite"] == 0
+    # 7 lattice squarings; in mode all also the coarse integration of every tracked pass (7 each)
+    squares = 7 + (7 * passes if mode == "all" else 0)
+    assert calls.count("_decode_args") == n and calls.count("_square") == squares, calls
+    assert calls.count("chunk_sum") == (n if context == "aligned" else 0), calls
+    assert abs(out["total"] - out_ref["total"]) <= 1e-11 * max(1.0, abs(out_ref["total"]))
+    trainable = {k for k, p in ck_m.named_parameters() if p.requires_grad}
+    assert set(got) == set(ref) == trainable
+    if mode == "stage":
+        assert all(k.startswith(STG.TRAINABLE_PREFIXES) for k in trainable)
+        assert any(k.startswith("encoder.heads.") for k in trainable)
+    else:
+        assert _amax(ref["encoder.vel_head.conv.weight"]) > 0 and _amax(ref["encoder.stem.weight"]) > 0
+    scale = max(_amax(g) for g in ref.values())
+    assert scale > 0 and _amax(ref["encoder.heads.0.conv.weight"]) > 1e-6 * scale
+    assert _amax(ref["stage.decoder.hidden.0.weight"]) > 1e-6 * scale
+    worst_rel = max(_amax(got[k] - ref[k]) / _amax(ref[k]) for k in ref if _amax(ref[k]) > 1e-8 * scale)
+    print("\nT5 %s %s %s %s: total %.6g, max rel diff per param %.2e" % (
+        device.type, context, mode, "V2" if passes == 2 else "single", out_ref["total"], worst_rel))
+    for k in ref:
+        assert _amax(got[k] - ref[k]) <= 1e-10 * _amax(ref[k]) + 1e-12, k
+
+
+@pytest.mark.parametrize("mode,passes", [("stage", 1), ("all", 2)], ids=["single_stage", "v2_all"])
+def test_stage_gradients_finite_differences(device, mode, passes):
+    """T5: central finite differences on 3 scalar parameters (stage output layer, first stage hidden layer,
+    first feature head), float64, aligned context."""
+    n = 3
+    images, labels = _labelled_group(n, torch.float64)
+    model = _scaled_stage_model("aligned", "cpu", n).to(device=device, dtype=torch.float64)
+    model.encoder.ckpt = True
+    tr = _stage_trainer(model, device, mode, passes, chunk=1, fullres_chunk=1, lr=0.0)
+    out = tr.train_step(images, labels, 0)
+    grads = _trainable_grads(model)
+    params = dict(model.named_parameters())
+    h = 1e-6
+    for name in ("stage.decoder.out.weight", "stage.decoder.hidden.0.weight", "encoder.heads.0.conv.weight"):
+        p, g = params[name], grads[name].reshape(-1)
+        idx = int(torch.argmax(torch.abs(g)))
+        orig = float(p.detach().reshape(-1)[idx])
+        vals = []
+        for sign in (1.0, -1.0):
+            with torch.no_grad():
+                p.view(-1)[idx] = orig + sign * h
+            vals.append(tr.train_step(images, labels, 0)["total"])
+        with torch.no_grad():
+            p.view(-1)[idx] = orig
+        fd = (vals[0] - vals[1]) / (2 * h)
+        rel = abs(fd - float(g[idx])) / abs(float(g[idx]))
+        print("\nT5 FD %s %s %s[%d]: analytic %.10g, central FD %.10g, rel %.2e" % (
+            device.type, mode, name, idx, float(g[idx]), fd, rel))
+        assert abs(float(g[idx])) > 1e-6 * max(_amax(v) for v in grads.values())
+        assert rel <= 1e-5, (name, rel)
+    again = tr.train_step(images, labels, 0)["total"]                       # lr 0: parameters unchanged
+    assert abs(again - out["total"]) <= 1e-12 * abs(out["total"])
+
+
+# ------------------------------------------------------------------ AC 7: frozen coarse model
+@pytest.mark.parametrize("passes", [1, 2], ids=["single", "v2"])
+def test_frozen_coarse_three_steps(device, passes):
+    """T7: 3 steps at lr 1e-2 in mode stage leave every coarse parameter bitwise unchanged (grad None, not in
+    the optimizer); the feature heads and the stage decoder change; the frozen trunk builds no graph."""
+    n = 3
+    images, labels = _labelled_group(n)
+    model = _scaled_stage_model("aligned", device, n)
+    init = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    tr = _stage_trainer(model, device, "stage", passes, lr=1e-2)
+    outs = [tr.train_step(images, labels, s) for s in range(3)]
+    assert all(o["nonfinite"] == 0 for o in outs) and all(math.isfinite(o["total"]) for o in outs)
+    opt = {id(p) for g in tr.optimizer.param_groups for p in g["params"]}
+    changed = set()
+    for name, p in model.named_parameters():
+        if name.startswith(STG.TRAINABLE_PREFIXES):
+            assert id(p) in opt and p.requires_grad, name
+            if not torch.equal(p.detach(), init[name]):
+                changed.add(name)
+        else:
+            assert torch.equal(p.detach(), init[name]), name
+            assert p.grad is None and not p.requires_grad and id(p) not in opt, name
+    for name, b in model.named_buffers():
+        assert torch.equal(b, init[name]), name
+    assert "stage.decoder.out.weight" in changed and "stage.decoder.hidden.0.weight" in changed
+    assert any(k.startswith("encoder.heads.") for k in changed)
+    assert len(opt) == len([p for p in model.parameters() if p.requires_grad])
+    model.train()
+    feats = model.encode(images.to(device))
+    assert not feats.velocity.requires_grad and feats.velocity.grad_fn is None
+    assert all(g.requires_grad for g in feats.grids)
+
+
+def test_trainer_stage_checks(device):
+    model = _stage_model().to(device)
+    sampler = PatchSampler(model.grid, 2, K_PATCH, 1.0, None, 0.0, seed=0, align="voxel", margin=MARGIN)
+    with pytest.raises(ValueError, match="stage_cfg"):
+        Trainer(model, LOSS_ST, sampler, device)
+    with pytest.raises(ValueError, match="freeze_coarse"):
+        Trainer(model, LOSS_ST, sampler, device, stage_cfg=STG.StageTrainConfig())
+    Trainer(model, LOSS_ST, sampler, device, stage_cfg=STG.StageTrainConfig(train="all"))
+    rt = C.CascadeRuntime("recursive", model, passes=2, recursive_grad="detach")
+    with pytest.raises(ValueError, match="recursive-grad full"):
+        Trainer(model, LOSS_ST, sampler, device, cascade=rt, stage_cfg=STG.StageTrainConfig(train="all"))
+    frozen_rt = C.CascadeRuntime("frozen", model, frozen=C.FrozenStage(build_model(_cfg(implicit_stage=False))))
+    with pytest.raises(ValueError, match="--cascade frozen does not support implicit-stage"):
+        Trainer(model, LOSS_ST, sampler, device, cascade=frozen_rt, stage_cfg=STG.StageTrainConfig(train="all"))
+    with pytest.raises(ValueError, match="--lambda-pair-fold does not support implicit-stage"):
+        Trainer(model, dataclasses.replace(LOSS_ST, lambda_pair_fold=1.0), sampler, device,
+                stage_cfg=STG.StageTrainConfig(train="all"))
+    plain = build_model(_cfg(implicit_stage=False)).to(device)
+    with pytest.raises(ValueError, match="only for models with an implicit stage"):
+        Trainer(plain, LOSS_ST, sampler, device, stage_cfg=STG.StageTrainConfig())
+    # Existing models: the optimizer holds every parameter in model order.
+    tr = Trainer(plain, LOSS_ST, sampler, device)
+    assert [id(p) for p in tr.optimizer.param_groups[0]["params"]] == [id(p) for p in plain.parameters()]
+
+
+# ------------------------------------------------------------------ AC 8: zero stage == base model
+CONTINUOUS = ("lncc_tmpl", "lncc_tmpl_incl", "lncc_tmpl_sib", "centrality_mm", "inv_residual_mm")
+
+
+@pytest.mark.parametrize("passes", [1, 2], ids=["single", "v2"])
+def test_zero_stage_equals_base(device, passes):
+    """T8 (review finding 12): a fresh stage model (zero output layer) gives (a) s = e = 0 exactly, (b) final
+    fields equal to compose_mm(0, d_base) / compose_mm(inv_base, 0) exactly and d_base / inv_base within
+    1e-5 mm, (c) validation keys equal their _coarse keys (continuous within 1e-5, Dice / % within 1e-3)."""
+    from inrgroup import validate as V
+    n = 3
+    images, labels = _labelled_group(n)
+    model = _stage_model("aligned", vel_std=0.3, out_std=0.0).to(device).eval()
+    base = build_model(_cfg(implicit_stage=False)).to(device).eval()
+    sd_stage = model.state_dict()
+    base.load_state_dict({k: sd_stage[k] for k in base.state_dict()}, strict=True)
+    rt_s = C.CascadeRuntime("recursive", model, passes=2) if passes == 2 else None
+    rt_b = C.CascadeRuntime("recursive", base, passes=2) if passes == 2 else None
+    img = images.to(device)
+    with torch.no_grad():
+        sd = V.stage_dense_fields(model, img, model.grid, device, cascade=rt_s, inverses=True)
+        if passes == 1:
+            feats = base.encode(img)
+            d_base = FL.dense_maps(base, feats, device=device)
+            inv_base = torch.stack([base.deformation.invert(feats, i, d_base[i], None, GRID, mask=img[i, 0] > 0)[0]
+                                    for i in range(n)])
+            parts_base = [d_base]
+        else:
+            cf = rt_b.dense_fields(img, inverses=True, keep_feats1=True)
+            d_base, inv_base, parts_base = cf.fwd, cf.inv, cf.parts
+    zero = torch.zeros(SHAPE + (3,), device=device)
+    worst = 0.0
+    for i in range(n):
+        s_i, e_i = sd.fields.pair(i)
+        assert torch.equal(s_i, zero) and torch.equal(e_i, zero)
+        assert torch.equal(sd.fwd[i], STG.compose_forward(zero, [p[i] for p in parts_base], GRID))
+        assert torch.equal(sd.inv[i], RC.compose_mm(inv_base[i], zero, GRID))
+        worst = max(worst, _amax(sd.fwd[i] - d_base[i]), _amax(sd.inv[i] - inv_base[i]))
+    assert torch.equal(sd.fwd_coarse, d_base) and torch.equal(sd.inv_coarse, inv_base)
+    print("\nT8 %s %s: zero stage vs base %.2e mm" % (device.type, "V2" if passes == 2 else "single", worst))
+    # compose_mm(0, d) resamples d (float32 floor up to 1.5e-5 mm on this grid, review finding 12); V2
+    # resamples d_2 once more than the base's compose_mm(d_2, d_1), hence the wider bound.
+    assert worst <= (1e-5 if passes == 1 else 2e-5)
+    out = V.validate(model, [V.ValGroup(images, labels)], model.grid, device, ncc_window=5, n_classes=N_CLASSES,
+                     cascade=rt_s, subject_pairs=True)
+    assert out["val/stage_disp_mm"] == 0.0 and out["val/stage_lattice_err_mm"] == 0.0
+    for m in V.metric_names(subject_pairs=True):
+        a, b = out["val/" + m], out["val/%s_coarse" % m]
+        tol = 1e-5 if m in CONTINUOUS else 1e-3
+        assert abs(a - b) <= tol, (m, a, b)

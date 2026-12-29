@@ -36,6 +36,7 @@ from . import losses as LS
 from . import svf as SVF
 from .coords import Grid, mm_to_vox, sample_features_points, vox_to_mm
 from .sampling import _CORNERS, PatchSampler
+from .stage import unsupported_message
 
 PAIR_STREAM = 3          # seed stream of the pair draws (1: flips, 2: compute_losses pair subset)
 KEYS = ("loss_pair_fold", "pair_fold_frac", "pair_neardet_frac", "pair_inv_fold_frac", "pair_logdet_std",
@@ -80,7 +81,11 @@ def single_pass_fields(dfm, feats, parts):
 def check_supported(cfg, cascade_mode, loss_cfg=None, group_size=None):
     """Raise ValueError unless the term supports the model ``cfg`` (a ModelConfig) with
     ``cascade_mode`` (design 8.1); with ``loss_cfg`` the pair lattice must fit the grid, with
-    ``group_size`` the number of pairs must not exceed it."""
+    ``group_size`` the number of pairs must not exceed it. Implicit-stage models are rejected first
+    (implicit-group-stage design 8.4: the term would see the coarse maps only)."""
+    msg = unsupported_message(cfg, "--lambda-pair-fold")
+    if msg is not None:
+        raise ValueError(msg)
     if cfg.deformation != "svf_coarse":
         raise ValueError("--lambda-pair-fold needs --deformation svf_coarse (exact inverse exp(-v)), got {}".format(
             cfg.deformation))
