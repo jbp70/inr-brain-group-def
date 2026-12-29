@@ -166,6 +166,52 @@ coarse smoothness of pass k < K, weighted by `--lambda-smooth-coarse`; the last 
 `loss_smooth_coarse`). Validation of a cascade evaluates the composed fields and adds
 `val/<m>_pass1` for every key (pass 1 / stage 1 alone).
 
+#### Implicit group stage
+
+```bash
+# go/no-go: stage on a frozen single-pass svf_coarse model without residual (mode stage)
+python -m inrgroup.train --export-root $DATA --run-dir $RUNS/stg_aligned --init-from $RUNS/x2/ckpt/best.pt \
+    --deformation svf_coarse --svf-factor 2 --svf-steps 7 --svf-residual 0 --lambda-smooth-coarse 0 \
+    --implicit-stage 1 --stage-context aligned --stage-train stage --patch-align voxel \
+    --lambda-smooth 8 --lambda-fold 1000 --fold-tau 0.05 --amp --steps 5000 ...
+```
+
+An optional refinement of a diffeomorphic coarse model (svf_coarse without the residual, single
+pass or `--cascade recursive`; off by default, and without it every model, checkpoint and output
+is unchanged). With phi_i the coarse map (all passes composed), the stage decodes a velocity
+w_i(x) = MLP(Fourier(x), f_i(phi_i(x)), m(x)) at shared template points, centres it over the
+group at every point (sum_i w_i(x) = 0) and integrates it by scaling and squaring:
+T_i = phi_i o exp(w_i), inverse exp(-w_i) o phi_i^-1 (no fixed-point inverse). f_i are the
+feature heads (2 / 4 / 8 mm) of the pass-1 encoder read at phi_i(x) (lookup positions without
+gradient); m is the group context. Training decodes w on voxel-aligned lattices enlarged by
+`--stage-margin` E lattice steps per side, integrates exp(w) on each lattice and computes the
+losses at the inner k^3 points; validation and predict decode w on the 1 mm template grid and
+integrate there.
+
+| Flag | Meaning |
+|---|---|
+| `--implicit-stage 0\|1` | 1 = add the stage (ModelConfig `implicit_stage`); needs `--deformation svf_coarse --svf-residual 0`, `--svf-steps` >= 1, `--svf-factor` >= 2, isotropic `--spacing`, `--patch-align voxel` and `--patch-spacing` = the grid spacing |
+| `--stage-context aligned\|same_voxel\|none` | group context m(x): `aligned` (default) = mean_j f_j(phi_j(x)); `same_voxel` (GroupBlock-style) = mean_j f_j(x); `none` = no context |
+| `--stage-steps T` | squarings of exp(w), 1-12 (default 7) |
+| `--stage-margin E` | lattice enlargement per side, 1-8 (default 3); a patch of k plus 2 E must fit the grid |
+| `--stage-train stage\|all` | `stage` (default): the coarse model is frozen (no grad, not in the optimizer); only `encoder.heads.*` and `stage.*` train. `all`: joint training (with `--cascade recursive` it needs `--recursive-grad full`) |
+| `--stage-chunk C` | subjects per checkpointed stage decode chunk (default 1; a memory knob) |
+
+The `--stage-*` flags without `--implicit-stage 1` exit 2. Mode `stage` on a fresh run needs
+`--init-from` (a coarse checkpoint), and its init may leave fresh only `encoder.heads.*` /
+`stage.*` tensors (the init log line lists them); else exit 2. `--lambda-smooth` and
+`--lambda-fold` (with `--fold-form` / `--fold-tau`) act on the stage displacement
+s = exp(w) - id at the inner points; in mode `stage` the coarse model is fixed, so use
+`--lambda-smooth-coarse 0` (a value > 0 adds a constant and logs a WARNING). A resume needs the
+checkpoint's `--stage-train` (else exit 2); margin and chunk may change (INFO). Not supported
+with the stage (exit 2 before anything is written): `--cascade frozen` (in either stage) and
+`--lambda-pair-fold`. Checkpoints and config.json add `stage` (train, margin, chunk). Training
+records add `stage_disp_mm` (mean |s|), `stage_w_max_mm` (max |w|), `stage_reach_mm` (max
+integration reach), `stage_reach_over_frac` (share of lattices whose reach exceeds E h) and
+`stage_nonfinite`. Validation evaluates the final fields T_i and adds `val/<m>_coarse` for every
+key (the coarse model alone) and `val/stage_disp_mm` / `val/stage_lattice_err_mm` (the lattice
+integration on 32 fixed voxel-aligned lattices against the dense 1 mm integration).
+
 ### Memory / step-time probe
 
 ```bash
@@ -203,6 +249,17 @@ recursive` (else exit 2). Records add `lambda_pair_fold`, `pair_fold_pairs`,
 `+pf<M>` (e.g. `V2x2:full+pf16`). `slurm/probe_memory.sh` variants: `svf2_nores_pf16`,
 `svf2_nores_pf32`, `v2_full_pf8`, `v2_full_pf16`, `v2_full_pf32`, `v2_detach_pf16` (the base
 variant's flags plus `--lambda-pair-fold 1 --pair-fold-pairs M`).
+
+Implicit group stage: `--implicit-stage 1 --stage-context C --stage-margin E --stage-train M
+--stage-chunk C` (defaults 0, aligned, 3, stage, 1) add the stage to the probed svf_coarse model
+(voxel-aligned sampler with the margin; in mode `stage` the random coarse model is frozen without
+an init); only `--svf-residual 0`, `--svf-steps` >= 1, `--svf-factor` >= 2, single pass or
+`--cascade recursive`, no pair-map fold term, mode `all` not with `--recursive-grad detach` (else
+exit 2). Records add `implicit_stage`, `stage_context`, `stage_margin`, `stage_train`,
+`stage_chunk`; labels get `+stg:<context>[:all][:m<E>]` (e.g. `svf2_nores+stg:aligned`,
+`V2x2:full+stg:aligned:all`). `slurm/probe_memory.sh` variants: `stg_x2_aligned`,
+`stg_x2_same_voxel`, `stg_x2_none`, `stg_x2_aligned_m4`, `stg_x2_aligned_all` (on `svf2_nores`),
+`stg_v2_aligned`, `stg_v2_aligned_all` (on `v2_full`).
 
 ### Fold diagnostic
 
@@ -360,6 +417,24 @@ compose(... compose(compose(d_K, d_{K-1}), d_{K-2}) ..., d_1), sampling only the
 (`predict.compose_exact`; the default path keeps the per-pass fields on the host, ~83 MB per subject and
 pass at 1 mm); K = 2 is compose(d_2, d_1) everywhere.
 `scripts/diagnose_folds.py` exits 2 for cascade checkpoints.
+
+Implicit-stage checkpoints (`--implicit-stage 1` in training; single pass or recursive cascade,
+also with `--cascade-passes K`) are detected from the checkpoint's model config. Predict computes
+the coarse fields as usual, then the aligned context and the stage velocity w_i on the 1 mm
+template grid (subject chunks of `--subject-chunk`, point chunks of `--point-chunk`) and writes
+fwd_i = T_i = phi_i o exp(w_i) and inv_i = exp(-w_i) o phi_i^-1; `--recenter` acts once on these
+final fields, and `--svf-integration-grid` applies to the coarse fields (the stage is always
+integrated on the 1 mm grid). `--two-pass`, `--svf-velocity-scale` != 1 and
+`--svf-integration-steps 0` exit 2 before anything is written. Per subject, `coarse_residual_*`
+describe the coarse pair, `stage_residual_*` the stage pair (exp(w), exp(-w)) and `residual_*`
+the written pair; predict.json adds `stage` (context, steps, train mode, margin,
+`diffeomorphic_by_construction`, timing of the aligned field / decode / pairs, GPU peak, decoder
+rows, non-finite counts, residual summary; `null` for every other checkpoint).
+Paths that do not run the stage exit 2 for stage checkpoints before writing anything:
+`predict --stream-export`, frozen cascades with a stage model as either stage (training and
+predict), `--lambda-pair-fold`, `scripts/scaling_bench.py` (every `--path` and `estimate
+--checkpoint`), `scripts/diagnose_folds.py` and `scripts/val_parcel_dice.py` (the training run's
+`--val-parcels` gives the parcel keys).
 
 `--stream-export` (opt-in; without it the export is unchanged) writes the same files and the same
 predict.json statistics with memory bounded for large groups (`inrgroup/stream_export.py`). It

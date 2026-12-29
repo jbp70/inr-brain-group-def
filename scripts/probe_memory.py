@@ -7,7 +7,9 @@
         [--cascade none|frozen|recursive --stage1-residual 0|1 --passes 2 --recursive-grad full|detach \
          --fullres-chunk 4] \
         [--lambda-pair-fold 1 --pair-fold-pairs 16 --pair-fold-patches 16 --pair-fold-patch-size 9 \
-         --pair-fold-chunk 4] --out probe.json
+         --pair-fold-chunk 4] \
+        [--implicit-stage 1 --stage-context aligned|same_voxel|none --stage-margin 3 --stage-train stage|all \
+         --stage-chunk 1] --out probe.json
 
 The parent process launches one subprocess per configuration (``--single``), so an OOM cannot
 poison later configurations; for a given (MLP, P) the N sweep stops after the first OOM. Each
@@ -35,6 +37,17 @@ of --pair-fold-patches voxel-aligned patches of --pair-fold-patch-size^3 points,
 default is 1), --svf-steps >= 1, --svf-factor >= 2, single pass or --cascade recursive. Records gain
 lambda_pair_fold, pair_fold_pairs (requested), pair_fold_pairs_used, pair_fold_patches,
 pair_fold_patch_size and pair_fold_chunk; the label gets '+pf<pairs>' (requested pairs).
+
+Implicit group stage (implicit-group-stage design 7.2, 8.2): --implicit-stage 1 adds the stage to
+the probed svf_coarse model (--stage-context aligned | same_voxel | none, --stage-margin E lattice
+steps per side, --stage-train stage | all, --stage-chunk subjects per checkpointed decode chunk).
+The child uses a voxel-aligned sampler with the margin; in mode stage its random coarse model is
+frozen without an init (zero velocity heads give phi = id, which changes neither the op count nor
+the memory). Only svf_coarse without the residual (--svf-residual 0), --svf-steps >= 1,
+--svf-factor >= 2, single pass or --cascade recursive, no pair-map fold term, mode all not with
+--recursive-grad detach. Records gain implicit_stage, stage_context, stage_margin, stage_train and
+stage_chunk (None without the stage); the label gets '+stg:<context>[:all][:m<E>]' (':m<E>' only
+for E != 3). Older records read as no stage.
 """
 import argparse
 import json
@@ -52,6 +65,10 @@ if REPO not in sys.path:
 WARMUP_STEPS = 2
 CASCADE_MODES = ("none", "frozen", "recursive")   # = inrgroup.cascade.MODES (the parent does not import torch)
 MAX_PASSES = 4                                    # = inrgroup.cascade.MAX_PASSES
+STAGE_CONTEXTS = ("aligned", "same_voxel", "none")   # = inrgroup.stage.STAGE_CONTEXTS
+STAGE_TRAIN_MODES = ("stage", "all")                 # = inrgroup.stage.STAGE_TRAIN_MODES
+DEFAULT_MARGIN = 3                                   # = inrgroup.stage.DEFAULT_MARGIN
+MAX_MARGIN = 8                                       # = inrgroup.stage.MAX_MARGIN
 
 
 def _ints(s):
@@ -97,6 +114,12 @@ def build_parser():
     a("--pair-fold-patches", type=int, default=16, help="voxel-aligned patches per pair")
     a("--pair-fold-patch-size", type=int, default=9)
     a("--pair-fold-chunk", type=int, default=4, help="pairs per checkpointed chunk")
+    a("--implicit-stage", type=int, choices=(0, 1), default=0, help="1 = add the implicit group stage")
+    a("--stage-context", default="aligned", choices=STAGE_CONTEXTS)
+    a("--stage-margin", type=int, default=DEFAULT_MARGIN, help="lattice enlargement E per side, 1-%d" % MAX_MARGIN)
+    a("--stage-train", default="stage", choices=STAGE_TRAIN_MODES,
+      help="stage = random coarse model frozen (no init); all = joint")
+    a("--stage-chunk", type=int, default=1, help="subjects per checkpointed stage decode chunk")
     a("--device", default="cuda")
     a("--memory-fraction", type=float, default=None)
     a("--timeout", type=float, default=1800.0, help="seconds per configuration")
@@ -108,7 +131,7 @@ def build_parser():
 
 
 def _record(args, mlp, n, patches):
-    return {"mlp": mlp, "n": n, "patches": patches, "patch_size": args.patch_size,
+    rec = {"mlp": mlp, "n": n, "patches": patches, "patch_size": args.patch_size,
             "k_points": patches * args.patch_size ** 3, "amp": bool(args.amp), "ckpt_encoder": bool(args.ckpt_encoder),
             "ckpt_decoder": args.ckpt_decoder, "grid": list(args.grid), "device": args.device, "steps": args.steps,
             "deformation": args.deformation, "svf_factor": args.svf_factor, "svf_steps": args.svf_steps,
@@ -120,6 +143,37 @@ def _record(args, mlp, n, patches):
             "lambda_pair_fold": args.lambda_pair_fold, "pair_fold_pairs": args.pair_fold_pairs,
             "pair_fold_patches": args.pair_fold_patches, "pair_fold_patch_size": args.pair_fold_patch_size,
             "pair_fold_chunk": args.pair_fold_chunk}
+    stg = bool(args.implicit_stage)
+    rec.update(implicit_stage=stg, stage_context=args.stage_context if stg else None,
+               stage_margin=args.stage_margin if stg else None, stage_train=args.stage_train if stg else None,
+               stage_chunk=args.stage_chunk if stg else None)
+    return rec
+
+
+def _stage_errors(args):
+    """Messages for implicit-stage flags the child cannot build (checked in the parent, exit 2)."""
+    if not args.implicit_stage:
+        return []
+    errs = []
+    if args.deformation != "svf_coarse":
+        errs.append("--implicit-stage 1 needs --deformation svf_coarse, got %s" % args.deformation)
+    if args.svf_residual:
+        errs.append("--implicit-stage 1 needs --svf-residual 0")
+    if args.svf_factor < 2:
+        errs.append("--implicit-stage 1 needs --svf-factor >= 2, got %d" % args.svf_factor)
+    if args.svf_steps < 1:
+        errs.append("--implicit-stage 1 needs --svf-steps >= 1, got %d" % args.svf_steps)
+    if args.cascade == "frozen":
+        errs.append("--implicit-stage 1 does not support --cascade frozen")
+    if args.lambda_pair_fold != 0:
+        errs.append("--implicit-stage 1 does not support --lambda-pair-fold")
+    if not 1 <= args.stage_margin <= MAX_MARGIN:
+        errs.append("--stage-margin must be in [1, %d], got %d" % (MAX_MARGIN, args.stage_margin))
+    if args.stage_chunk < 1:
+        errs.append("--stage-chunk must be >= 1, got %d" % args.stage_chunk)
+    if args.stage_train == "all" and args.cascade == "recursive" and args.recursive_grad == "detach":
+        errs.append("--stage-train all needs --recursive-grad full")
+    return errs
 
 
 def _pair_fold_errors(args):
@@ -226,12 +280,25 @@ def single(args):
         for k in ("feature_dim", "hidden", "layers"):
             if getattr(args, k) is not None:
                 kw[k] = getattr(args, k)
+        if args.implicit_stage:
+            kw.update(implicit_stage=True, stage_context=args.stage_context)
         cfg = ModelConfig(**kw)
         compat.seed_all(0)
         model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder,
                             fullres_chunk=args.fullres_chunk).to(device)
+        stage_kw = {}
+        if args.implicit_stage:      # implicit-group-stage design 7.2: random coarse model, frozen in mode stage
+            from inrgroup.stage import StageTrainConfig
+            if args.stage_train == "stage":
+                model.freeze_coarse()
+            stage_kw["stage_cfg"] = StageTrainConfig(train=args.stage_train, margin=args.stage_margin,
+                                                     chunk=args.stage_chunk)
         runtime, frozen = (None, None) if args.cascade == "none" else _cascade_runtime(args, model, device)
-        sampler = PatchSampler(model.grid, args.patches, args.patch_size, 1.0, None, 0.0, seed=0)
+        if args.implicit_stage:
+            sampler = PatchSampler(model.grid, args.patches, args.patch_size, 1.0, None, 0.0, seed=0, align="voxel",
+                                   margin=args.stage_margin)
+        else:
+            sampler = PatchSampler(model.grid, args.patches, args.patch_size, 1.0, None, 0.0, seed=0)
         if args.lambda_pair_fold > 0:
             from inrgroup import pairfold
             rec["pair_fold_pairs_used"] = m_used = min(args.pair_fold_pairs, args.n)
@@ -245,7 +312,7 @@ def single(args):
         else:
             loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse)
             trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
-                              steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime)
+                              steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime, **stage_kw)
         gen = torch.Generator(device=device).manual_seed(0)
         shape = (args.n,) + tuple(args.grid)
         images = torch.rand((args.n, 1) + tuple(args.grid), generator=gen, device=device)
@@ -299,7 +366,10 @@ def _run_child(args, mlp, n, patches):
            "--passes", str(args.passes), "--recursive-grad", args.recursive_grad,
            "--fullres-chunk", str(args.fullres_chunk), "--lambda-pair-fold", repr(float(args.lambda_pair_fold)),
            "--pair-fold-pairs", str(args.pair_fold_pairs), "--pair-fold-patches", str(args.pair_fold_patches),
-           "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk)]
+           "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk),
+           "--implicit-stage", str(int(args.implicit_stage)), "--stage-context", args.stage_context,
+           "--stage-margin", str(args.stage_margin), "--stage-train", args.stage_train,
+           "--stage-chunk", str(args.stage_chunk)]
     for k in ("enc_widths", "feature_scales"):
         if getattr(args, k) is not None:
             cmd += ["--" + k.replace("_", "-"), ",".join(str(v) for v in getattr(args, k))]
@@ -338,9 +408,14 @@ def _deform_label(r):
     """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
     cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
     V2x<K>:<grad> (recursive). With the pair-map fold term on, '+pf<pairs>' (requested pairs) is
-    appended. Older records read as plain (and as weight 0)."""
+    appended; with the implicit stage '+stg:<context>[:all][:m<E>]' (':all' for mode all, ':m<E>'
+    for a margin other than 3). Older records read as plain (and as weight 0, no stage)."""
     cascade = r.get("cascade") or "none"
     pf = "+pf%s" % r.get("pair_fold_pairs") if (r.get("lambda_pair_fold") or 0) > 0 else ""
+    if r.get("implicit_stage"):
+        margin = r.get("stage_margin")
+        pf += "+stg:%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
+                               ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "")
     if cascade == "recursive":
         return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full") + pf
     d = r.get("deformation") or "centered_disp"
@@ -369,7 +444,7 @@ def table(records):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    errs = _cascade_errors(args) + _pair_fold_errors(args)
+    errs = _cascade_errors(args) + _pair_fold_errors(args) + _stage_errors(args)
     if errs:
         parser.error("; ".join(errs))
     if args.single:

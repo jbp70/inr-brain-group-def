@@ -262,6 +262,44 @@ def test_probe_memory_pair_fold_variants():
     assert any(submit in ln for ln in header)
 
 
+PROBE_STAGE_VARIANTS = {    # implicit-group-stage design 7.2: variant -> (base variant, added flags)
+    "stg_x2_aligned": ("svf2_nores", "--implicit-stage 1 --stage-context aligned --stage-train stage"),
+    "stg_x2_same_voxel": ("svf2_nores", "--implicit-stage 1 --stage-context same_voxel --stage-train stage"),
+    "stg_x2_none": ("svf2_nores", "--implicit-stage 1 --stage-context none --stage-train stage"),
+    "stg_x2_aligned_m4": ("stg_x2_aligned", "--stage-margin 4"),
+    "stg_x2_aligned_all": ("svf2_nores", "--implicit-stage 1 --stage-context aligned --stage-train all"),
+    "stg_v2_aligned": ("v2_full", "--implicit-stage 1 --stage-context aligned --stage-train stage"),
+    "stg_v2_aligned_all": ("v2_full", "--implicit-stage 1 --stage-context aligned --stage-train all"),
+}
+
+
+def test_probe_memory_stage_variants():
+    """Every implicit-stage variant of slurm/probe_memory.sh is its base variant's flags plus the
+    stage flags of design 7.2; the header documents each and has the one-job submit line."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = sorted(set(PROBE_STAGE_VARIANTS) | {b for b, _ in PROBE_STAGE_VARIANTS.values()})
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    for v, (base, extra) in PROBE_STAGE_VARIANTS.items():
+        assert got[base] != "UNKNOWN", base
+        assert got[v] == got[base] + " " + extra, v
+    assert got["stg_x2_aligned_m4"] == ("--ckpt-encoder --amp --deformation svf_coarse --svf-factor 2 --svf-steps 7 "
+                                        "--svf-residual 0 --lambda-smooth-coarse 4 --implicit-stage 1 "
+                                        "--stage-context aligned --stage-train stage --stage-margin 4")
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    for v in PROBE_STAGE_VARIANTS:
+        assert any(ln.split()[1:2] == [v] for ln in header), v
+    submit = ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores stg_x2_aligned stg_x2_same_voxel '
+              'stg_x2_none stg_x2_aligned_m4 stg_x2_aligned_all v2_full stg_v2_aligned stg_v2_aligned_all" '
+              'N_LIST=16,24,32,48,64 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" '
+              'sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh')
+    assert any(submit in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:

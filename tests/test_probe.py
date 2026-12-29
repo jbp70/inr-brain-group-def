@@ -198,6 +198,88 @@ def test_probe_bad_pair_fold_flags_exit_2(tmp_path, bad):
     assert "alloc_MiB" not in res.stdout
 
 
+# Implicit group stage (implicit-group-stage design 7.2 / slurm/probe_memory.sh): (flags, label, context,
+# train mode, margin, recursive).
+_X2 = "--svf-factor 2 --svf-residual 0"
+_STG = " --implicit-stage 1 --stage-context %s --stage-train %s"
+STAGE_VARIANTS = {
+    "stg_x2_aligned": (_X2 + _STG % ("aligned", "stage"), "svf2_nores+stg:aligned", "aligned", "stage", 3, False),
+    "stg_x2_same_voxel": (_X2 + _STG % ("same_voxel", "stage"), "svf2_nores+stg:same_voxel", "same_voxel", "stage",
+                          3, False),
+    "stg_x2_none": (_X2 + _STG % ("none", "stage"), "svf2_nores+stg:none", "none", "stage", 3, False),
+    "stg_x2_aligned_m4": (_X2 + _STG % ("aligned", "stage") + " --stage-margin 4", "svf2_nores+stg:aligned:m4",
+                          "aligned", "stage", 4, False),
+    "stg_x2_aligned_all": (_X2 + _STG % ("aligned", "all"), "svf2_nores+stg:aligned:all", "aligned", "all", 3,
+                           False),
+    "stg_v2_aligned": (CASCADE_VARIANTS["v2_full"][0] + _STG % ("aligned", "stage"), "V2x2:full+stg:aligned",
+                       "aligned", "stage", 3, True),
+    "stg_v2_aligned_all": (CASCADE_VARIANTS["v2_full"][0] + _STG % ("aligned", "all"), "V2x2:full+stg:aligned:all",
+                           "aligned", "all", 3, True),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(STAGE_VARIANTS))
+def test_probe_tiny_stage(device, tmp_path, variant):
+    """Every implicit-stage probe variant runs on the device: one record per configuration with
+    the stage fields and the +stg label (in the records and the table)."""
+    flags, label, context, mode, margin, recursive = STAGE_VARIANTS[variant]
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + flags.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["implicit_stage"] is True and r["stage_context"] == context and r["stage_train"] == mode
+        assert r["stage_margin"] == margin and r["stage_chunk"] == 1
+        assert r["deformation"] == "svf_coarse" and r["svf_residual"] is False and r["svf_factor"] == 2
+        assert r["cascade"] == ("recursive" if recursive else "none")
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    pm = _probe_module()
+    assert all(pm._deform_label(r) == label for r in recs)
+    assert label in res.stdout
+
+
+def test_probe_stage_records_off_without_stage(tmp_path):
+    """Without --implicit-stage the record's stage fields are off / None and the label has no +stg."""
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + _X2.split() + ["--n-list", "2", "--steps", "1", "--device", "cpu", "--out", out], tmp_path)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        (r,) = json.load(f)["records"]
+    assert r["implicit_stage"] is False
+    assert all(r[k] is None for k in ("stage_context", "stage_margin", "stage_train", "stage_chunk"))
+    assert "+stg" not in res.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    ["--implicit-stage", "1"],                                                      # probe default --svf-residual 1
+    ["--deformation", "centered_disp", "--implicit-stage", "1", "--svf-residual", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--svf-factor", "1"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--svf-steps", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--cascade", "frozen"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-pair-fold", "1"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-margin", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-margin", "9"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-chunk", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-context", "group"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-train", "joint"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--cascade", "recursive", "--recursive-grad", "detach",
+     "--stage-train", "all"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_stage_flags_exit_2(tmp_path, bad):
+    """Implicit-stage flags the child cannot build exit 2 in the parent, before any child."""
+    out = tmp_path / "probe.json"
+    args = bad if bad[:2] == ["--deformation", "centered_disp"] else ["--deformation", "svf_coarse"] + bad
+    res = _probe(args + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+
+
 def _probe_module():
     spec = importlib.util.spec_from_file_location("probe_memory_mod", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
@@ -211,6 +293,9 @@ def test_probe_constants_and_tables():
     from inrgroup import cascade as CC
     pm = _probe_module()
     assert pm.CASCADE_MODES == CC.MODES and pm.MAX_PASSES == CC.MAX_PASSES
+    from inrgroup import stage as STG
+    assert (pm.STAGE_CONTEXTS, pm.STAGE_TRAIN_MODES, pm.DEFAULT_MARGIN, pm.MAX_MARGIN) == (
+        STG.STAGE_CONTEXTS, STG.STAGE_TRAIN_MODES, STG.DEFAULT_MARGIN, STG.MAX_MARGIN)
     old = {"mlp": "fourier", "n": 32, "patches": 48, "k_points": 48 * 11 ** 3, "amp": True, "ckpt_encoder": True,
            "ckpt_decoder": None, "deformation": "svf_coarse", "svf_factor": 2, "svf_residual": False,
            "peak_allocated_mib": 28369.0, "peak_reserved_mib": 30000.0, "step_s": 1.8, "status": "ok"}
@@ -221,6 +306,12 @@ def test_probe_constants_and_tables():
         "svf2_nores+pf32"
     assert pm._deform_label(dict(old, cascade="recursive", passes=2, recursive_grad="full", lambda_pair_fold=1.0,
                                  pair_fold_pairs=8)) == "V2x2:full+pf8"
+    assert pm._deform_label(dict(old, implicit_stage=False, stage_context="none")) == "svf2_nores"
+    stg = dict(old, implicit_stage=True, stage_context="same_voxel", stage_train="stage", stage_margin=3)
+    assert pm._deform_label(stg) == "svf2_nores+stg:same_voxel"
+    assert pm._deform_label(dict(stg, stage_train="all", stage_margin=2)) == "svf2_nores+stg:same_voxel:all:m2"
+    assert pm._deform_label(dict(stg, cascade="recursive", passes=2, recursive_grad="full", stage_context="aligned",
+                                 stage_train="all")) == "V2x2:full+stg:aligned:all"
     plain = pm.table([old])
     assert "frozen_s" not in plain and plain.splitlines()[0].startswith("deformation   mlp")
     v1 = dict(old, cascade="frozen", stage1_residual=True, passes=2, frozen_s=1.25, frozen_peak_mib=9000.0)
