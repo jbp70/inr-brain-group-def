@@ -197,7 +197,8 @@ integrate there.
 | `--stage-train stage\|all` | `stage` (default): the coarse model is frozen (no grad, not in the optimizer); only `encoder.heads.*` and `stage.*` train. `all`: joint training (with `--cascade recursive` it needs `--recursive-grad full`) |
 | `--stage-chunk C` | subjects per checkpointed stage decode chunk (default 1; a memory knob) |
 
-The `--stage-*` flags without `--implicit-stage 1` exit 2. Mode `stage` on a fresh run needs
+The `--stage-*` flags without `--implicit-stage 1` exit 2, and so do non-default `--stage-inv-fold-*`
+values, `--lambda-stage-inv-fold` > 0 and `--val-stage-folds` (next section). Mode `stage` on a fresh run needs
 `--init-from` (a coarse checkpoint), and its init may leave fresh only `encoder.heads.*` /
 `stage.*` tensors (the init log line lists them); else exit 2. `--lambda-smooth` and
 `--lambda-fold` (with `--fold-form` / `--fold-tau`) act on the stage displacement
@@ -211,6 +212,43 @@ integration reach), `stage_reach_over_frac` (share of lattices whose reach excee
 `stage_nonfinite`. Validation evaluates the final fields T_i and adds `val/<m>_coarse` for every
 key (the coarse model alone) and `val/stage_disp_mm` / `val/stage_lattice_err_mm` (the lattice
 integration on 32 fixed voxel-aligned lattices against the dense 1 mm integration).
+
+##### Inverse stage fold term
+
+An optional fold penalty on the inverse stage map exp(-w) (off by default; with weight 0 training is
+unchanged). With the weight > 0, training integrates exp(-w) on the same enlarged lattices as exp(w),
+from the same decoded w (no second decode) and with the same scaling and squaring, takes det J of
+e = exp(-w) - id by central differences at the (k-2)^3 interior points of every inner lattice (the
+points of the forward fold term) and adds the weight times the mean fold form (hinge or barrier, as
+`--fold-form`). A floor tau on the inverse det caps the forward stage expansion at about 1/tau, which
+the forward term (a floor on the forward det) does not penalise.
+
+| Flag | Meaning |
+|---|---|
+| `--lambda-stage-inv-fold W` | weight (default 0 = off); > 0 needs `--implicit-stage 1` and `--patch-size` >= 3 |
+| `--stage-inv-fold-form hinge\|barrier` | fold form (default `hinge`) |
+| `--stage-inv-fold-tau T` | hinge threshold / barrier margin (default 0.05; the barrier needs T > 0) |
+| `--stage-inv-fold-delta D` | barrier: start of the linear part, 0 < D < T (default 0.02) |
+| `--val-stage-folds` | validation adds the dense fold keys of both stage maps (below) |
+
+The settings are separate from the forward term's (`--fold-form` / `--fold-tau` / `--fold-delta`).
+Form / tau / delta without the weight log a WARNING (no effect), and so does the barrier with the
+hinge default tau 0.05. Runs with the term log one INFO line `inverse stage fold term: ...`, and
+training records add `loss_stage_inv_fold` (unweighted mean penalty), `stage_inv_fold_frac`
+(det J <= 0), `stage_inv_neardet_frac` (det J <= tau), `stage_inv_reach_mm` and
+`stage_inv_reach_over_frac` (the reach of the exp(-w) integration, as `stage_reach_*`). With
+`--val-stage-folds` validation adds `val/stage_fold_pct` / `val/stage_neardet_pct` (% of atlas-mask
+voxels with det J(exp(w)) <= 0 / <= 0.3, from the dense 1 mm stage pair) and `val/stage_inv_fold_pct` /
+`val/stage_inv_neardet_pct` (the same for exp(-w)); the other keys are unchanged. The flag also works
+at weight 0, e.g. for a diagnostic validation of an existing stage checkpoint:
+
+```bash
+python -m inrgroup.train --export-root $DATA --run-dir $RUNS/diag_stg --init-from $RUNS/stg_aligned/ckpt/last.pt \
+    <the source run's model / stage flags> --val-at-start --max-steps-this-run 0 --val-stage-folds ...
+# a training run with the term (go/no-go recipe plus the inverse hinge)
+python -m inrgroup.train ... --implicit-stage 1 --stage-context aligned --stage-train stage --patch-align voxel \
+    --lambda-smooth 8 --lambda-fold 1000 --fold-tau 0.05 --lambda-stage-inv-fold 1000 --stage-inv-fold-tau 0.05
+```
 
 ### Memory / step-time probe
 
@@ -260,6 +298,13 @@ exit 2). Records add `implicit_stage`, `stage_context`, `stage_margin`, `stage_t
 `V2x2:full+stg:aligned:all`). `slurm/probe_memory.sh` variants: `stg_x2_aligned`,
 `stg_x2_same_voxel`, `stg_x2_none`, `stg_x2_aligned_m4`, `stg_x2_aligned_all` (on `svf2_nores`),
 `stg_v2_aligned`, `stg_v2_aligned_all` (on `v2_full`).
+
+Inverse stage fold term: `--lambda-stage-inv-fold W` (default 0, finite, >= 0; > 0 needs
+`--implicit-stage 1`, else exit 2) adds the term to the probed stage trainer (default form / tau /
+delta: the cost does not depend on them or on the weight). Records add `lambda_stage_inv_fold`;
+labels get `:inv` at the end of the `+stg:` suffix (e.g. `svf2_nores+stg:aligned:inv`).
+`slurm/probe_memory.sh` variants: `stg_x2_aligned_inv`, `stg_v2_aligned_inv` (the base variant's flags
+plus `--lambda-stage-inv-fold 1`).
 
 ### Fold diagnostic
 

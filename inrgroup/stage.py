@@ -15,7 +15,9 @@ f_j are the pass-1 encoder feature heads of subject j (`GroupFeatures.grids`), s
 `coords.sample_features_points` rule. exp(w) is integrated by scaling and squaring with ``stage_steps``
 squarings: in training on enlarged, voxel-aligned patch lattices (`lattice_exp`, inner points kept),
 in dense evaluation on the template grid (`StageFields.pair`, `recenter.exp_pair`). Both paths decode
-with the one formula `ImplicitStage._decode`.
+with the one formula `ImplicitStage._decode`. With the inverse stage fold term on (stage-inverse-fold
+design 3.1), training also integrates exp(-w) on the same lattices from the same decoded w
+(`inner_lattice_maps`, `ImplicitStage.train_maps_pair`).
 
 Conventions: points and displacements in centred mm (`coords`); lattice fields [B, 3, k', k', k']
 with lattice axis a = world axis a (the `sampling.PatchSampler` order); dense fields [X, Y, Z, 3].
@@ -149,6 +151,34 @@ def lattice_exp(w, h, steps, checkpoint=False):
                 reach = reach + u.detach().abs().amax(dim=(1, 2, 3, 4))
             u = compat.checkpoint(SVF._square, u, base, half) if use_ckpt else SVF._square(u, base, half)
         return u * s, reach * h
+
+
+def inner_lattice_maps(w, patch_shape, enl_shape, h, steps, inverse=False):
+    """Stage maps at the inner lattice points (implicit-group-stage design 4.2; stage-inverse-fold design 3.1).
+
+    ``w`` [N, P k'^3, 3] mm: the centred stage velocity on the enlarged lattices (the order of
+    `PatchSampler.sample_stage`'s x_enl); ``patch_shape`` (P, k, k, k), ``enl_shape`` (P, k', k', k'),
+    lattice spacing ``h`` mm, ``steps`` squarings. Returns (s, e, reach_s, reach_e): s = exp(w) - id
+    [N, P k^3, 3] mm at the inner points in the order of x (`lattice_exp` of w reshaped to
+    [N P, 3, k', k', k'], per-squaring checkpoints), e = exp(-w) - id from `lattice_exp(-wl)` on the same
+    lattices with the same rule (None unless ``inverse``), reach_s / reach_e [N P] mm (detached; reach_e
+    None unless ``inverse``). The forward call is the same with and without ``inverse``."""
+    p, k = int(patch_shape[0]), int(patch_shape[1])
+    k2 = int(enl_shape[1])
+    e_m = (k2 - k) // 2
+    n = int(w.shape[0])
+
+    def inner(f):
+        return f[:, :, e_m:e_m + k, e_m:e_m + k, e_m:e_m + k].permute(0, 2, 3, 4, 1).reshape(n, p * k ** 3, 3)
+
+    wl = w.reshape(n * p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3)
+    s_enl, reach_s = lattice_exp(wl, h, steps, checkpoint=True)
+    s = inner(s_enl)
+    e = reach_e = None
+    if inverse:
+        e_enl, reach_e = lattice_exp(-wl, h, steps, checkpoint=True)
+        e = inner(e_enl)
+    return s, e, reach_s, reach_e
 
 
 def compose_forward(s, parts, grid):
@@ -325,9 +355,22 @@ class ImplicitStage(nn.Module):
 
         ``x_enl`` [P k'^3, 3] the enlarged lattices (`PatchSampler.sample_stage`), k' = k + 2E;
         w is decoded on them, reshaped to [N P, 3, k', k', k'] and integrated by `lattice_exp`
-        (per-squaring checkpoints) with the grid spacing h. Stats on detached tensors: stage_disp_mm
-        (mean |s|), stage_w_max_mm (max |w|), stage_reach_mm (max reach), stage_reach_over_frac (share
-        of (subject, lattice) pairs with reach > E h), stage_nonfinite (non-finite entries of w)."""
+        (per-squaring checkpoints) with the grid spacing h (`inner_lattice_maps`). Stats on detached
+        tensors: stage_disp_mm (mean |s|), stage_w_max_mm (max |w|), stage_reach_mm (max reach),
+        stage_reach_over_frac (share of (subject, lattice) pairs with reach > E h), stage_nonfinite
+        (non-finite entries of w)."""
+        s, _, stats = self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, False)
+        return s, stats
+
+    def train_maps_pair(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk):
+        """(s, e, stats) for the inverse stage fold term (stage-inverse-fold design 3.1): `train_maps`' s
+        and stats (same ops, same values) plus e = exp(-w) - id [N, P k^3, 3] mm at the same inner points,
+        integrated from the same decoded w on the same lattices (`inner_lattice_maps` with ``inverse``;
+        one decode). Stats add stage_inv_reach_mm (max reach of the exp(-w) integration) and
+        stage_inv_reach_over_frac (share of (subject, lattice) pairs whose inverse reach exceeds E h)."""
+        return self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, True)
+
+    def _train_lattice_maps(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, inverse):
         p, k = int(patch_shape[0]), int(patch_shape[1])
         k2 = int(enl_shape[1])
         if int(enl_shape[0]) != p or k2 < k or (k2 - k) % 2:
@@ -339,10 +382,7 @@ class ImplicitStage(nn.Module):
         e_m = (k2 - k) // 2
         h = float(self.grid.spacing[0])
         _, w = self.lattice_velocity(feats1, us, factor, x_enl, chunk)
-        n = int(w.shape[0])
-        wl = w.reshape(n * p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3)
-        s_enl, reach = lattice_exp(wl, h, self.steps, checkpoint=True)
-        s = s_enl[:, :, e_m:e_m + k, e_m:e_m + k, e_m:e_m + k].permute(0, 2, 3, 4, 1).reshape(n, p * k ** 3, 3)
+        s, e, reach, reach_e = inner_lattice_maps(w, patch_shape, enl_shape, h, self.steps, inverse=inverse)
         with torch.no_grad():
             wd, sd = w.detach(), s.detach()
             stats = {"stage_disp_mm": float(torch.linalg.vector_norm(sd, dim=-1).mean()),
@@ -350,7 +390,10 @@ class ImplicitStage(nn.Module):
                      "stage_reach_mm": float(reach.max()),
                      "stage_reach_over_frac": float((reach > e_m * h).double().mean()),
                      "stage_nonfinite": float(int((~torch.isfinite(wd)).sum()))}
-        return s, stats
+            if inverse:
+                stats["stage_inv_reach_mm"] = float(reach_e.max())
+                stats["stage_inv_reach_over_frac"] = float((reach_e > e_m * h).double().mean())
+        return s, e, stats
 
     # -------------------------------------------------------------- dense grid
     def dense_fields(self, feats1, coarse, device, subject_chunk=None, point_chunk=131072, out_device=None):

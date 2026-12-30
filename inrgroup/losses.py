@@ -30,6 +30,11 @@ displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
   (hinge / barrier, its own ``pair_fold_form`` / ``pair_fold_tau`` / ``pair_fold_delta``) of det J
   of the subject-space pair maps T_i o T_j^-1 at voxel-aligned lattices of sampled pairs; computed
   by `inrgroup.pairfold`, not by `compute_losses`. `fold_elementwise` is its unreduced fold form.
+* Inverse stage fold term (``lambda_stage_inv_fold``, default 0 = off; implicit stage only,
+  stage-inverse-fold design 3.1): `stage_inverse_fold`, the fold form (its own
+  ``stage_inv_fold_form`` / ``stage_inv_fold_tau`` / ``stage_inv_fold_delta``, `fold_term`) of
+  det J of the inverse stage map exp(-w) at the interior lattice points, the points and the mean
+  of the forward fold term; computed by the Trainer after `compute_losses`, not by it.
 """
 import math
 from dataclasses import asdict, dataclass, fields
@@ -247,6 +252,34 @@ def fold_elementwise(det, form, tau, delta):
     raise ValueError("fold form must be one of {}, got {!r}".format(FOLD_FORMS, form))
 
 
+def fold_term(det, form, tau, delta):
+    """The mean fold form of det J: "hinge" `fold_penalty(det, tau)`, "barrier"
+    `fold_barrier(det, tau, delta)` (the dispatch of `compute_losses`' forward fold term)."""
+    if form == "barrier":
+        return fold_barrier(det, tau, delta)
+    if form == "hinge":
+        return fold_penalty(det, tau)
+    raise ValueError("fold form must be one of {}, got {!r}".format(FOLD_FORMS, form))
+
+
+STAGE_INV_KEYS = ("loss_stage_inv_fold", "stage_inv_fold_frac", "stage_inv_neardet_frac")
+
+
+def stage_inverse_fold(e, patch_shape, h, cfg):
+    """Inverse stage fold term (stage-inverse-fold design 3.1): e = exp(-w) - id [N, P k^3, 3] mm at the
+    inner lattice points (`stage.inner_lattice_maps`), det J by `jacobian_det_patches` on the (k - 2)^3
+    interior points of every lattice (the forward fold term's points), the fold form of ``cfg``
+    (``stage_inv_fold_form`` / ``_tau`` / ``_delta``, `fold_term`), unmasked mean. Returns 0-dim tensors
+    under STAGE_INV_KEYS: the unweighted loss (with gradient), the shares of points with det J <= 0 and
+    det J <= ``stage_inv_fold_tau`` (no gradient)."""
+    det = jacobian_det_patches(e, patch_shape, h)
+    loss = fold_term(det, cfg.stage_inv_fold_form, cfg.stage_inv_fold_tau, cfg.stage_inv_fold_delta)
+    with torch.no_grad():
+        frac = (det <= 0).to(e.dtype).mean()
+        near = (det <= cfg.stage_inv_fold_tau).to(e.dtype).mean()
+    return dict(zip(STAGE_INV_KEYS, (loss, frac, near)))
+
+
 # ------------------------------------------------------------------ total
 @dataclass
 class LossConfig:
@@ -263,6 +296,11 @@ class LossConfig:
     ncc_eps: float = 1e-7
     fold_form: str = "hinge"           # "hinge" | "barrier" (design 5.3)
     fold_delta: float = 0.02           # barrier: linear below delta (0 < delta < fold_tau)
+    # inverse stage fold term (implicit stage; stage-inverse-fold design 3.2); weight 0 = off
+    lambda_stage_inv_fold: float = 0.0
+    stage_inv_fold_form: str = "hinge"   # "hinge" | "barrier"
+    stage_inv_fold_tau: float = 0.05     # hinge threshold / barrier margin
+    stage_inv_fold_delta: float = 0.02   # barrier: linear below delta (0 < delta < stage_inv_fold_tau)
     lambda_smooth_coarse: float = 0.0  # smoothness of the coarse displacement grid (svf_coarse, design 5.4)
     # pair-map fold term (inrgroup.pairfold, pair-fold design 4.1); weight 0 = off
     lambda_pair_fold: float = 0.0
@@ -276,7 +314,8 @@ class LossConfig:
 
     def __post_init__(self):
         weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
-                   self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse, self.lambda_pair_fold]
+                   self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse, self.lambda_pair_fold,
+                   self.lambda_stage_inv_fold]
         if any(float(v) < 0 for v in weights):
             raise ValueError("loss weights must be >= 0")
         if not any(float(v) > 0 for v in weights[:4]):
@@ -292,6 +331,24 @@ class LossConfig:
                 raise ValueError("the barrier fold penalty needs 0 < fold_delta < fold_tau, got {} / {}".format(
                     self.fold_delta, self.fold_tau))
         self._check_pair_fold()
+        self._check_stage_inv_fold()
+
+    def _check_stage_inv_fold(self):
+        if not math.isfinite(float(self.lambda_stage_inv_fold)):
+            raise ValueError("lambda_stage_inv_fold must be finite, got {}".format(self.lambda_stage_inv_fold))
+        if self.stage_inv_fold_form not in FOLD_FORMS:
+            raise ValueError("stage_inv_fold_form must be one of {}, got {!r}".format(FOLD_FORMS,
+                                                                                      self.stage_inv_fold_form))
+        if not math.isfinite(float(self.stage_inv_fold_tau)):
+            raise ValueError("stage_inv_fold_tau must be finite, got {}".format(self.stage_inv_fold_tau))
+        if self.stage_inv_fold_form == "barrier":
+            if not float(self.stage_inv_fold_tau) > 0:
+                raise ValueError("the barrier stage inverse fold penalty needs stage_inv_fold_tau > 0, got {}".format(
+                    self.stage_inv_fold_tau))
+            if not 0 < float(self.stage_inv_fold_delta) < float(self.stage_inv_fold_tau):
+                raise ValueError("the barrier stage inverse fold penalty needs 0 < stage_inv_fold_delta < "
+                                 "stage_inv_fold_tau, got {} / {}".format(self.stage_inv_fold_delta,
+                                                                          self.stage_inv_fold_tau))
 
     def _check_pair_fold(self):
         if not math.isfinite(float(self.lambda_pair_fold)):

@@ -280,6 +280,81 @@ def test_probe_bad_stage_flags_exit_2(tmp_path, bad):
     assert "alloc_MiB" not in res.stdout
 
 
+# Inverse stage fold term (stage-inverse-fold design 3.6 / slurm/probe_memory.sh): (flags, label, recursive).
+STAGE_INV_VARIANTS = {
+    "stg_x2_aligned_inv": (STAGE_VARIANTS["stg_x2_aligned"][0] + " --lambda-stage-inv-fold 1",
+                           "svf2_nores+stg:aligned:inv", False),
+    "stg_v2_aligned_inv": (STAGE_VARIANTS["stg_v2_aligned"][0] + " --lambda-stage-inv-fold 1",
+                           "V2x2:full+stg:aligned:inv", True),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(STAGE_INV_VARIANTS))
+def test_probe_tiny_stage_inverse(device, tmp_path, variant):
+    """T-I12: both inverse-term probe variants run on the device (AMP on cuda): status ok, the weight in the record,
+    the ':inv' label in the records and the table."""
+    flags, label, recursive = STAGE_INV_VARIANTS[variant]
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + flags.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["lambda_stage_inv_fold"] == 1.0 and r["implicit_stage"] is True and r["stage_context"] == "aligned"
+        assert r["stage_train"] == "stage" and r["cascade"] == ("recursive" if recursive else "none")
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    pm = _probe_module()
+    assert all(pm._deform_label(r) == label for r in recs)
+    assert label in res.stdout
+
+
+def test_probe_stage_inverse_off(tmp_path):
+    """T-I12: without the term the record has lambda_stage_inv_fold 0.0 and the label no ':inv'."""
+    out = str(tmp_path / "probe.json")
+    flags = STAGE_VARIANTS["stg_x2_aligned"][0].split()
+    res = _probe(_SVF + flags + ["--n-list", "2", "--steps", "1", "--device", "cpu", "--out", out], tmp_path)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        (r,) = json.load(f)["records"]
+    assert r["status"] == "ok" and r["lambda_stage_inv_fold"] == 0.0
+    assert _probe_module()._deform_label(r) == "svf2_nores+stg:aligned" and ":inv" not in res.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    ["--svf-residual", "0", "--lambda-stage-inv-fold", "1"],                       # no --implicit-stage 1
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-inv-fold", "-1"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-inv-fold", "nan"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-inv-fold", "inf"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_stage_inverse_flags_exit_2(tmp_path, bad):
+    """T-I12: inverse-term flags the child cannot build exit 2 in the parent, before any child."""
+    out = tmp_path / "probe.json"
+    res = _probe(["--deformation", "svf_coarse"] + bad + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and "--lambda-stage-inv-fold" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+
+
+def test_probe_stage_inverse_labels():
+    """T-I12: ':inv' closes the '+stg:' suffix only with the term on; older records read as weight 0."""
+    pm = _probe_module()
+    stg = {"mlp": "fourier", "n": 32, "patches": 48, "k_points": 48 * 11 ** 3, "deformation": "svf_coarse",
+           "svf_factor": 2, "svf_residual": False, "implicit_stage": True, "stage_context": "aligned",
+           "stage_train": "stage", "stage_margin": 3}
+    assert pm._deform_label(stg) == "svf2_nores+stg:aligned"
+    assert pm._deform_label(dict(stg, lambda_stage_inv_fold=0.0)) == "svf2_nores+stg:aligned"
+    assert pm._deform_label(dict(stg, lambda_stage_inv_fold=1.0)) == "svf2_nores+stg:aligned:inv"
+    assert pm._deform_label(dict(stg, lambda_stage_inv_fold=1.0, stage_train="all", stage_margin=4)) == \
+        "svf2_nores+stg:aligned:all:m4:inv"
+    assert pm._deform_label(dict(stg, lambda_stage_inv_fold=1.0, cascade="recursive", passes=2,
+                                 recursive_grad="full")) == "V2x2:full+stg:aligned:inv"
+    assert pm._deform_label(dict(stg, implicit_stage=False, lambda_stage_inv_fold=1.0)) == "svf2_nores"
+
+
 def _probe_module():
     spec = importlib.util.spec_from_file_location("probe_memory_mod", SCRIPT)
     mod = importlib.util.module_from_spec(spec)

@@ -50,6 +50,11 @@
 #   stg_x2_aligned_all  svf2_nores + aligned context, mode all (joint)
 #   stg_v2_aligned      v2_full + aligned context, mode stage
 #   stg_v2_aligned_all  v2_full + aligned context, mode all (joint)
+# Inverse stage fold term variants (stage-inverse-fold design 3.6; base variant's flags +
+# --lambda-stage-inv-fold 1: exp(-w) is also integrated on the training lattices; the cost does not
+# depend on the weight):
+#   stg_x2_aligned_inv  stg_x2_aligned + --lambda-stage-inv-fold 1
+#   stg_v2_aligned_inv  stg_v2_aligned + --lambda-stage-inv-fold 1
 # (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
@@ -59,6 +64,7 @@
 #   VARIANTS="v1_f2_nores v1s1res_f2_nores v1_f2_res v1_f1_nores v1_f1_res v2_full v2_detach" N_LIST=4,8,16,24,32 P_LIST=48 MLPS=fourier sbatch --time=02:00:00 slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores svf2_nores_pf16 svf2_nores_pf32 v2_full v2_full_pf8 v2_full_pf16 v2_full_pf32" N_LIST=16,24,32 P_LIST=48 MLPS=fourier sbatch --time=01:30:00 --mem=64G slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores stg_x2_aligned stg_x2_same_voxel stg_x2_none stg_x2_aligned_m4 stg_x2_aligned_all v2_full stg_v2_aligned stg_v2_aligned_all" N_LIST=16,24,32,48,64 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_inv stg_v2_aligned stg_v2_aligned_inv" N_LIST=16,24,32,48 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -113,6 +119,8 @@ variant_flags() {
         stg_x2_aligned_all) echo "$(variant_flags svf2_nores) --implicit-stage 1 --stage-context aligned --stage-train all" ;;
         stg_v2_aligned) echo "$(variant_flags v2_full) --implicit-stage 1 --stage-context aligned --stage-train stage" ;;
         stg_v2_aligned_all) echo "$(variant_flags v2_full) --implicit-stage 1 --stage-context aligned --stage-train all" ;;
+        stg_x2_aligned_inv) echo "$(variant_flags stg_x2_aligned) --lambda-stage-inv-fold 1" ;;
+        stg_v2_aligned_inv) echo "$(variant_flags stg_v2_aligned) --lambda-stage-inv-fold 1" ;;
         *) return 1 ;;
     esac
 }

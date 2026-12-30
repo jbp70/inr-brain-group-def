@@ -300,6 +300,38 @@ def test_probe_memory_stage_variants():
     assert any(submit in ln for ln in header)
 
 
+PROBE_STAGE_INV_VARIANTS = {    # stage-inverse-fold design 3.6: variant -> base variant (+ --lambda-stage-inv-fold 1)
+    "stg_x2_aligned_inv": "stg_x2_aligned", "stg_v2_aligned_inv": "stg_v2_aligned",
+}
+
+
+def test_probe_memory_stage_inverse_variants():
+    """T-I12: every inverse-term variant of slurm/probe_memory.sh is its base variant's flags plus
+    ' --lambda-stage-inv-fold 1'; the header documents each and has the one-job submit line."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = sorted(set(PROBE_STAGE_INV_VARIANTS) | set(PROBE_STAGE_INV_VARIANTS.values()))
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    for v, base in PROBE_STAGE_INV_VARIANTS.items():
+        assert got[base] != "UNKNOWN", base
+        assert got[v] == got[base] + " --lambda-stage-inv-fold 1", v
+    assert got["stg_v2_aligned_inv"] == ("--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 "
+                                         "--lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad full "
+                                         "--svf-factor 2 --svf-residual 0 --implicit-stage 1 --stage-context aligned "
+                                         "--stage-train stage --lambda-stage-inv-fold 1")
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    for v in PROBE_STAGE_INV_VARIANTS:
+        assert any(ln.split()[1:2] == [v] for ln in header), v
+    submit = ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_inv '
+              'stg_v2_aligned stg_v2_aligned_inv" N_LIST=16,24,32,48 P_LIST=48 MLPS=fourier '
+              'EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh')
+    assert any(submit in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:

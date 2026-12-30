@@ -43,6 +43,11 @@ above, and the stage keys (no ``_identity`` / ``_coarse`` versions) on STAGE_VAL
 voxel-aligned lattices per group: ``stage_disp_mm`` (mean |s_i| at the inner points, mean over the
 groups) and ``stage_lattice_err_mm`` (max over subjects and inner points of |lattice_exp(w_i) - s_i|,
 the train / inference integration mismatch; max over the groups).
+Opt-in for implicit-stage models (``stage_folds``; stage-inverse-fold design 3.4), no ``_identity`` /
+``_coarse`` versions: ``stage_fold_pct`` / ``stage_neardet_pct`` (% of atlas-mask voxels with
+det J(id + s_i) <= 0 / <= 0.3) and ``stage_inv_fold_pct`` / ``stage_inv_neardet_pct`` (the same for the
+inverse stage map id + e_i = exp(-w_i)), with (s_i, e_i) the dense pair of `stage.StageFields.pair`, the
+det of ``fold_pct`` and the atlas mask of the final forward fields; mean over subjects, then groups.
 """
 import logging
 import math
@@ -69,6 +74,7 @@ SPAIR_METRICS = ("spair_dice", "spair_fold_pct", "inv_residual_mm")
 PARCEL_METRICS = ("parcel_pair_dice", "parcel_pair_dice_cortical", "parcel_tmpl_dice_loo",
                   "parcel_tmpl_dice_loo_cortical")
 PARCEL_SPAIR_METRICS = ("parcel_spair_dice", "parcel_spair_dice_cortical")
+STAGE_FOLD_METRICS = ("stage_fold_pct", "stage_neardet_pct", "stage_inv_fold_pct", "stage_inv_neardet_pct")
 NEARDET_TAUS = {"neardet_pct": 0.3, "neardet02_pct": 0.2}
 SIB_ROI_THRESHOLD = 1e-3
 INVERT_ITERS, INVERT_TOL = 50, 1e-4
@@ -326,7 +332,8 @@ class StageDense:
     fields phi_i / phi_i^-1, ``pass1_fwd`` / ``pass1_inv`` the pass-1 fields of a cascade (None for a
     single pass), ``parts`` the per-pass dense coarse fields [d_1, ..., d_K] (single pass [fwd_coarse]),
     ``fields`` the `stage.StageFields`, ``stage_metrics`` {stage_disp_mm, stage_lattice_err_mm} when
-    `stage_dense_fields` got a ``lattice`` (else None)."""
+    `stage_dense_fields` got a ``lattice`` (else None), ``det_s`` / ``det_e`` [N, X, Y, Z] float32 the dense
+    det J of id + s_i / id + e_i (`fields.jacobian_det_grid`) with ``stage_dets`` (else None)."""
     fwd: torch.Tensor
     inv: Optional[torch.Tensor]
     fwd_coarse: torch.Tensor
@@ -336,6 +343,8 @@ class StageDense:
     parts: list
     fields: Any
     stage_metrics: Optional[dict] = None
+    det_s: Optional[torch.Tensor] = None
+    det_e: Optional[torch.Tensor] = None
 
 
 def stage_val_lattice(images, grid, patch_size, margin, n_patches=STG.STAGE_VAL_PATCHES):
@@ -374,7 +383,7 @@ def _stage_lattice_metrics(sf, s_all, lattice):
 
 
 def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_chunk=None, encoder_chunk=None,
-                       cascade=None, inverses=False, lattice=None):
+                       cascade=None, inverses=False, lattice=None, stage_dets=False):
     """Dense fields of an implicit-stage model for a group images [N, 1, X, Y, Z] on ``device``
     (no grad; the caller sets eval mode) as a `StageDense` (design 5.2):
 
@@ -384,7 +393,9 @@ def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_
     * stage: ``model.stage.dense_fields(feats1, fwd_c, ...)``, per subject (s_i, e_i) =
       ``StageFields.pair(i)``, fwd_i = `stage.compose_forward(s_i, parts_i)` (training's association),
       inv_i = compose_mm(inv_c_i, e_i).
-    ``lattice`` (`stage_val_lattice`): also compute ``stage_metrics`` from the same pairs."""
+    ``lattice`` (`stage_val_lattice`): also compute ``stage_metrics`` from the same pairs.
+    ``stage_dets`` (stage-inverse-fold design 3.4): also keep det_s / det_e, the dense det J of the
+    same pairs (`fields.jacobian_det_grid` of s_i / e_i in voxels, the ``fold_pct`` rule)."""
     grid = grid if grid is not None else model.grid
     device = torch.device(device)
     with torch.no_grad():
@@ -415,6 +426,11 @@ def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_
         if lattice is not None:
             inner = lattice[0].to(device)
             s_lat = torch.empty((n, int(inner.shape[0]), 3), dtype=torch.float32, device=device)
+        det_s = det_e = None
+        if stage_dets:
+            sp = torch.tensor(grid.spacing, dtype=torch.float32, device=device)
+            det_s = torch.empty((n,) + tuple(grid.shape), dtype=torch.float32, device=device)
+            det_e = torch.empty_like(det_s)
         for i in range(n):
             s_i, e_i = sf.pair(i)
             fwd[i] = STG.compose_forward(s_i, [d[i] for d in parts], grid)
@@ -422,15 +438,35 @@ def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_
                 inv[i] = RC.compose_mm(inv_c[i], e_i, grid)
             if s_lat is not None:
                 s_lat[i] = s_i[inner[:, 0], inner[:, 1], inner[:, 2]]
+            if stage_dets:
+                det_s[i] = FL.jacobian_det_grid(s_i / sp)
+                det_e[i] = FL.jacobian_det_grid(e_i / sp)
             del s_i, e_i
         metrics = None
         if lattice is not None:
             metrics = _stage_lattice_metrics(sf, s_lat, (inner, lattice[1].to(device), lattice[2], lattice[3]))
-    return StageDense(fwd, inv, fwd_c, inv_c, p1f, p1i, parts, sf, metrics)
+    return StageDense(fwd, inv, fwd_c, inv_c, p1f, p1i, parts, sf, metrics, det_s, det_e)
+
+
+def stage_fold_metrics(images, fwd, det_s, det_e, grid):
+    """The opt-in stage fold keys of one group (stage-inverse-fold design 3.4): from det_s / det_e [N, X, Y, Z]
+    (`StageDense`, det J of id + s_i and id + e_i), over the atlas mask of the final forward fields fwd
+    [N, X, Y, Z, 3] mm (the `group_metrics` expression: voxels where >= 50 % of the warped images are > 0):
+    stage_fold_pct / stage_inv_fold_pct (`fields.folding_pct`) and stage_neardet_pct / stage_inv_neardet_pct
+    (det <= the ``neardet_pct`` threshold 0.3), each the NaN-skipping mean over subjects."""
+    n = int(images.shape[0])
+    imgs = images[:, 0] if images.dim() == 5 else images
+    atlas_mask = (FL.warp_linear(imgs, fwd, grid) > 0).sum(0) * 2 >= n
+    tau = NEARDET_TAUS["neardet_pct"]
+    out = {}
+    for key, det in (("stage", det_s), ("stage_inv", det_e)):
+        out[key + "_fold_pct"] = _mean_finite([FL.folding_pct(det[i], atlas_mask) for i in range(n)])
+        out[key + "_neardet_pct"] = _mean_finite([_pct_below(det[i], atlas_mask, tau) for i in range(n)])
+    return out
 
 
 def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk, encoder_chunk,
-                       cascade, subject_pairs, table, stage_lattice_cfg=None):
+                       cascade, subject_pairs, table, stage_lattice_cfg=None, stage_folds=False):
     """`validate` with a cascade, subject-space pair keys, parcel keys and / or an implicit stage
     (module docstring)."""
     grid = grid if grid is not None else model.grid
@@ -452,6 +488,7 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
         cache_coarse = bool(model.coarse_frozen)
         coarse = {m: [] for m in names}
         skeys = {"stage_disp_mm": [], "stage_lattice_err_mm": []}
+        fkeys = {m: [] for m in STAGE_FOLD_METRICS}
     per = {m: [] for m in names}
     ident = {m: [] for m in names}
     first = {m: [] for m in names}
@@ -472,7 +509,8 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
                 with torch.no_grad():
                     sd = stage_dense_fields(model, images, grid, device, point_chunk, subject_chunk, encoder_chunk,
                                             cascade, subject_pairs, lattice=stage_val_lattice(images, grid, k_lat,
-                                                                                              e_lat))
+                                                                                              e_lat),
+                                            stage_dets=stage_folds)
                     res = _field_metrics(images, labels, parc, sd.fwd, sd.inv, grid, n_classes, ncc_window,
                                          subject_pairs, table)
                     cached = g.coarse if cache_coarse else None
@@ -487,6 +525,10 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
                         coarse[m].append(rc[m])
                     for key in skeys:
                         skeys[key].append(sd.stage_metrics[key])
+                    if stage_folds:     # stage-inverse-fold design 3.4
+                        sfm = stage_fold_metrics(images, sd.fwd, sd.det_s, sd.det_e, grid)
+                        for key in STAGE_FOLD_METRICS:
+                            fkeys[key].append(sfm[key])
                     if cascade is not None:
                         r1 = _field_metrics(images, labels, parc, sd.pass1_fwd, sd.pass1_inv, grid, n_classes,
                                             ncc_window, subject_pairs, table)
@@ -551,12 +593,16 @@ def _validate_extended(model, groups, grid, device, ncc_window, n_classes, point
         d, e = skeys["stage_disp_mm"], skeys["stage_lattice_err_mm"]
         out["val/stage_disp_mm"] = sum(d) / len(d) if d else float("nan")
         out["val/stage_lattice_err_mm"] = max(e) if e else float("nan")
+        if stage_folds:
+            for key in STAGE_FOLD_METRICS:
+                v = fkeys[key]
+                out["val/" + key] = sum(v) / len(v) if v else float("nan")
     return out
 
 
 def validate(model, groups, grid=None, device=None, ncc_window=9, n_classes=19, point_chunk=131072,
              subject_chunk=None, encoder_chunk=None, cascade=None, subject_pairs=False, parcels=None,
-             stage_lattice=None):
+             stage_lattice=None, stage_folds=False):
     """Dense validation metrics averaged over ``groups`` (list of `ValGroup`): {'val/<m>': v,
     'val/<m>_identity': v}. The model is put in eval mode and restored afterwards.
     ``cascade`` (`cascade.CascadeRuntime` of ``model``), ``subject_pairs`` and ``parcels`` (a
@@ -564,13 +610,16 @@ def validate(model, groups, grid=None, device=None, ncc_window=9, n_classes=19, 
     the module docstring; with the defaults only today's keys are computed, by today's code.
     Implicit-stage models always take the extended path (``_coarse`` and stage keys); ``stage_lattice``
     (k, E) sets the patch size and margin of the stage keys' lattices (None: STAGE_VAL_PATCH_SIZE,
-    DEFAULT_MARGIN; ValueError for a model without a stage)."""
+    DEFAULT_MARGIN; ValueError for a model without a stage); ``stage_folds`` adds the STAGE_FOLD_METRICS
+    keys (ValueError for a model without a stage)."""
     has_stage = getattr(model, "stage", None) is not None
     if stage_lattice is not None and not has_stage:
         raise ValueError("stage_lattice is only for models with an implicit stage")
+    if stage_folds and not has_stage:
+        raise ValueError("stage_folds is only for models with an implicit stage")
     if has_stage or cascade is not None or subject_pairs or parcels is not None:
         return _validate_extended(model, groups, grid, device, ncc_window, n_classes, point_chunk, subject_chunk,
-                                  encoder_chunk, cascade, subject_pairs, parcels, stage_lattice)
+                                  encoder_chunk, cascade, subject_pairs, parcels, stage_lattice, bool(stage_folds))
     grid = grid if grid is not None else model.grid
     if device is None:
         device = next(model.parameters()).device

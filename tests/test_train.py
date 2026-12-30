@@ -776,3 +776,177 @@ def test_train_cli_implicit_stage_startup_errors(fine_export, stage1, tmp_path):
         assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
         assert "error:" in res.stderr
         assert not os.path.exists(str(run)), extra
+
+
+# ------------------------------------------------------------------ inverse stage fold term (stage-inverse-fold T-I11)
+INV_TRAIN_KEYS = ("loss_stage_inv_fold", "stage_inv_fold_frac", "stage_inv_neardet_frac", "stage_inv_reach_mm",
+                  "stage_inv_reach_over_frac")
+INV_LOSS_KEYS = ("lambda_stage_inv_fold", "stage_inv_fold_form", "stage_inv_fold_tau", "stage_inv_fold_delta")
+INV_VAL_KEYS = ("stage_fold_pct", "stage_neardet_pct", "stage_inv_fold_pct", "stage_inv_neardet_pct")
+# tau 1.5: both forms are active at every point of the tiny runs (det J ~ 1), so the term trains
+INV_FORMS = {
+    "hinge": (["--lambda-stage-inv-fold", "10", "--stage-inv-fold-tau", "1.5"],
+              {"lambda_stage_inv_fold": 10.0, "stage_inv_fold_form": "hinge", "stage_inv_fold_tau": 1.5,
+               "stage_inv_fold_delta": 0.02}, "weight 10, form hinge, tau 1.5;"),
+    "barrier": (["--lambda-stage-inv-fold", "20", "--stage-inv-fold-form", "barrier", "--stage-inv-fold-tau", "1.5",
+                 "--stage-inv-fold-delta", "0.05"],
+                {"lambda_stage_inv_fold": 20.0, "stage_inv_fold_form": "barrier", "stage_inv_fold_tau": 1.5,
+                 "stage_inv_fold_delta": 0.05}, "weight 20, form barrier, tau 1.5, delta 0.05;"),
+}
+INV_INFO = ("inverse stage fold term: %s det J of exp(-w) at the (k-2)^3 interior points of each inner lattice "
+            "(324 per step)")                                   # group 3 x 4 patches x (5 - 2)^3
+INV_NO_EFFECT = ("--stage-inv-fold-form / --stage-inv-fold-tau / --stage-inv-fold-delta have no effect with "
+                 "--lambda-stage-inv-fold 0")
+INV_BARRIER_TAU = "--stage-inv-fold-form barrier with the hinge default --stage-inv-fold-tau 0.05"
+
+
+@pytest.mark.parametrize("form", ["hinge", "barrier"])
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_train_cli_stage_inverse_fold(fine_export, stage1, tmp_path, name, form):
+    """T-I11: stage runs with the term train, validate (with --val-stage-folds at steps 0 and 2) and checkpoint; the
+    train records carry the 5 new keys, the val records the 4 new keys, config.json / last.pt / best.pt the 4
+    LossConfig settings; one INFO line, no WARNING of the term."""
+    flags, settings, info = INV_FORMS[form]
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, "--val-stage-folds",
+                 *_stage_args(name, init=stage1["nores"]), *flags)
+    _ok(res)
+    assert res.stderr.count(INV_INFO % info) == 1, res.stderr[-3000:]
+    assert INV_NO_EFFECT not in res.stderr and INV_BARRIER_TAU not in res.stderr
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["stage_nonfinite"] == 0
+        assert all(math.isfinite(r[k]) for k in INV_TRAIN_KEYS + ("loss_fold", "total"))
+        assert r["loss_stage_inv_fold"] > 0 and r["stage_inv_neardet_frac"] == 1.0
+        assert 0 <= r["stage_inv_fold_frac"] <= r["stage_inv_neardet_frac"] and r["stage_inv_reach_over_frac"] == 0.0
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    for v in val:
+        for m in INV_VAL_KEYS:
+            assert math.isfinite(v["val/" + m]) and "val/%s_coarse" % m not in v and "val/%s_identity" % m not in v
+        assert 0 <= v["val/stage_fold_pct"] <= v["val/stage_neardet_pct"] <= 100.0
+        assert 0 <= v["val/stage_inv_fold_pct"] <= v["val/stage_inv_neardet_pct"] <= 100.0
+    assert all(val[0]["val/" + m] == 0.0 for m in INV_VAL_KEYS)        # zero stage output layer at step 0
+    for c in (_config(run)["loss_config"], _ck(run)["loss_config"], _ck(run, "best.pt")["loss_config"]):
+        assert {k: c[k] for k in INV_LOSS_KEYS} == settings
+    args = _config(run)["args"]
+    assert args["val_stage_folds"] is True and args["lambda_stage_inv_fold"] == settings["lambda_stage_inv_fold"]
+
+
+@pytest.mark.parametrize("name,form", [("single", "hinge"), ("v2", "barrier")])
+def test_train_stage_inverse_resume_is_exact(fine_export, stage1, tmp_path, name, form):
+    """T-I11: with the term, --max-steps-this-run 2 then the same command == one uninterrupted 4-step run."""
+    args = ["--steps", "4", "--val-every", "0", "--ckpt-every", "100"] + _stage_args(name, init=stage1["nores"]) \
+        + INV_FORMS[form][0]
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total", "stage_disp_mm") + INV_TRAIN_KEYS:
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+    assert {k: sa["loss_config"][k] for k in INV_LOSS_KEYS} == INV_FORMS[form][1]
+
+
+def test_train_cli_stage_inverse_startup_errors(fine_export, stage1, tmp_path):
+    """T-I11 / design 5: every rule of the inverse term exits 2 with its message and leaves no run directory."""
+    st = _stage_args("single", init=stage1["nores"])
+    on = ["--lambda-stage-inv-fold", "1"]
+    cases = [
+        (NORES + on, "--lambda-stage-inv-fold is only for --implicit-stage 1"),
+        (NORES + ["--stage-inv-fold-form", "barrier", "--stage-inv-fold-tau", "0.3"],
+         "--stage-inv-fold-form / --stage-inv-fold-tau are only for --implicit-stage 1"),
+        (NORES + ["--stage-inv-fold-delta", "0.1"], "--stage-inv-fold-delta is only for --implicit-stage 1"),
+        (NORES + ["--val-stage-folds"], "--val-stage-folds is only for --implicit-stage 1"),
+        (st + ["--lambda-stage-inv-fold", "-1"], "loss weights must be >= 0"),
+        (st + ["--lambda-stage-inv-fold", "nan"], "lambda_stage_inv_fold must be finite"),
+        (st + on + ["--stage-inv-fold-form", "bogus"], "stage_inv_fold_form must be one of"),
+        (st + on + ["--stage-inv-fold-form", "barrier", "--stage-inv-fold-tau", "0.3", "--stage-inv-fold-delta", "0.3"],
+         "needs 0 < stage_inv_fold_delta < stage_inv_fold_tau"),
+        (st + on + ["--stage-inv-fold-form", "barrier", "--stage-inv-fold-tau", "0"], "needs stage_inv_fold_tau > 0"),
+        (st + on + ["--stage-inv-fold-tau", "nan"], "stage_inv_fold_tau must be finite"),
+        (st + on + ["--patch-size", "2"], "--lambda-stage-inv-fold > 0 needs --patch-size >= 3"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra
+
+
+def test_train_cli_stage_inverse_warnings(fine_export, stage1, tmp_path):
+    """T-I11: form / tau / delta at weight 0 log one WARNING and train without the term; the barrier with the hinge
+    default tau logs one WARNING and trains with it; the term alone silences the 'not regularised' WARNING."""
+    st = _stage_args("single", init=stage1["nores"])
+    run = tmp_path / "w0"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--stage-inv-fold-form", "barrier",
+                 "--stage-inv-fold-tau", "0.3")
+    _ok(res)
+    assert res.stderr.count(INV_NO_EFFECT) == 1 and "inverse stage fold term:" not in res.stderr
+    assert not any(k in _records(run, "train")[0] for k in INV_TRAIN_KEYS)
+    run = tmp_path / "barrier"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--lambda-stage-inv-fold", "1",
+                 "--stage-inv-fold-form", "barrier")
+    _ok(res)
+    assert res.stderr.count(INV_BARRIER_TAU) == 1 and INV_NO_EFFECT not in res.stderr
+    assert res.stderr.count(INV_INFO % "weight 1, form barrier, tau 0.05, delta 0.02;") == 1
+    assert all(k in _records(run, "train")[0] for k in INV_TRAIN_KEYS)
+    run = tmp_path / "inv_only"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--lambda-smooth", "0", "--lambda-fold",
+                 "0", "--lambda-stage-inv-fold", "1")
+    _ok(res)
+    assert "the stage displacement is not regularised" not in res.stderr
+    rec = _records(run, "train")[0]
+    assert "loss_smooth" not in rec and "loss_stage_inv_fold" in rec
+
+
+def test_train_cli_stage_without_inverse_has_no_new_keys(fine_export, stage1, tmp_path):
+    """T-I11: a stage run without the new flags logs none of the new train / val keys and no INFO line; its
+    loss_config holds the 4 settings at their defaults."""
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, *_stage_args("single", init=stage1["nores"]))
+    _ok(res)
+    assert "inverse stage fold term" not in res.stderr and INV_NO_EFFECT not in res.stderr
+    for r in _records(run, "train"):
+        assert not any(k in r for k in INV_TRAIN_KEYS), sorted(r)
+    for v in _records(run, "val"):
+        assert not any(k.startswith("val/stage_fold") or k.startswith("val/stage_neardet")
+                       or k.startswith("val/stage_inv") for k in v), sorted(v)
+    c = _ck(run)["loss_config"]
+    assert {k: c[k] for k in INV_LOSS_KEYS} == {"lambda_stage_inv_fold": 0.0, "stage_inv_fold_form": "hinge",
+                                                 "stage_inv_fold_tau": 0.05, "stage_inv_fold_delta": 0.02}
+    assert _config(run)["args"]["val_stage_folds"] is False
+
+
+def test_train_cli_stage_diagnostic_validation(fine_export, stage1, tmp_path):
+    """T-I11 / design 3.7 I0: a strict --init-from of a stage checkpoint with --val-at-start --max-steps-this-run 0
+    --val-stage-folds exits 0 and writes one step-0 val record whose existing keys equal the source run's final
+    val record (cpu, bitwise) plus the 4 stage fold keys."""
+    src = tmp_path / "src"
+    _ok(_train(fine_export, src, "--steps", "2", "--val-every", "2", "--val-subject-pairs",
+               *_stage_args("single", init=stage1["nores"])))
+    last = os.path.join(str(src), "ckpt", "last.pt")
+    diag = tmp_path / "diag"
+    res = _train(fine_export, diag, "--steps", "2", "--val-every", "2", "--val-subject-pairs", "--val-at-start",
+                 "--max-steps-this-run", "0", "--val-stage-folds", *_stage_args("single", init=last))
+    _ok(res)
+    assert "(strict): " in res.stderr and " 0 fresh" in res.stderr, res.stderr[-3000:]
+    (rec,) = _records(diag, "val")
+    ref = _records(src, "val")[-1]
+    assert rec["step"] == 0 and ref["step"] == 2
+    keys = [k for k in ref if k.startswith("val/")]
+    assert keys and set(rec) >= set(keys) | {"val/" + m for m in INV_VAL_KEYS}
+    for k in keys:
+        assert rec[k] == ref[k] or (math.isnan(rec[k]) and math.isnan(ref[k])), (k, rec[k], ref[k])
+    assert not any("val/" + m in ref for m in INV_VAL_KEYS)
+    assert _records(diag, "train") == [] and _ck(diag)["step"] == 0
+    assert not os.path.exists(os.path.join(str(diag), "ckpt", "best.pt"))

@@ -49,6 +49,16 @@ and fold penalty (--lambda-smooth / --lambda-fold) act on s = exp(w) - id. --sta
 config.json add ``stage`` (StageTrainConfig); resume needs the same --stage-train (else exit 2;
 margin / chunk may change). Validation adds <key>_coarse, stage_disp_mm and stage_lattice_err_mm.
 Not supported with the stage: --cascade frozen and --lambda-pair-fold (exit 2).
+
+Inverse stage fold term (stage-inverse-fold design 3; `losses.stage_inverse_fold`): with --implicit-stage 1,
+--lambda-stage-inv-fold W > 0 also integrates exp(-w) on the same lattices from the same decoded w and adds
+W x the fold penalty (--stage-inv-fold-form hinge | barrier, --stage-inv-fold-tau, --stage-inv-fold-delta) of
+det J of exp(-w) - id at the interior points of every inner lattice (needs --patch-size >= 3). Train records
+add loss_stage_inv_fold, stage_inv_fold_frac, stage_inv_neardet_frac, stage_inv_reach_mm and
+stage_inv_reach_over_frac. Weight 0 (default) integrates and logs nothing extra. --val-stage-folds adds the
+dense fold keys of both stage maps (val/stage_fold_pct, stage_neardet_pct, stage_inv_fold_pct,
+stage_inv_neardet_pct). Without --implicit-stage 1, a non-default --*stage-inv-fold* value or
+--val-stage-folds exits 2.
 """
 import argparse
 import json
@@ -72,7 +82,7 @@ from .coords import Grid, coarse_shape, sample_volume
 from .deformation import DEFORMATION_MODELS, DeformationParts
 from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatchSampler, GroupDataset,
                      case_files, default_workers, load_fg_mask, make_loader, read_manifest)
-from .losses import LossConfig, compute_losses
+from .losses import LossConfig, compute_losses, stage_inverse_fold
 from .model import ModelConfig, build_model
 from .parcels import LUT_NAME, read_label_table
 from .sampling import PatchSampler, sample_labels_onehot
@@ -134,6 +144,8 @@ class Trainer:
                 raise ValueError(STG.unsupported_message(model.cfg, "--lambda-pair-fold"))
         elif stage_cfg is not None:
             raise ValueError("stage_cfg is only for models with an implicit stage")
+        if float(loss_cfg.lambda_stage_inv_fold) > 0 and not has_stage:
+            raise ValueError("lambda_stage_inv_fold > 0 needs an implicit-stage model (--implicit-stage 1)")
         self.stage_cfg = stage_cfg
         # cascade.CascadeRuntime or None. Its frozen stage is a separate model, so the optimizer
         # below (over model.parameters()) never sees it.
@@ -218,6 +230,10 @@ class Trainer:
             for key, term in extra.items():
                 losses["total"] = losses["total"] + float(self.loss_cfg.lambda_smooth_coarse) * term
                 losses[key] = term
+        if staged and float(self.loss_cfg.lambda_stage_inv_fold) > 0:   # inverse stage fold term (design 3.1)
+            inv = stage_inverse_fold(parts.inv_disp, patch_shape, self.sampler.patch_spacing, self.loss_cfg)
+            losses["total"] = losses["total"] + float(self.loss_cfg.lambda_stage_inv_fold) * inv["loss_stage_inv_fold"]
+            losses.update(inv)
         if self.pair_fold is not None:       # pair-map fold term, after the template losses (NFR2)
             pf = self.pair_fold(images, step, flips, pass_fields)
             losses["total"] = losses["total"] + float(self.loss_cfg.lambda_pair_fold) * pf["loss_pair_fold"]
@@ -254,8 +270,11 @@ class Trainer:
         `CascadeRuntime.stage_coarse`; stage displacement s = exp(w) - id at the inner points
         (`ImplicitStage.train_maps` on the enlarged lattices of `PatchSampler.sample_stage`);
         phi = `stage.chain_points_from(us, factor, x + s)` (T_i(x) = phi_i(x + s_i(x))) and parts =
-        DeformationParts(phi, s, u_K, spacing), so the lattice regularisers act on s. ``stats``: the
-        stage stats of `train_maps` plus, for a cascade, its pass stats."""
+        DeformationParts(phi, s, u_K, spacing), so the lattice regularisers act on s. With the inverse
+        stage fold term on (--lambda-stage-inv-fold > 0; stage-inverse-fold design 3.1),
+        `ImplicitStage.train_maps_pair` also gives e = exp(-w) - id at the same points (parts.inv_disp).
+        ``stats``: the stage stats of `train_maps` / `train_maps_pair` plus, for a cascade, its pass
+        stats."""
         model, dfm = self.model, self.model.deformation
         frozen = self.stage_cfg.train == "stage"
         if self.cascade is None:
@@ -267,11 +286,16 @@ class Trainer:
             feats1, us, extra, stats = self.cascade.stage_coarse(images, self.amp, frozen)
         x, patch_shape, x_enl, enl_shape = self.sampler.sample_stage(step, flips, device=self.device)
         factor = dfm._int_factor()
-        s_stage, sstats = model.stage.train_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape,
-                                                 self.stage_cfg.chunk)
+        if float(self.loss_cfg.lambda_stage_inv_fold) > 0:      # exp(-w) from the same decode
+            s_stage, e_stage, sstats = model.stage.train_maps_pair(feats1, us, factor, x, x_enl, patch_shape,
+                                                                   enl_shape, self.stage_cfg.chunk)
+        else:
+            s_stage, sstats = model.stage.train_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape,
+                                                     self.stage_cfg.chunk)
+            e_stage = None
         del feats1
         phi = STG.chain_points_from(us, factor, x.to(s_stage.dtype)[None] + s_stage, model.grid)
-        parts = DeformationParts(phi, s_stage, us[-1], dfm._int_spacing())
+        parts = DeformationParts(phi, s_stage, us[-1], dfm._int_spacing(), inv_disp=e_stage)
         stats = dict(stats)
         stats.update(sstats)
         return x, patch_shape, phi, parts, extra, stats
@@ -386,6 +410,9 @@ def build_parser():
     a("--val-at-start", action="store_true", help="fresh run: validate once at step 0 (best.pt not updated)")
     a("--val-parcels", default="none", metavar="SET",
       help="parcel Dice keys with labels_<SET>.npy and <export_root>/%s (none = off)" % LUT_NAME)
+    a("--val-stage-folds", action="store_true",
+      help="--implicit-stage 1: add val/stage_fold_pct, stage_neardet_pct, stage_inv_fold_pct, stage_inv_neardet_pct "
+           "(dense det J of exp(+-w))")
     # LossConfig: every field as --<name with dashes>
     for f in dc_fields(LossConfig):
         a("--" + f.name.replace("_", "-"), type=type(getattr(lc, f.name)), default=getattr(lc, f.name))
@@ -432,14 +459,23 @@ def check_cascade_args(args, cfg):
 
 
 STAGE_ONLY_FLAGS = ("stage_context", "stage_steps", "stage_margin", "stage_train", "stage_chunk")
+# LossConfig fields of the inverse stage fold term (stage-inverse-fold design 3.2): stage-only when not default
+STAGE_INV_FOLD_FIELDS = ("lambda_stage_inv_fold", "stage_inv_fold_form", "stage_inv_fold_tau", "stage_inv_fold_delta")
 
 
 def check_stage_args(args, cfg):
-    """Command-level implicit-stage checks (implicit-group-stage design 8.1); raises ValueError.
-    Returns the run's `stage.StageTrainConfig`, or None without --implicit-stage 1. The ModelConfig
-    rules (svf_coarse, no residual, steps, factor, isotropic spacing) are checked by
-    `model_config_from_args`, the pair-fold term by `pairfold.check_supported`."""
+    """Command-level implicit-stage checks (implicit-group-stage design 8.1, stage-inverse-fold design 5);
+    raises ValueError. Returns the run's `stage.StageTrainConfig`, or None without --implicit-stage 1.
+    The ModelConfig rules (svf_coarse, no residual, steps, factor, isotropic spacing) are checked by
+    `model_config_from_args`, the pair-fold term by `pairfold.check_supported`, the inverse stage fold
+    settings by `LossConfig`. The --*stage-inv-fold* flags count as given when they differ from the
+    LossConfig defaults (auto-generated flags always carry a value)."""
     given = ["--" + f.replace("_", "-") for f in STAGE_ONLY_FLAGS if getattr(args, f, None) is not None]
+    lc = LossConfig()
+    given += ["--" + f.replace("_", "-") for f in STAGE_INV_FOLD_FIELDS
+              if getattr(args, f, getattr(lc, f)) != getattr(lc, f)]
+    if getattr(args, "val_stage_folds", False):
+        given.append("--val-stage-folds")
     if not args.implicit_stage:
         if given:
             raise ValueError("%s %s only for --implicit-stage 1" % (" / ".join(given),
@@ -466,6 +502,9 @@ def check_stage_args(args, cfg):
     if any(half < (k - 1) / 2.0 * h + margin * h for half in grid.half_extent_mm()):
         raise ValueError("patch of %d plus 2 x margin %d does not fit the grid %s (--patch-size / --stage-margin)"
                          % (k, margin, tuple(grid.shape)))
+    if float(getattr(args, "lambda_stage_inv_fold", 0.0)) > 0 and k < 3:
+        raise ValueError("--lambda-stage-inv-fold > 0 needs --patch-size >= 3 (the Jacobian needs interior lattice "
+                         "points), got %d" % k)
     if train == "all" and args.cascade == "recursive" and (args.recursive_grad or "full") == "detach":
         raise ValueError("--stage-train all needs --recursive-grad full (with detach pass 1, which carries the "
                          "feature heads, has no graph)")
@@ -620,10 +659,22 @@ def run(argv=None):
         if stage_cfg.train == "all" and args.init_from is None and not os.path.isfile(
                 os.path.join(os.path.abspath(args.run_dir), "ckpt", "last.pt")):
             log.warning("--stage-train all without --init-from: the coarse model and the stage train from scratch")
-        if loss_cfg.lambda_smooth == 0 and loss_cfg.lambda_fold == 0:
+        if loss_cfg.lambda_smooth == 0 and loss_cfg.lambda_fold == 0 and loss_cfg.lambda_stage_inv_fold == 0:
             log.warning("--lambda-smooth 0 and --lambda-fold 0: the stage displacement is not regularised")
         if stage_cfg.train == "stage" and args.cascade == "recursive":
             log.info("--recursive-grad has no effect with --stage-train stage (the coarse passes carry no graph)")
+        lc0 = LossConfig()                  # inverse stage fold term (stage-inverse-fold design 3.2, 5)
+        if loss_cfg.lambda_stage_inv_fold == 0:
+            if any(getattr(loss_cfg, f) != getattr(lc0, f) for f in STAGE_INV_FOLD_FIELDS[1:]):
+                log.warning("--stage-inv-fold-form / --stage-inv-fold-tau / --stage-inv-fold-delta have no effect "
+                            "with --lambda-stage-inv-fold 0")
+        else:
+            k = args.patch_size
+            log.info("inverse stage fold term: weight %g, form %s, tau %g%s; det J of exp(-w) at the (k-2)^3 interior "
+                     "points of each inner lattice (%d per step)", loss_cfg.lambda_stage_inv_fold,
+                     loss_cfg.stage_inv_fold_form, loss_cfg.stage_inv_fold_tau,
+                     ", delta %g" % loss_cfg.stage_inv_fold_delta if loss_cfg.stage_inv_fold_form == "barrier"
+                     else "", args.group_size * args.patches * (k - 2) ** 3)
     if loss_cfg.fold_form == "barrier" and loss_cfg.fold_tau == LossConfig().fold_tau:
         log.warning("--fold-form barrier with the hinge default --fold-tau %g: the barrier's margin zone is "
                     "(%g, %g); the design's barrier uses --fold-tau 0.3", loss_cfg.fold_tau, loss_cfg.fold_delta,
@@ -631,6 +682,11 @@ def run(argv=None):
     if loss_cfg.pair_fold_form == "barrier" and loss_cfg.pair_fold_tau == LossConfig().pair_fold_tau:
         log.warning("--pair-fold-form barrier with the hinge default --pair-fold-tau %g: the barrier's margin zone "
                     "is (%g, %g)", loss_cfg.pair_fold_tau, loss_cfg.pair_fold_delta, loss_cfg.pair_fold_tau)
+    if (loss_cfg.lambda_stage_inv_fold > 0 and loss_cfg.stage_inv_fold_form == "barrier"
+            and loss_cfg.stage_inv_fold_tau == LossConfig().stage_inv_fold_tau):
+        log.warning("--stage-inv-fold-form barrier with the hinge default --stage-inv-fold-tau %g: the barrier's margin "
+                    "zone is (%g, %g); the first test runs use --stage-inv-fold-tau 0.3", loss_cfg.stage_inv_fold_tau,
+                    loss_cfg.stage_inv_fold_delta, loss_cfg.stage_inv_fold_tau)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
     last_path, best_path = os.path.join(ckpt_dir, "last.pt"), os.path.join(ckpt_dir, "best.pt")
@@ -907,6 +963,8 @@ def run(argv=None):
             f.write(json.dumps(rec, sort_keys=True) + "\n")
 
     val_kw = {} if stage_cfg is None else {"stage_lattice": (args.patch_size, stage_cfg.margin)}
+    if args.val_stage_folds:            # implies the stage (check_stage_args); stage-inverse-fold design 3.4
+        val_kw["stage_folds"] = True
 
     def run_validation(update_best=True):
         nonlocal best

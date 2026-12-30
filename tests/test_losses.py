@@ -10,6 +10,7 @@ from inrgroup.deformation import DeformationParts
 from inrgroup.losses import (LossConfig, compute_losses, fold_barrier, fold_elementwise, fold_penalty,
                              jacobian_det_patches, pair_dice, pair_index, pair_lncc, patch_lncc, smoothness_grid,
                              smoothness_patches, soft_dice_points, template_dice_loo, template_lncc_loo)
+from inrgroup.losses import STAGE_INV_KEYS, fold_term, stage_inverse_fold
 from inrgroup.sampling import PatchSampler
 
 GRID = Grid((16, 18, 14), 1.0)
@@ -567,3 +568,113 @@ def test_fold_elementwise_equals_fold_forms(device):
         assert bool((e[z >= 0.3] == 0).all())
     with pytest.raises(ValueError, match="fold form"):
         fold_elementwise(det, "bogus", 0.3, 0.02)
+
+
+# ------------------------------------------------------------------ inverse stage fold term (stage-inverse-fold 3.1-3.2)
+STAGE_INV_DEFAULTS = dict(lambda_stage_inv_fold=0.0, stage_inv_fold_form="hinge", stage_inv_fold_tau=0.05,
+                          stage_inv_fold_delta=0.02)
+
+
+def test_stage_inv_fold_config_defaults_and_round_trip():
+    """T-I10: defaults, position right after fold_delta (before lambda_smooth_coarse), round trip, and a
+    loss_config of an older checkpoint (without the 4 keys) loads with the defaults."""
+    cfg = LossConfig()
+    for key, value in STAGE_INV_DEFAULTS.items():
+        assert getattr(cfg, key) == value and type(getattr(cfg, key)) is type(value), key
+    names = list(cfg.to_dict())
+    i = names.index("fold_delta")
+    assert names[i + 1:i + 5] == list(STAGE_INV_DEFAULTS) and names[i + 5] == "lambda_smooth_coarse"
+    cfg = LossConfig(lambda_stage_inv_fold=20.0, stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3,
+                     stage_inv_fold_delta=0.05)
+    assert LossConfig.from_dict(cfg.to_dict()) == cfg
+    old = LossConfig().to_dict()
+    for key in STAGE_INV_DEFAULTS:
+        del old[key]
+    assert LossConfig.from_dict(old) == LossConfig()
+
+
+@pytest.mark.parametrize("bad, match", [
+    (dict(lambda_stage_inv_fold=-1.0), "loss weights"),
+    (dict(lambda_stage_inv_fold=float("nan")), "lambda_stage_inv_fold must be finite"),
+    (dict(lambda_stage_inv_fold=float("inf")), "lambda_stage_inv_fold must be finite"),
+    (dict(stage_inv_fold_form="bogus"), "stage_inv_fold_form must be one of"),
+    (dict(stage_inv_fold_tau=float("nan")), "stage_inv_fold_tau must be finite"),
+    (dict(stage_inv_fold_tau=float("inf")), "stage_inv_fold_tau must be finite"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.0), "needs stage_inv_fold_tau > 0"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=-0.3, stage_inv_fold_delta=-0.5),
+     "needs stage_inv_fold_tau > 0"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_inv_fold_delta=0.3), "stage_inv_fold_delta"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_inv_fold_delta=0.5), "stage_inv_fold_delta"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_inv_fold_delta=0.0), "stage_inv_fold_delta"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_inv_fold_delta=float("nan")),
+     "stage_inv_fold_delta"),
+    (dict(stage_inv_fold_form="barrier", stage_inv_fold_delta=0.05), "stage_inv_fold_delta")])
+def test_stage_inv_fold_config_rejections(bad, match):
+    with pytest.raises(ValueError, match=match):
+        LossConfig(**bad)
+
+
+def test_stage_inv_fold_config_accepts():
+    LossConfig(stage_inv_fold_tau=0.0, stage_inv_fold_delta=0.5)        # the hinge ignores the delta
+    LossConfig(stage_inv_fold_tau=-1.0, stage_inv_fold_delta=float("nan"))
+    LossConfig(stage_inv_fold_tau=2.0)                                   # no upper bound (the tests use 2.0)
+    LossConfig(stage_inv_fold_form="barrier")                            # tau 0.05 / delta 0.02 is valid
+    LossConfig(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_inv_fold_delta=0.02,
+               lambda_stage_inv_fold=1e6)
+    # the forward settings stay independent
+    cfg = LossConfig(fold_form="barrier", fold_tau=0.3, stage_inv_fold_form="hinge", stage_inv_fold_tau=0.05)
+    assert (cfg.fold_form, cfg.fold_tau, cfg.stage_inv_fold_form, cfg.stage_inv_fold_tau) == ("barrier", 0.3, "hinge",
+                                                                                              0.05)
+
+
+def test_fold_term_equals_fold_forms(device):
+    det = torch.tensor([-2.0, -0.3, 0.0, 0.005, 0.02, 0.03, 0.05, 0.1, 0.29, 0.3, 0.31, 1.0, 2.5],
+                       dtype=torch.float64, device=device)
+    det = torch.cat([det, torch.linspace(-1.0, 1.5, 101, dtype=torch.float64, device=device)])
+    for dt in (torch.float64, torch.float32):
+        z = det.to(dt)
+        for tau in (0.05, 0.3, 2.0):
+            assert torch.equal(fold_term(z, "hinge", tau, 0.02), fold_penalty(z, tau))
+        for tau, delta in ((0.3, 0.02), (2.0, 0.5)):
+            assert torch.equal(fold_term(z, "barrier", tau, delta), fold_barrier(z, tau, delta))
+    with pytest.raises(ValueError, match="fold form"):
+        fold_term(det, "bogus", 0.3, 0.02)
+
+
+def test_stage_inverse_fold_affine(device):
+    """T-I10: affine e with a known det J: hinge / barrier values and both fractions; only the loss carries a
+    gradient; the identity gives 0; the term equals compute_losses' forward term on the same field."""
+    e, shape = _affine_patch_field(device, [[0.1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.5, -1.0, 0.0])   # det 0.1
+    out = stage_inverse_fold(e, shape, 1.0, LossConfig(stage_inv_fold_tau=0.3))
+    assert set(out) == set(STAGE_INV_KEYS) and all(v.dim() == 0 for v in out.values())
+    assert out["loss_stage_inv_fold"].item() == pytest.approx(0.2, rel=1e-5)
+    assert out["stage_inv_neardet_frac"].item() == 1.0 and out["stage_inv_fold_frac"].item() == 0.0
+    cfg = LossConfig(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3)
+    assert stage_inverse_fold(e, shape, 1.0, cfg)["loss_stage_inv_fold"].item() == pytest.approx(math.log(3.0), rel=1e-5)
+    assert stage_inverse_fold(e, shape, 1.0, LossConfig())["stage_inv_neardet_frac"].item() == 0.0    # tau 0.05
+    # spacing: the same map sampled at 2 mm has the same det
+    e2, shape2 = _affine_patch_field(device, [[0.1, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0], spacing=2.0)
+    assert stage_inverse_fold(e2, shape2, 2.0, LossConfig(stage_inv_fold_tau=0.3))["loss_stage_inv_fold"].item() == \
+        pytest.approx(0.2, rel=1e-5)
+    # a fold (mirror, det -1)
+    e, shape = _affine_patch_field(device, [[-1.0, 0, 0], [0, 1, 0], [0, 0, 1]], [0.0, 0.0, 0.0])
+    e = e.clone().requires_grad_(True)
+    out = stage_inverse_fold(e, shape, 1.0, LossConfig())
+    assert out["loss_stage_inv_fold"].item() == pytest.approx(1.05, abs=1e-5)
+    assert out["stage_inv_fold_frac"].item() == 1.0 and out["stage_inv_neardet_frac"].item() == 1.0
+    assert out["loss_stage_inv_fold"].requires_grad
+    assert not out["stage_inv_fold_frac"].requires_grad and not out["stage_inv_neardet_frac"].requires_grad
+    out["loss_stage_inv_fold"].backward()
+    assert e.grad is not None and float(e.grad.abs().max()) > 0
+    # the identity: zero; the forward term of compute_losses on the same field: the same values
+    zero = torch.zeros_like(e.detach())
+    assert all(v.item() == 0.0 for v in stage_inverse_fold(zero, shape, 1.0, LossConfig()).values())
+    d = e.detach()
+    for form, tau in (("hinge", 0.05), ("barrier", 0.3)):
+        cfg = LossConfig(ncc_window=3, fold_form=form, fold_tau=tau, stage_inv_fold_form=form, stage_inv_fold_tau=tau)
+        fwd = compute_losses(torch.rand(2, d.shape[1], device=device), torch.full((2, d.shape[1], 3), 1 / 3,
+                                                                                    device=device), d, shape, 1.0, cfg)
+        inv = stage_inverse_fold(d, shape, 1.0, cfg)
+        assert torch.equal(fwd["loss_fold"], inv["loss_stage_inv_fold"]) and torch.equal(fwd["fold_frac"],
+                                                                                          inv["stage_inv_fold_frac"])
+        assert torch.equal(fwd["neardet_frac"], inv["stage_inv_neardet_frac"])

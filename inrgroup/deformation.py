@@ -46,11 +46,14 @@ class DeformationParts:
     ``maps``: T_i(x) [N, K, 3] mm; ``reg_disp``: the displacement the lattice regularisers act on
     [N, K, 3] mm (d = maps - x by default, the residual r for ``svf_coarse``, None if there is
     none); ``coarse_disp``: the integrated coarse displacement [N, 3, X', Y', Z'] mm (None if the
-    model has no coarse field); ``coarse_spacing``: its grid spacing (mm per axis)."""
+    model has no coarse field); ``coarse_spacing``: its grid spacing (mm per axis); ``inv_disp``: the
+    displacement of the inverse stage map exp(-w) - id [N, K, 3] mm at the same points (implicit stage
+    with the inverse fold term, set by `train.Trainer._stage_maps`; None otherwise)."""
     maps: torch.Tensor
     reg_disp: Optional[torch.Tensor] = None
     coarse_disp: Optional[torch.Tensor] = None
     coarse_spacing: Optional[Tuple[float, float, float]] = None
+    inv_disp: Optional[torch.Tensor] = None
 
 
 class DeformationModel(nn.Module):

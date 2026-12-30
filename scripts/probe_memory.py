@@ -48,6 +48,12 @@ the memory). Only svf_coarse without the residual (--svf-residual 0), --svf-step
 --recursive-grad detach. Records gain implicit_stage, stage_context, stage_margin, stage_train and
 stage_chunk (None without the stage); the label gets '+stg:<context>[:all][:m<E>]' (':m<E>' only
 for E != 3). Older records read as no stage.
+
+Inverse stage fold term (stage-inverse-fold design 3.6): --lambda-stage-inv-fold W > 0 (finite; needs
+--implicit-stage 1, checked in the parent) goes into the stage child's LossConfig with the default form,
+tau and delta (they do not change the cost): the child also integrates exp(-w) on the training lattices.
+Records gain lambda_stage_inv_fold (always; 0.0 without the term); the label gets ':inv' at the end of
+the '+stg:' suffix. Older records read as weight 0.
 """
 import argparse
 import json
@@ -120,6 +126,8 @@ def build_parser():
     a("--stage-train", default="stage", choices=STAGE_TRAIN_MODES,
       help="stage = random coarse model frozen (no init); all = joint")
     a("--stage-chunk", type=int, default=1, help="subjects per checkpointed stage decode chunk")
+    a("--lambda-stage-inv-fold", type=float, default=0.0,
+      help="--implicit-stage 1: inverse stage fold term weight (0 = off; the cost does not depend on the weight)")
     a("--device", default="cuda")
     a("--memory-fraction", type=float, default=None)
     a("--timeout", type=float, default=1800.0, help="seconds per configuration")
@@ -142,7 +150,7 @@ def _record(args, mlp, n, patches):
             "stage1_residual": bool(args.stage1_residual) if args.cascade == "frozen" else None,
             "lambda_pair_fold": args.lambda_pair_fold, "pair_fold_pairs": args.pair_fold_pairs,
             "pair_fold_patches": args.pair_fold_patches, "pair_fold_patch_size": args.pair_fold_patch_size,
-            "pair_fold_chunk": args.pair_fold_chunk}
+            "pair_fold_chunk": args.pair_fold_chunk, "lambda_stage_inv_fold": args.lambda_stage_inv_fold}
     stg = bool(args.implicit_stage)
     rec.update(implicit_stage=stg, stage_context=args.stage_context if stg else None,
                stage_margin=args.stage_margin if stg else None, stage_train=args.stage_train if stg else None,
@@ -174,6 +182,16 @@ def _stage_errors(args):
     if args.stage_train == "all" and args.cascade == "recursive" and args.recursive_grad == "detach":
         errs.append("--stage-train all needs --recursive-grad full")
     return errs
+
+
+def _stage_inv_fold_errors(args):
+    """Messages for an inverse stage fold weight the child cannot build (checked in the parent, exit 2)."""
+    w = args.lambda_stage_inv_fold
+    if not math.isfinite(w) or w < 0:
+        return ["--lambda-stage-inv-fold must be finite and >= 0, got %r" % w]
+    if w > 0 and not args.implicit_stage:
+        return ["--lambda-stage-inv-fold needs --implicit-stage 1"]
+    return []
 
 
 def _pair_fold_errors(args):
@@ -310,7 +328,8 @@ def single(args):
             trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0, steps=max(1, args.steps),
                               amp=args.amp, flip_prob=0.5, cascade=runtime, pair_fold=term)
         else:
-            loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse)
+            inv_kw = {"lambda_stage_inv_fold": args.lambda_stage_inv_fold} if args.implicit_stage else {}
+            loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse, **inv_kw)
             trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
                               steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime, **stage_kw)
         gen = torch.Generator(device=device).manual_seed(0)
@@ -369,7 +388,7 @@ def _run_child(args, mlp, n, patches):
            "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk),
            "--implicit-stage", str(int(args.implicit_stage)), "--stage-context", args.stage_context,
            "--stage-margin", str(args.stage_margin), "--stage-train", args.stage_train,
-           "--stage-chunk", str(args.stage_chunk)]
+           "--stage-chunk", str(args.stage_chunk), "--lambda-stage-inv-fold", repr(float(args.lambda_stage_inv_fold))]
     for k in ("enc_widths", "feature_scales"):
         if getattr(args, k) is not None:
             cmd += ["--" + k.replace("_", "-"), ",".join(str(v) for v in getattr(args, k))]
@@ -408,14 +427,16 @@ def _deform_label(r):
     """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
     cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
     V2x<K>:<grad> (recursive). With the pair-map fold term on, '+pf<pairs>' (requested pairs) is
-    appended; with the implicit stage '+stg:<context>[:all][:m<E>]' (':all' for mode all, ':m<E>'
-    for a margin other than 3). Older records read as plain (and as weight 0, no stage)."""
+    appended; with the implicit stage '+stg:<context>[:all][:m<E>][:inv]' (':all' for mode all, ':m<E>'
+    for a margin other than 3, ':inv' with the inverse stage fold term). Older records read as plain
+    (and as weight 0, no stage)."""
     cascade = r.get("cascade") or "none"
     pf = "+pf%s" % r.get("pair_fold_pairs") if (r.get("lambda_pair_fold") or 0) > 0 else ""
     if r.get("implicit_stage"):
         margin = r.get("stage_margin")
-        pf += "+stg:%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
-                               ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "")
+        pf += "+stg:%s%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
+                                 ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "",
+                                 ":inv" if (r.get("lambda_stage_inv_fold") or 0) > 0 else "")
     if cascade == "recursive":
         return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full") + pf
     d = r.get("deformation") or "centered_disp"
@@ -444,7 +465,7 @@ def table(records):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    errs = _cascade_errors(args) + _pair_fold_errors(args) + _stage_errors(args)
+    errs = _cascade_errors(args) + _pair_fold_errors(args) + _stage_errors(args) + _stage_inv_fold_errors(args)
     if errs:
         parser.error("; ".join(errs))
     if args.single:
