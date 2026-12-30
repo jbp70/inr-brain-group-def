@@ -17,7 +17,9 @@ squarings: in training on enlarged, voxel-aligned patch lattices (`lattice_exp`,
 in dense evaluation on the template grid (`StageFields.pair`, `recenter.exp_pair`). Both paths decode
 with the one formula `ImplicitStage._decode`. With the inverse stage fold term on (stage-inverse-fold
 design 3.1), training also integrates exp(-w) on the same lattices from the same decoded w
-(`inner_lattice_maps`, `ImplicitStage.train_maps_pair`).
+(`inner_lattice_maps`, `ImplicitStage.train_maps_pair`); the composed stage fold term
+(stage-composed-fold design 5, `inrgroup.stagefold`) reads both maps on the whole enlarged lattices
+(`enlarged_lattice_maps`, `ImplicitStage.train_maps_enlarged`).
 
 Conventions: points and displacements in centred mm (`coords`); lattice fields [B, 3, k', k', k']
 with lattice axis a = world axis a (the `sampling.PatchSampler` order); dense fields [X, Y, Z, 3].
@@ -153,6 +155,33 @@ def lattice_exp(w, h, steps, checkpoint=False):
         return u * s, reach * h
 
 
+def enlarged_lattice_maps(w, enl_shape, h, steps, inverse=False):
+    """Stage maps on the whole enlarged lattices (stage-composed-fold design 6): ``w`` [N, P k'^3, 3] mm the
+    centred stage velocity on the enlarged lattices (the order of `PatchSampler.sample_stage`'s x_enl),
+    ``enl_shape`` (P, k', k', k'), lattice spacing ``h`` mm, ``steps`` squarings. Returns (s_enl, e_enl,
+    reach_s, reach_e): s_enl = exp(w) - id [N P, 3, k', k', k'] mm (`lattice_exp` of w reshaped to
+    [N P, 3, k', k', k'], row = subject x P + lattice, per-squaring checkpoints), e_enl = exp(-w) - id from
+    `lattice_exp(-wl)` on the same lattices with the same rule (None unless ``inverse``), reach_s / reach_e
+    [N P] mm (detached; reach_e None unless ``inverse``). The forward call is the same with and without
+    ``inverse`` and runs first."""
+    p, k2 = int(enl_shape[0]), int(enl_shape[1])
+    n = int(w.shape[0])
+    wl = w.reshape(n * p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3)
+    s_enl, reach_s = lattice_exp(wl, h, steps, checkpoint=True)
+    e_enl = reach_e = None
+    if inverse:
+        e_enl, reach_e = lattice_exp(-wl, h, steps, checkpoint=True)
+    return s_enl, e_enl, reach_s, reach_e
+
+
+def crop_inner(f_enl, n, patch_shape, enl_shape):
+    """The inner points of enlarged lattice maps f_enl [N P, 3, k', k', k'] -> [N, P k^3, 3] in the order of
+    `PatchSampler.sample_stage`'s x (the inner k^3 block of every lattice, C order)."""
+    p, k = int(patch_shape[0]), int(patch_shape[1])
+    e_m = (int(enl_shape[1]) - k) // 2
+    return f_enl[:, :, e_m:e_m + k, e_m:e_m + k, e_m:e_m + k].permute(0, 2, 3, 4, 1).reshape(int(n), p * k ** 3, 3)
+
+
 def inner_lattice_maps(w, patch_shape, enl_shape, h, steps, inverse=False):
     """Stage maps at the inner lattice points (implicit-group-stage design 4.2; stage-inverse-fold design 3.1).
 
@@ -162,22 +191,12 @@ def inner_lattice_maps(w, patch_shape, enl_shape, h, steps, inverse=False):
     [N, P k^3, 3] mm at the inner points in the order of x (`lattice_exp` of w reshaped to
     [N P, 3, k', k', k'], per-squaring checkpoints), e = exp(-w) - id from `lattice_exp(-wl)` on the same
     lattices with the same rule (None unless ``inverse``), reach_s / reach_e [N P] mm (detached; reach_e
-    None unless ``inverse``). The forward call is the same with and without ``inverse``."""
-    p, k = int(patch_shape[0]), int(patch_shape[1])
-    k2 = int(enl_shape[1])
-    e_m = (k2 - k) // 2
+    None unless ``inverse``). The forward call is the same with and without ``inverse``
+    (`enlarged_lattice_maps` + `crop_inner`)."""
     n = int(w.shape[0])
-
-    def inner(f):
-        return f[:, :, e_m:e_m + k, e_m:e_m + k, e_m:e_m + k].permute(0, 2, 3, 4, 1).reshape(n, p * k ** 3, 3)
-
-    wl = w.reshape(n * p, k2, k2, k2, 3).permute(0, 4, 1, 2, 3)
-    s_enl, reach_s = lattice_exp(wl, h, steps, checkpoint=True)
-    s = inner(s_enl)
-    e = reach_e = None
-    if inverse:
-        e_enl, reach_e = lattice_exp(-wl, h, steps, checkpoint=True)
-        e = inner(e_enl)
+    s_enl, e_enl, reach_s, reach_e = enlarged_lattice_maps(w, enl_shape, h, steps, inverse=inverse)
+    s = crop_inner(s_enl, n, patch_shape, enl_shape)
+    e = None if e_enl is None else crop_inner(e_enl, n, patch_shape, enl_shape)
     return s, e, reach_s, reach_e
 
 
@@ -359,7 +378,8 @@ class ImplicitStage(nn.Module):
         tensors: stage_disp_mm (mean |s|), stage_w_max_mm (max |w|), stage_reach_mm (max reach),
         stage_reach_over_frac (share of (subject, lattice) pairs with reach > E h), stage_nonfinite
         (non-finite entries of w)."""
-        s, _, stats = self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, False)
+        s, _, stats, _, _ = self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk,
+                                                     False, False)
         return s, stats
 
     def train_maps_pair(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk):
@@ -368,9 +388,18 @@ class ImplicitStage(nn.Module):
         integrated from the same decoded w on the same lattices (`inner_lattice_maps` with ``inverse``;
         one decode). Stats add stage_inv_reach_mm (max reach of the exp(-w) integration) and
         stage_inv_reach_over_frac (share of (subject, lattice) pairs whose inverse reach exceeds E h)."""
-        return self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, True)
+        s, e, stats, _, _ = self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk,
+                                                     True, False)
+        return s, e, stats
 
-    def _train_lattice_maps(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, inverse):
+    def train_maps_enlarged(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk):
+        """(s, e, stats, s_enl, e_enl) for the composed stage fold term (stage-composed-fold design 5):
+        `train_maps_pair`' s, e and stats (same ops, same values; exp(-w) integrated, the 2 inverse reach
+        stats) plus the whole enlarged lattice maps s_enl = exp(w) - id and e_enl = exp(-w) - id
+        [N P, 3, k', k', k'] mm (`enlarged_lattice_maps`, row = subject x P + lattice; one decode)."""
+        return self._train_lattice_maps(feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, True, True)
+
+    def _train_lattice_maps(self, feats1, us, factor, x, x_enl, patch_shape, enl_shape, chunk, inverse, enlarged):
         p, k = int(patch_shape[0]), int(patch_shape[1])
         k2 = int(enl_shape[1])
         if int(enl_shape[0]) != p or k2 < k or (k2 - k) % 2:
@@ -382,7 +411,12 @@ class ImplicitStage(nn.Module):
         e_m = (k2 - k) // 2
         h = float(self.grid.spacing[0])
         _, w = self.lattice_velocity(feats1, us, factor, x_enl, chunk)
-        s, e, reach, reach_e = inner_lattice_maps(w, patch_shape, enl_shape, h, self.steps, inverse=inverse)
+        n = int(w.shape[0])
+        s_enl, e_enl, reach, reach_e = enlarged_lattice_maps(w, enl_shape, h, self.steps, inverse=inverse)
+        s = crop_inner(s_enl, n, patch_shape, enl_shape)
+        e = None if e_enl is None else crop_inner(e_enl, n, patch_shape, enl_shape)
+        if not enlarged:                # the weight-0 paths keep only the inner crops (as before)
+            s_enl = e_enl = None
         with torch.no_grad():
             wd, sd = w.detach(), s.detach()
             stats = {"stage_disp_mm": float(torch.linalg.vector_norm(sd, dim=-1).mean()),
@@ -393,7 +427,7 @@ class ImplicitStage(nn.Module):
             if inverse:
                 stats["stage_inv_reach_mm"] = float(reach_e.max())
                 stats["stage_inv_reach_over_frac"] = float((reach_e > e_m * h).double().mean())
-        return s, e, stats
+        return s, e, stats, s_enl, e_enl
 
     # -------------------------------------------------------------- dense grid
     def dense_fields(self, feats1, coarse, device, subject_chunk=None, point_chunk=131072, out_device=None):

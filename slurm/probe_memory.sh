@@ -55,6 +55,13 @@
 # depend on the weight):
 #   stg_x2_aligned_inv  stg_x2_aligned + --lambda-stage-inv-fold 1
 #   stg_v2_aligned_inv  stg_v2_aligned + --lambda-stage-inv-fold 1
+# Composed stage fold term variants (stage-composed-fold design 6; base variant's flags +
+# --lambda-stage-composed-fold 1 --stage-composed-fold-pairs M: det J of the composed pair maps (or the
+# final inverse) at 5^3 target-space lattices per training patch, guard 3, chunk 4):
+#   stg_x2_aligned_cf16   stg_x2_aligned + 16 pairs, pair map
+#   stg_v2_aligned_cf16   stg_v2_aligned + 16 pairs, pair map
+#   stg_v2_aligned_cf32   stg_v2_aligned + 32 pairs, pair map
+#   stg_v2_aligned_cfi16  stg_v2_aligned_cf16 + --stage-composed-fold-map inverse (final inverse map)
 # (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
@@ -65,6 +72,7 @@
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores svf2_nores_pf16 svf2_nores_pf32 v2_full v2_full_pf8 v2_full_pf16 v2_full_pf32" N_LIST=16,24,32 P_LIST=48 MLPS=fourier sbatch --time=01:30:00 --mem=64G slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores stg_x2_aligned stg_x2_same_voxel stg_x2_none stg_x2_aligned_m4 stg_x2_aligned_all v2_full stg_v2_aligned stg_v2_aligned_all" N_LIST=16,24,32,48,64 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_inv stg_v2_aligned stg_v2_aligned_inv" N_LIST=16,24,32,48 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_cf16 stg_v2_aligned stg_v2_aligned_cf16 stg_v2_aligned_cf32 stg_v2_aligned_cfi16" N_LIST=16,24,32 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --gpus=quadro_rtx_8000:1 --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -121,6 +129,10 @@ variant_flags() {
         stg_v2_aligned_all) echo "$(variant_flags v2_full) --implicit-stage 1 --stage-context aligned --stage-train all" ;;
         stg_x2_aligned_inv) echo "$(variant_flags stg_x2_aligned) --lambda-stage-inv-fold 1" ;;
         stg_v2_aligned_inv) echo "$(variant_flags stg_v2_aligned) --lambda-stage-inv-fold 1" ;;
+        stg_x2_aligned_cf16) echo "$(variant_flags stg_x2_aligned) --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16" ;;
+        stg_v2_aligned_cf16) echo "$(variant_flags stg_v2_aligned) --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16" ;;
+        stg_v2_aligned_cf32) echo "$(variant_flags stg_v2_aligned) --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 32" ;;
+        stg_v2_aligned_cfi16) echo "$(variant_flags stg_v2_aligned_cf16) --stage-composed-fold-map inverse" ;;
         *) return 1 ;;
     esac
 }

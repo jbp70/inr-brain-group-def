@@ -35,6 +35,11 @@ displacements in mm, patch_shape (P, k, k, k), h = lattice spacing (mm).
   ``stage_inv_fold_form`` / ``stage_inv_fold_tau`` / ``stage_inv_fold_delta``, `fold_term`) of
   det J of the inverse stage map exp(-w) at the interior lattice points, the points and the mean
   of the forward fold term; computed by the Trainer after `compute_losses`, not by it.
+* Composed stage fold term (``lambda_stage_composed_fold``, default 0 = off; implicit stage only,
+  stage-composed-fold design 4): the fold form (its own ``stage_composed_fold_form`` / ``_tau`` /
+  ``_delta``) of det J of the composed maps of the stage (pair maps T_i o T_j^-1 or the final inverse
+  T_j^-1, ``stage_composed_fold_map``) at voxel-aligned lattices in the target subjects' spaces;
+  computed by `inrgroup.stagefold` after `compute_losses`, not by it.
 """
 import math
 from dataclasses import asdict, dataclass, fields
@@ -263,6 +268,7 @@ def fold_term(det, form, tau, delta):
 
 
 STAGE_INV_KEYS = ("loss_stage_inv_fold", "stage_inv_fold_frac", "stage_inv_neardet_frac")
+STAGE_COMPOSED_MAPS = ("pair", "inverse")   # maps of the composed stage fold term (= inrgroup.stagefold.MAPS)
 
 
 def stage_inverse_fold(e, patch_shape, h, cfg):
@@ -301,6 +307,16 @@ class LossConfig:
     stage_inv_fold_form: str = "hinge"   # "hinge" | "barrier"
     stage_inv_fold_tau: float = 0.05     # hinge threshold / barrier margin
     stage_inv_fold_delta: float = 0.02   # barrier: linear below delta (0 < delta < stage_inv_fold_tau)
+    # composed stage fold term (implicit stage; inrgroup.stagefold, stage-composed-fold design 4.6); weight 0 = off
+    lambda_stage_composed_fold: float = 0.0
+    stage_composed_fold_map: str = "pair"        # "pair" (T_i o T_j^-1) | "inverse" (T_j^-1)
+    stage_composed_fold_form: str = "hinge"      # "hinge" | "barrier"
+    stage_composed_fold_tau: float = 0.05        # hinge threshold / barrier margin
+    stage_composed_fold_delta: float = 0.02      # barrier: linear below delta (0 < delta < stage_composed_fold_tau)
+    stage_composed_fold_pairs: int = 16          # sampled pairs (distinct targets j) per step
+    stage_composed_fold_patch_size: int = 5      # k_s of the target-space lattices (>= 3)
+    stage_composed_fold_guard: int = 3           # corner nodes >= guard nodes inside the enlarged lattice (>= 2)
+    stage_composed_fold_chunk: int = 4           # pairs per checkpointed chunk (memory knob)
     lambda_smooth_coarse: float = 0.0  # smoothness of the coarse displacement grid (svf_coarse, design 5.4)
     # pair-map fold term (inrgroup.pairfold, pair-fold design 4.1); weight 0 = off
     lambda_pair_fold: float = 0.0
@@ -315,7 +331,7 @@ class LossConfig:
     def __post_init__(self):
         weights = [self.lambda_dice_tmpl, self.lambda_dice_pair, self.lambda_ncc_tmpl, self.lambda_ncc_pair,
                    self.lambda_smooth, self.lambda_fold, self.lambda_smooth_coarse, self.lambda_pair_fold,
-                   self.lambda_stage_inv_fold]
+                   self.lambda_stage_inv_fold, self.lambda_stage_composed_fold]
         if any(float(v) < 0 for v in weights):
             raise ValueError("loss weights must be >= 0")
         if not any(float(v) > 0 for v in weights[:4]):
@@ -332,6 +348,33 @@ class LossConfig:
                     self.fold_delta, self.fold_tau))
         self._check_pair_fold()
         self._check_stage_inv_fold()
+        self._check_stage_composed_fold()
+
+    def _check_stage_composed_fold(self):
+        if not math.isfinite(float(self.lambda_stage_composed_fold)):
+            raise ValueError("lambda_stage_composed_fold must be finite, got {}".format(self.lambda_stage_composed_fold))
+        if self.stage_composed_fold_map not in STAGE_COMPOSED_MAPS:
+            raise ValueError("stage_composed_fold_map must be one of {}, got {!r}".format(STAGE_COMPOSED_MAPS,
+                                                                                         self.stage_composed_fold_map))
+        if self.stage_composed_fold_form not in FOLD_FORMS:
+            raise ValueError("stage_composed_fold_form must be one of {}, got {!r}".format(
+                FOLD_FORMS, self.stage_composed_fold_form))
+        if not math.isfinite(float(self.stage_composed_fold_tau)):
+            raise ValueError("stage_composed_fold_tau must be finite, got {}".format(self.stage_composed_fold_tau))
+        if self.stage_composed_fold_form == "barrier":
+            if not float(self.stage_composed_fold_tau) > 0:
+                raise ValueError("the barrier composed stage fold penalty needs stage_composed_fold_tau > 0, got "
+                                 "{}".format(self.stage_composed_fold_tau))
+            if not 0 < float(self.stage_composed_fold_delta) < float(self.stage_composed_fold_tau):
+                raise ValueError("the barrier composed stage fold penalty needs 0 < stage_composed_fold_delta < "
+                                 "stage_composed_fold_tau, got {} / {}".format(self.stage_composed_fold_delta,
+                                                                              self.stage_composed_fold_tau))
+        for name, low in (("stage_composed_fold_pairs", 1), ("stage_composed_fold_patch_size", 3),
+                          ("stage_composed_fold_guard", 2), ("stage_composed_fold_chunk", 1)):
+            v = getattr(self, name)
+            ok = not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v) and int(v) == v
+            if not ok or int(v) < low:
+                raise ValueError("{} must be an int >= {}, got {!r}".format(name, low, v))
 
     def _check_stage_inv_fold(self):
         if not math.isfinite(float(self.lambda_stage_inv_fold)):

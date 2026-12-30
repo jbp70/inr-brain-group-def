@@ -198,7 +198,8 @@ integrate there.
 | `--stage-chunk C` | subjects per checkpointed stage decode chunk (default 1; a memory knob) |
 
 The `--stage-*` flags without `--implicit-stage 1` exit 2, and so do non-default `--stage-inv-fold-*`
-values, `--lambda-stage-inv-fold` > 0 and `--val-stage-folds` (next section). Mode `stage` on a fresh run needs
+values, `--lambda-stage-inv-fold` > 0 and `--val-stage-folds` (next section) and non-default
+`--stage-composed-fold-*` values or `--lambda-stage-composed-fold` > 0 (section after it). Mode `stage` on a fresh run needs
 `--init-from` (a coarse checkpoint), and its init may leave fresh only `encoder.heads.*` /
 `stage.*` tensors (the init log line lists them); else exit 2. `--lambda-smooth` and
 `--lambda-fold` (with `--fold-form` / `--fold-tau`) act on the stage displacement
@@ -248,6 +249,58 @@ python -m inrgroup.train --export-root $DATA --run-dir $RUNS/diag_stg --init-fro
 # a training run with the term (go/no-go recipe plus the inverse hinge)
 python -m inrgroup.train ... --implicit-stage 1 --stage-context aligned --stage-train stage --patch-align voxel \
     --lambda-smooth 8 --lambda-fold 1000 --fold-tau 0.05 --lambda-stage-inv-fold 1000 --stage-inv-fold-tau 0.05
+```
+
+##### Composed stage fold term
+
+An optional fold penalty on the composed maps of the stage, the maps on which the evaluator measures folding
+(off by default; with weight 0 training is unchanged). With the weight > 0 and `--stage-train stage`, every step
+draws `--stage-composed-fold-pairs` M pairs (i, j) (distinct targets j) and puts, for every training patch g, a
+k_s^3 lattice of voxel centres in subject j's space, centred at the voxel nearest to phi_j(c_g) (c_g the patch
+centre, phi_j the coarse map). At each lattice point p it evaluates, with the rule of the dense fields that predict
+exports and the evaluator composes:
+
+- the final inverse inv_j(p) = z - p + e_j(z), z = phi_j^-1(p) (the coarse inverse chain, a constant in mode
+  `stage`) and e_j = exp(-w_j) - id interpolated trilinearly from its voxel-corner values;
+- with `--stage-composed-fold-map pair` (default) the pair map u_ij(p) = inv_j(p) + fwd_i(p + inv_j(p)), fwd_i
+  interpolated trilinearly from its voxel-corner values phi_i(c + s_i(c)) - c, s_i = exp(w_i) - id.
+
+The stage values at the voxel corners come from the step's own stage lattices: exp(+w) and exp(-w) integrated on
+the whole enlarged lattices of patch g (no second decode), corner nodes at least `--stage-composed-fold-guard` G
+nodes inside them (G = the margin: the inner block, where the lattice integration equals the dense one to float
+rounding). det J is taken by central differences at the interior lattice points (np.gradient's stencil); the term
+is the weight times the mean fold form over the interior points with image_j > 0 whose 6 stencil neighbours have
+all their corners in the usable block. The gradient reaches the stage decoder and the feature heads through the
+corner values of exp(+-w), the cell weights and the coarse sampling positions; the coarse model gets none.
+
+| Flag | Meaning |
+|---|---|
+| `--lambda-stage-composed-fold W` | weight (default 0 = off); > 0 needs `--implicit-stage 1`, `--stage-train stage` and `--group-size` >= 2 |
+| `--stage-composed-fold-map pair\|inverse` | the pair maps T_i o T_j^-1 (default) or the final inverse T_j^-1 |
+| `--stage-composed-fold-form hinge\|barrier` | fold form (default `hinge`) |
+| `--stage-composed-fold-tau T` | hinge threshold / barrier margin (default 0.05; the barrier needs T > 0) |
+| `--stage-composed-fold-delta D` | barrier: start of the linear part, 0 < D < T (default 0.02) |
+| `--stage-composed-fold-pairs M` | pairs per step, 1 <= M <= `--group-size` (default 16) |
+| `--stage-composed-fold-patch-size k_s` | target-space lattice side, 3 <= k_s <= U - 1 with U = `--patch-size` + 2 (margin - G) (default 5) |
+| `--stage-composed-fold-guard G` | 2 <= G <= `--stage-margin` (default 3) |
+| `--stage-composed-fold-chunk C` | pairs per activation checkpoint (default 4; a memory knob) |
+
+Every rule exits 2 before the run directory exists. The settings without the weight log a WARNING (no effect),
+and so does the barrier with the hinge default tau 0.05. Runs with the term log one INFO line
+`composed stage fold term: map pair, weight W, ...` (pairs, lattices, points and det points per step, the usable
+block), and training records add `loss_stage_composed_fold` (unweighted mean penalty), `stage_composed_fold_frac`
+(det J <= 0), `stage_composed_neardet_frac` (det J <= tau), `stage_composed_inv_fold_frac` (det J of the final
+inverse <= 0 at the same points), `stage_composed_coverage` (counted / interior points with image_j > 0) and
+`stage_composed_det_points`, plus `stage_inv_reach_mm` / `stage_inv_reach_over_frac` of the exp(-w) integration.
+The term also acts on folds of the coarse maps alone (the paper counts total pair folding); read
+`val/spair_fold_pct` (with `--val-subject-pairs`) against `val/spair_fold_pct_coarse`. A `stage_composed_coverage`
+below 0.5 calls for `--stage-composed-fold-guard 2` or `--stage-composed-fold-patch-size 3`. Validation and predict
+are unchanged (a checkpoint trained with the term is an ordinary stage checkpoint). Not supported: mode `all`.
+
+```bash
+python -m inrgroup.train ... --implicit-stage 1 --stage-context aligned --stage-train stage --patch-align voxel \
+    --lambda-smooth 16 --lambda-fold 1000 --fold-tau 0.05 --lambda-stage-composed-fold 1000 \
+    --stage-composed-fold-map pair --stage-composed-fold-tau 0.05 --stage-composed-fold-pairs 16
 ```
 
 ### Memory / step-time probe
@@ -305,6 +358,19 @@ delta: the cost does not depend on them or on the weight). Records add `lambda_s
 labels get `:inv` at the end of the `+stg:` suffix (e.g. `svf2_nores+stg:aligned:inv`).
 `slurm/probe_memory.sh` variants: `stg_x2_aligned_inv`, `stg_v2_aligned_inv` (the base variant's flags
 plus `--lambda-stage-inv-fold 1`).
+
+Composed stage fold term: `--lambda-stage-composed-fold W --stage-composed-fold-map pair|inverse
+--stage-composed-fold-pairs M --stage-composed-fold-patch-size k_s --stage-composed-fold-guard G
+--stage-composed-fold-chunk C` (defaults 0, pair, 16, 5, 3, 4; W finite and >= 0; > 0 needs `--implicit-stage 1`,
+`--stage-train stage`, G <= `--stage-margin` and k_s <= `--patch-size` + 2 (margin - G) - 1, else exit 2) add the
+term to the probed stage trainer with min(M, N) pairs (default form / tau / delta). Records add
+`lambda_stage_composed_fold`, `stage_composed_fold_map`, `stage_composed_fold_pairs`,
+`stage_composed_fold_pairs_used`, `stage_composed_fold_patch_size`, `stage_composed_fold_guard`,
+`stage_composed_fold_chunk`; labels get `:cf<M>` (pair map) or `:cfi<M>` (inverse map) at the end of the `+stg:`
+suffix, M the requested pairs (e.g. `V2x2:full+stg:aligned:cf16`). `slurm/probe_memory.sh` variants:
+`stg_x2_aligned_cf16`, `stg_v2_aligned_cf16`, `stg_v2_aligned_cf32`, `stg_v2_aligned_cfi16` (the base variant's
+flags plus `--lambda-stage-composed-fold 1 --stage-composed-fold-pairs M`, the last one also
+`--stage-composed-fold-map inverse`).
 
 ### Fold diagnostic
 

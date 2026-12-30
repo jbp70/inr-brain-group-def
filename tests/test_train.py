@@ -950,3 +950,192 @@ def test_train_cli_stage_diagnostic_validation(fine_export, stage1, tmp_path):
     assert not any("val/" + m in ref for m in INV_VAL_KEYS)
     assert _records(diag, "train") == [] and _ck(diag)["step"] == 0
     assert not os.path.exists(os.path.join(str(diag), "ckpt", "best.pt"))
+
+
+# ------------------------------------------------------------------ composed stage fold term (stage-composed-fold T-C11)
+CF_KEYS = ("loss_stage_composed_fold", "stage_composed_fold_frac", "stage_composed_neardet_frac",
+           "stage_composed_inv_fold_frac", "stage_composed_coverage", "stage_composed_det_points")
+CF_TRAIN_KEYS = CF_KEYS + ("stage_inv_reach_mm", "stage_inv_reach_over_frac")
+CF_DEFAULTS = {"lambda_stage_composed_fold": 0.0, "stage_composed_fold_map": "pair", "stage_composed_fold_form": "hinge",
+               "stage_composed_fold_tau": 0.05, "stage_composed_fold_delta": 0.02, "stage_composed_fold_pairs": 16,
+               "stage_composed_fold_patch_size": 5, "stage_composed_fold_guard": 3, "stage_composed_fold_chunk": 4}
+# tau 1.5: the hinge acts at (nearly) every counted point of the tiny runs, so the term trains; guard 2 gives a usable
+# 7^3 block of the 5^3 patches (margin 3), so the default 5^3 target lattices fit
+CF_BASE = ["--lambda-stage-composed-fold", "10", "--stage-composed-fold-tau", "1.5", "--stage-composed-fold-pairs", "3",
+           "--stage-composed-fold-guard", "2", "--stage-composed-fold-chunk", "2"]
+CF_FLAGS = {"pair": CF_BASE, "inverse": CF_BASE + ["--stage-composed-fold-map", "inverse"]}
+CF_SETTINGS = dict(CF_DEFAULTS, lambda_stage_composed_fold=10.0, stage_composed_fold_tau=1.5, stage_composed_fold_pairs=3,
+                   stage_composed_fold_guard=2, stage_composed_fold_chunk=2)
+CF_INFO = ("composed stage fold term: map %s, weight 10, form hinge, tau 1.5; 3 pairs x 4 lattices of 5^3 in target "
+           "space (1500 points, 324 det points per step), guard 2 (usable template block 7^3 of the 11^3 stage "
+           "lattices), chunk 2")
+CF_NO_EFFECT = ("--stage-composed-fold-map / -form / -tau / -delta / -pairs / -patch-size / -guard / -chunk have no "
+                "effect with --lambda-stage-composed-fold 0")
+CF_BARRIER_TAU = "--stage-composed-fold-form barrier with the hinge default --stage-composed-fold-tau 0.05"
+
+
+@pytest.mark.parametrize("map_name", ["pair", "inverse"])
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_train_cli_stage_composed_fold(fine_export, stage1, tmp_path, name, map_name):
+    """T-C11: stage runs with the term train, validate (with --val-subject-pairs at steps 0 and 2) and checkpoint; the
+    train records carry the 6 term keys and the 2 inverse reach stats, config.json / last.pt / best.pt the 9
+    LossConfig settings; one INFO line, no WARNING of the term."""
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, *_stage_args(name, init=stage1["nores"]),
+                 *CF_FLAGS[map_name])
+    _ok(res)
+    assert res.stderr.count(CF_INFO % map_name) == 1, res.stderr[-3000:]
+    assert CF_NO_EFFECT not in res.stderr and CF_BARRIER_TAU not in res.stderr
+    assert "the stage displacement is not regularised" not in res.stderr
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["stage_nonfinite"] == 0
+        assert all(math.isfinite(r[k]) for k in CF_TRAIN_KEYS + ("loss_fold", "total")), r
+        assert r["stage_composed_det_points"] >= 1 and 0 < r["stage_composed_coverage"] <= 1.0
+        assert r["loss_stage_composed_fold"] > 0
+        assert 0 <= r["stage_composed_fold_frac"] <= r["stage_composed_neardet_frac"] <= 1.0
+        assert 0 <= r["stage_composed_inv_fold_frac"] <= 1.0
+        if map_name == "inverse":
+            assert r["stage_composed_inv_fold_frac"] == r["stage_composed_fold_frac"]
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    for v in val:
+        assert math.isfinite(v["val/spair_fold_pct"]) and math.isfinite(v["val/spair_fold_pct_coarse"])
+        assert not any(k[4:] in CF_KEYS for k in v)
+    for c in (_config(run)["loss_config"], _ck(run)["loss_config"], _ck(run, "best.pt")["loss_config"]):
+        assert {k: c[k] for k in CF_DEFAULTS} == dict(CF_SETTINGS, stage_composed_fold_map=map_name)
+    args = _config(run)["args"]
+    assert args["lambda_stage_composed_fold"] == 10.0 and args["stage_composed_fold_map"] == map_name
+
+
+@pytest.mark.parametrize("name", ["single", "v2"])
+def test_train_stage_composed_resume_is_exact(fine_export, stage1, tmp_path, name):
+    """T-C11: with the term (the default guard 3 and 3^3 lattices in the usable 5^3 block), --max-steps-this-run 2 then
+    the same command == one uninterrupted 4-step run."""
+    flags = ["--lambda-stage-composed-fold", "10", "--stage-composed-fold-tau", "1.5", "--stage-composed-fold-pairs", "3",
+             "--stage-composed-fold-patch-size", "3"]
+    args = ["--steps", "4", "--val-every", "0", "--ckpt-every", "100"] + _stage_args(name, init=stage1["nores"]) + flags
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total", "stage_disp_mm") + CF_TRAIN_KEYS:
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    assert any(r["stage_composed_det_points"] > 0 for r in ra)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+    assert sa["loss_config"]["stage_composed_fold_patch_size"] == 3 and sa["loss_config"]["stage_composed_fold_guard"] == 3
+
+
+def test_train_cli_stage_composed_startup_errors(fine_export, stage1, tmp_path):
+    """T-C11 / design 7: every rule of the composed term exits 2 with its message and leaves no run directory."""
+    st = _stage_args("single", init=stage1["nores"])
+    on = ["--lambda-stage-composed-fold", "1", "--stage-composed-fold-pairs", "3", "--stage-composed-fold-patch-size", "3"]
+    cases = [
+        (NORES + on, "--lambda-stage-composed-fold / --stage-composed-fold-pairs / --stage-composed-fold-patch-size are "
+                     "only for --implicit-stage 1"),
+        (NORES + ["--stage-composed-fold-map", "inverse", "--stage-composed-fold-guard", "2"],
+         "--stage-composed-fold-map / --stage-composed-fold-guard are only for --implicit-stage 1"),
+        (NORES + ["--stage-composed-fold-chunk", "8"], "--stage-composed-fold-chunk is only for --implicit-stage 1"),
+        (st + ["--lambda-stage-composed-fold", "-1"], "loss weights must be >= 0"),
+        (st + ["--lambda-stage-composed-fold", "nan"], "lambda_stage_composed_fold must be finite"),
+        (st + on + ["--stage-composed-fold-map", "both"], "stage_composed_fold_map must be one of"),
+        (st + on + ["--stage-composed-fold-form", "bogus"], "stage_composed_fold_form must be one of"),
+        (st + on + ["--stage-composed-fold-form", "barrier", "--stage-composed-fold-tau", "0.3",
+                    "--stage-composed-fold-delta", "0.3"],
+         "needs 0 < stage_composed_fold_delta < stage_composed_fold_tau"),
+        (st + on + ["--stage-composed-fold-form", "barrier", "--stage-composed-fold-tau", "0"],
+         "needs stage_composed_fold_tau > 0"),
+        (st + on + ["--stage-composed-fold-tau", "nan"], "stage_composed_fold_tau must be finite"),
+        (st + on + ["--stage-composed-fold-pairs", "0"], "stage_composed_fold_pairs must be an int >= 1"),
+        (st + on[:4] + ["--stage-composed-fold-patch-size", "2"], "stage_composed_fold_patch_size must be an int >= 3"),
+        (st + on + ["--stage-composed-fold-guard", "1"], "stage_composed_fold_guard must be an int >= 2"),
+        (st + on + ["--stage-composed-fold-chunk", "0"], "stage_composed_fold_chunk must be an int >= 1"),
+        (_stage_args("single", mode="all", init=stage1["nores"]) + on,
+         "--lambda-stage-composed-fold > 0 needs --stage-train stage (mode all would need gradients through the coarse "
+         "inverse)"),
+        (st + on + ["--group-size", "1", "--stage-composed-fold-pairs", "1"],
+         "--lambda-stage-composed-fold > 0 needs --group-size >= 2, got 1"),
+        (st + on + ["--stage-composed-fold-pairs", "4"], "--stage-composed-fold-pairs 4 exceeds --group-size 3"),
+        (st + on + ["--stage-composed-fold-guard", "4"], "--stage-composed-fold-guard 4 exceeds --stage-margin 3"),
+        (st + on[:4], "--stage-composed-fold-patch-size 5 does not fit the usable template block 5^3 (--patch-size 5 + "
+                      "2 x (--stage-margin 3 - --stage-composed-fold-guard 3); needs <= 4)"),
+        (st + on + ["--stage-composed-fold-map", "inverse", "--stage-margin", "2"],
+         "--stage-composed-fold-guard 3 exceeds --stage-margin 2"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra
+
+
+def test_train_cli_stage_composed_warnings(fine_export, stage1, tmp_path):
+    """T-C11: the settings at weight 0 log one WARNING and train without the term; the barrier with the hinge default
+    tau logs one WARNING and trains with it; the composed term alone silences the 'not regularised' WARNING."""
+    st = _stage_args("single", init=stage1["nores"])
+    run = tmp_path / "w0"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--stage-composed-fold-map", "inverse",
+                 "--stage-composed-fold-tau", "0.3", "--stage-composed-fold-guard", "2")
+    _ok(res)
+    assert res.stderr.count(CF_NO_EFFECT) == 1 and "composed stage fold term:" not in res.stderr
+    assert not any(k in _records(run, "train")[0] for k in CF_TRAIN_KEYS)
+    run = tmp_path / "barrier"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--lambda-stage-composed-fold", "1",
+                 "--stage-composed-fold-form", "barrier", "--stage-composed-fold-patch-size", "3",
+                 "--stage-composed-fold-pairs", "3")
+    _ok(res)
+    assert res.stderr.count(CF_BARRIER_TAU) == 1 and CF_NO_EFFECT not in res.stderr
+    assert res.stderr.count("composed stage fold term: map pair, weight 1, form barrier, tau 0.05, delta 0.02; 3 pairs "
+                            "x 4 lattices of 3^3 in target space (324 points, 12 det points per step), guard 3 (usable "
+                            "template block 5^3 of the 11^3 stage lattices), chunk 4") == 1, res.stderr[-3000:]
+    assert all(k in _records(run, "train")[0] for k in CF_TRAIN_KEYS)
+    run = tmp_path / "cf_only"
+    res = _train(fine_export, run, "--steps", "1", "--val-every", "0", *st, "--lambda-smooth", "0", "--lambda-fold",
+                 "0", *CF_FLAGS["pair"])
+    _ok(res)
+    assert "the stage displacement is not regularised" not in res.stderr
+    rec = _records(run, "train")[0]
+    assert "loss_smooth" not in rec and "loss_stage_composed_fold" in rec
+
+
+def test_train_cli_stage_without_composed_has_no_new_keys(fine_export, stage1, tmp_path):
+    """T-C11: a stage run without the new flags logs none of the new train keys (and no inverse reach stats) and no
+    INFO line; its loss_config holds the 9 settings at their defaults."""
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, *_stage_args("single", init=stage1["nores"]))
+    _ok(res)
+    assert "composed stage fold term" not in res.stderr and CF_NO_EFFECT not in res.stderr
+    for r in _records(run, "train"):
+        assert not any(k in r for k in CF_TRAIN_KEYS), sorted(r)
+    c = _ck(run)["loss_config"]
+    assert {k: c[k] for k in CF_DEFAULTS} == CF_DEFAULTS
+    assert {k: _config(run)["args"][k] for k in CF_DEFAULTS} == CF_DEFAULTS
+
+
+def test_train_cli_stage_composed_predict_seam(fine_export, stage1, tmp_path):
+    """T-C11 seam: the predict CLI of a last.pt trained with the term (--recenter 2 --svf-integration-grid fine) exits 0
+    with a stage record (a checkpoint trained with the term is an ordinary stage checkpoint)."""
+    from inrgroup.synthetic import write_processed
+    run = tmp_path / "run"
+    _ok(_train(fine_export, run, "--steps", "2", "--val-every", "0", *_stage_args("v2", init=stage1["nores"]),
+               *CF_FLAGS["pair"]))
+    processed = str(tmp_path / "processed")
+    write_processed(processed, 3, SHAPE, seed=5)
+    out = str(tmp_path / "pred")
+    cmd = [sys.executable, "-m", "inrgroup.predict", "--checkpoint", os.path.join(str(run), "ckpt", "last.pt"),
+           "--processed-dir", processed, "--out", out, "--device", "cpu", "--recenter", "2",
+           "--svf-integration-grid", "fine"]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=600)
+    _ok(res)
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    assert done["stage"] is not None and done["stage"]["nonfinite"] == 0

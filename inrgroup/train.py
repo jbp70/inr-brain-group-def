@@ -59,6 +59,18 @@ stage_inv_reach_over_frac. Weight 0 (default) integrates and logs nothing extra.
 dense fold keys of both stage maps (val/stage_fold_pct, stage_neardet_pct, stage_inv_fold_pct,
 stage_inv_neardet_pct). Without --implicit-stage 1, a non-default --*stage-inv-fold* value or
 --val-stage-folds exits 2.
+
+Composed stage fold term (stage-composed-fold design 4-7; `inrgroup.stagefold`): with --implicit-stage 1 and
+--stage-train stage, --lambda-stage-composed-fold W > 0 adds W x the fold penalty (--stage-composed-fold-form hinge |
+barrier, --stage-composed-fold-tau, --stage-composed-fold-delta) of det J of the composed maps of the stage, the pair
+maps T_i o T_j^-1 (--stage-composed-fold-map pair, default) or the final inverse T_j^-1 (inverse), at
+--stage-composed-fold-patch-size^3 voxel-aligned lattices in the target subjects' spaces, one per training patch, for
+--stage-composed-fold-pairs pairs (--stage-composed-fold-chunk pairs per activation checkpoint). Stage values off the
+template lattices come from the step's enlarged lattices of exp(+-w) (no second decode), corner nodes at least
+--stage-composed-fold-guard nodes inside them. Train records add loss_stage_composed_fold, stage_composed_fold_frac,
+stage_composed_neardet_frac, stage_composed_inv_fold_frac, stage_composed_coverage, stage_composed_det_points (and the
+two stage_inv_reach_* stats). Weight 0 (default) builds and logs nothing. Without --implicit-stage 1 a non-default
+--*stage-composed-fold* value exits 2.
 """
 import argparse
 import json
@@ -78,6 +90,7 @@ from . import cascade as CC
 from . import compat
 from . import pairfold
 from . import stage as STG
+from . import stagefold
 from .coords import Grid, coarse_shape, sample_volume
 from .deformation import DEFORMATION_MODELS, DeformationParts
 from .dataio import (DEFAULT_LABEL_SET, MANIFEST_NAME, TEMPLATE_MASK, GroupBatchSampler, GroupDataset,
@@ -146,6 +159,17 @@ class Trainer:
             raise ValueError("stage_cfg is only for models with an implicit stage")
         if float(loss_cfg.lambda_stage_inv_fold) > 0 and not has_stage:
             raise ValueError("lambda_stage_inv_fold > 0 needs an implicit-stage model (--implicit-stage 1)")
+        # stagefold.StageComposedFoldTerm or None: built exactly when lambda_stage_composed_fold > 0
+        # (stage-composed-fold design 6); mode "stage" only (the coarse inverse is a constant there).
+        self.composed_fold = None
+        if float(loss_cfg.lambda_stage_composed_fold) > 0:
+            if not has_stage:
+                raise ValueError("lambda_stage_composed_fold > 0 needs an implicit-stage model (--implicit-stage 1)")
+            if stage_cfg.train != "stage":
+                raise ValueError("lambda_stage_composed_fold > 0 needs --stage-train stage (mode all would need "
+                                 "gradients through the coarse inverse)")
+            self.composed_fold = stagefold.StageComposedFoldTerm(model.grid, loss_cfg, seed)
+            self.composed_fold.check_lattices(sampler.patch_size, sampler.margin)
         self.stage_cfg = stage_cfg
         # cascade.CascadeRuntime or None. Its frozen stage is a separate model, so the optimizer
         # below (over model.parameters()) never sees it.
@@ -234,6 +258,12 @@ class Trainer:
             inv = stage_inverse_fold(parts.inv_disp, patch_shape, self.sampler.patch_spacing, self.loss_cfg)
             losses["total"] = losses["total"] + float(self.loss_cfg.lambda_stage_inv_fold) * inv["loss_stage_inv_fold"]
             losses.update(inv)
+        if staged and self.composed_fold is not None:    # composed stage fold term (stage-composed-fold design 5)
+            cf = self.composed_fold(parts.stage_ctx)
+            parts.stage_ctx = None
+            losses["total"] = (losses["total"]
+                               + float(self.loss_cfg.lambda_stage_composed_fold) * cf["loss_stage_composed_fold"])
+            losses.update(cf)
         if self.pair_fold is not None:       # pair-map fold term, after the template losses (NFR2)
             pf = self.pair_fold(images, step, flips, pass_fields)
             losses["total"] = losses["total"] + float(self.loss_cfg.lambda_pair_fold) * pf["loss_pair_fold"]
@@ -274,19 +304,37 @@ class Trainer:
         stage fold term on (--lambda-stage-inv-fold > 0; stage-inverse-fold design 3.1),
         `ImplicitStage.train_maps_pair` also gives e = exp(-w) - id at the same points (parts.inv_disp).
         ``stats``: the stage stats of `train_maps` / `train_maps_pair` plus, for a cascade, its pass
-        stats."""
+        stats. With the composed stage fold term on (--lambda-stage-composed-fold > 0; stage-composed-fold
+        design 5) the coarse part also builds the per-pass velocity records, `StageComposedFoldTerm.prepare`
+        computes the term's lattices and coarse inverses from them (no grad; the records are released
+        before the stage decode), `ImplicitStage.train_maps_enlarged` integrates both stage maps on the whole
+        enlarged lattices and parts.stage_ctx carries them to `train_step`."""
         model, dfm = self.model, self.model.deformation
         frozen = self.stage_cfg.train == "stage"
+        cf = self.composed_fold
+        recs = None
         if self.cascade is None:
             feats1 = model.encode(images, amp=self.amp)
             with torch.set_grad_enabled(torch.is_grad_enabled() and not frozen):
                 us = [dfm.coarse(feats1, self.device)]
+                if cf is not None:            # the velocity record of the composed term (vbar cache hit)
+                    recs = [stagefold.pass_record(dfm, feats1, us[0])]
             extra, stats = {}, {}
+        elif cf is not None:
+            feats1, us, extra, stats, recs = self.cascade.stage_coarse(images, self.amp, frozen, keep_fields=True)
         else:
             feats1, us, extra, stats = self.cascade.stage_coarse(images, self.amp, frozen)
         x, patch_shape, x_enl, enl_shape = self.sampler.sample_stage(step, flips, device=self.device)
         factor = dfm._int_factor()
-        if float(self.loss_cfg.lambda_stage_inv_fold) > 0:      # exp(-w) from the same decode
+        ctx = None
+        if cf is not None:                    # pairs, lattices, coarse inverses (no grad, own RNG stream)
+            ctx = cf.prepare(images, step, us, factor, recs, x, patch_shape, enl_shape)
+            del recs
+            s_stage, e_all, sstats, ctx.s_enl, ctx.e_enl = model.stage.train_maps_enlarged(
+                feats1, us, factor, x, x_enl, patch_shape, enl_shape, self.stage_cfg.chunk)
+            e_stage = e_all if float(self.loss_cfg.lambda_stage_inv_fold) > 0 else None
+            del e_all
+        elif float(self.loss_cfg.lambda_stage_inv_fold) > 0:      # exp(-w) from the same decode
             s_stage, e_stage, sstats = model.stage.train_maps_pair(feats1, us, factor, x, x_enl, patch_shape,
                                                                    enl_shape, self.stage_cfg.chunk)
         else:
@@ -295,7 +343,7 @@ class Trainer:
             e_stage = None
         del feats1
         phi = STG.chain_points_from(us, factor, x.to(s_stage.dtype)[None] + s_stage, model.grid)
-        parts = DeformationParts(phi, s_stage, us[-1], dfm._int_spacing(), inv_disp=e_stage)
+        parts = DeformationParts(phi, s_stage, us[-1], dfm._int_spacing(), inv_disp=e_stage, stage_ctx=ctx)
         stats = dict(stats)
         stats.update(sstats)
         return x, patch_shape, phi, parts, extra, stats
@@ -461,6 +509,11 @@ def check_cascade_args(args, cfg):
 STAGE_ONLY_FLAGS = ("stage_context", "stage_steps", "stage_margin", "stage_train", "stage_chunk")
 # LossConfig fields of the inverse stage fold term (stage-inverse-fold design 3.2): stage-only when not default
 STAGE_INV_FOLD_FIELDS = ("lambda_stage_inv_fold", "stage_inv_fold_form", "stage_inv_fold_tau", "stage_inv_fold_delta")
+# LossConfig fields of the composed stage fold term (stage-composed-fold design 4.6): stage-only when not default
+STAGE_COMPOSED_FOLD_FIELDS = ("lambda_stage_composed_fold", "stage_composed_fold_map", "stage_composed_fold_form",
+                              "stage_composed_fold_tau", "stage_composed_fold_delta", "stage_composed_fold_pairs",
+                              "stage_composed_fold_patch_size", "stage_composed_fold_guard",
+                              "stage_composed_fold_chunk")
 
 
 def check_stage_args(args, cfg):
@@ -468,11 +521,13 @@ def check_stage_args(args, cfg):
     raises ValueError. Returns the run's `stage.StageTrainConfig`, or None without --implicit-stage 1.
     The ModelConfig rules (svf_coarse, no residual, steps, factor, isotropic spacing) are checked by
     `model_config_from_args`, the pair-fold term by `pairfold.check_supported`, the inverse stage fold
-    settings by `LossConfig`. The --*stage-inv-fold* flags count as given when they differ from the
-    LossConfig defaults (auto-generated flags always carry a value)."""
+    settings by `LossConfig`. The --*stage-inv-fold* and --*stage-composed-fold* flags count as given when
+    they differ from the LossConfig defaults (auto-generated flags always carry a value). With
+    --lambda-stage-composed-fold > 0 (stage-composed-fold design 7): mode stage, --group-size >= 2, pairs <=
+    --group-size, guard <= --stage-margin and the target lattice within the usable template block."""
     given = ["--" + f.replace("_", "-") for f in STAGE_ONLY_FLAGS if getattr(args, f, None) is not None]
     lc = LossConfig()
-    given += ["--" + f.replace("_", "-") for f in STAGE_INV_FOLD_FIELDS
+    given += ["--" + f.replace("_", "-") for f in STAGE_INV_FOLD_FIELDS + STAGE_COMPOSED_FOLD_FIELDS
               if getattr(args, f, getattr(lc, f)) != getattr(lc, f)]
     if getattr(args, "val_stage_folds", False):
         given.append("--val-stage-folds")
@@ -508,6 +563,24 @@ def check_stage_args(args, cfg):
     if train == "all" and args.cascade == "recursive" and (args.recursive_grad or "full") == "detach":
         raise ValueError("--stage-train all needs --recursive-grad full (with detach pass 1, which carries the "
                          "feature heads, has no graph)")
+    if float(getattr(args, "lambda_stage_composed_fold", 0.0)) > 0:   # stage-composed-fold design 7
+        if train == "all":
+            raise ValueError("--lambda-stage-composed-fold > 0 needs --stage-train stage (mode all would need "
+                             "gradients through the coarse inverse)")
+        if int(args.group_size) < 2:
+            raise ValueError("--lambda-stage-composed-fold > 0 needs --group-size >= 2, got %d" % args.group_size)
+        m = int(args.stage_composed_fold_pairs)
+        if m > int(args.group_size):
+            raise ValueError("--stage-composed-fold-pairs %d exceeds --group-size %d" % (m, args.group_size))
+        g = int(args.stage_composed_fold_guard)
+        if g > margin:
+            raise ValueError("--stage-composed-fold-guard %d exceeds --stage-margin %d" % (g, margin))
+        usable = k + 2 * (margin - g)
+        k_s = int(args.stage_composed_fold_patch_size)
+        if k_s > usable - 1:
+            raise ValueError("--stage-composed-fold-patch-size %d does not fit the usable template block %d^3 "
+                             "(--patch-size %d + 2 x (--stage-margin %d - --stage-composed-fold-guard %d); needs <= %d)"
+                             % (k_s, usable, k, margin, g, usable - 1))
     st = STG.StageTrainConfig(train=train, margin=margin, chunk=chunk)
     st.validate()
     return st
@@ -659,7 +732,8 @@ def run(argv=None):
         if stage_cfg.train == "all" and args.init_from is None and not os.path.isfile(
                 os.path.join(os.path.abspath(args.run_dir), "ckpt", "last.pt")):
             log.warning("--stage-train all without --init-from: the coarse model and the stage train from scratch")
-        if loss_cfg.lambda_smooth == 0 and loss_cfg.lambda_fold == 0 and loss_cfg.lambda_stage_inv_fold == 0:
+        if (loss_cfg.lambda_smooth == 0 and loss_cfg.lambda_fold == 0 and loss_cfg.lambda_stage_inv_fold == 0
+                and loss_cfg.lambda_stage_composed_fold == 0):
             log.warning("--lambda-smooth 0 and --lambda-fold 0: the stage displacement is not regularised")
         if stage_cfg.train == "stage" and args.cascade == "recursive":
             log.info("--recursive-grad has no effect with --stage-train stage (the coarse passes carry no graph)")
@@ -675,6 +749,22 @@ def run(argv=None):
                      loss_cfg.stage_inv_fold_form, loss_cfg.stage_inv_fold_tau,
                      ", delta %g" % loss_cfg.stage_inv_fold_delta if loss_cfg.stage_inv_fold_form == "barrier"
                      else "", args.group_size * args.patches * (k - 2) ** 3)
+        if loss_cfg.lambda_stage_composed_fold == 0:  # composed stage fold term (stage-composed-fold design 7)
+            if any(getattr(loss_cfg, f) != getattr(lc0, f) for f in STAGE_COMPOSED_FOLD_FIELDS[1:]):
+                log.warning("--stage-composed-fold-map / -form / -tau / -delta / -pairs / -patch-size / -guard / "
+                            "-chunk have no effect with --lambda-stage-composed-fold 0")
+        else:
+            k, m, ks, g = (args.patch_size, loss_cfg.stage_composed_fold_pairs, loss_cfg.stage_composed_fold_patch_size,
+                           loss_cfg.stage_composed_fold_guard)
+            log.info("composed stage fold term: map %s, weight %g, form %s, tau %g%s; %d pairs x %d lattices of %d^3 in "
+                     "target space (%d points, %d det points per step), guard %d (usable template block %d^3 of the "
+                     "%d^3 stage lattices), chunk %d", loss_cfg.stage_composed_fold_map,
+                     loss_cfg.lambda_stage_composed_fold, loss_cfg.stage_composed_fold_form,
+                     loss_cfg.stage_composed_fold_tau,
+                     ", delta %g" % loss_cfg.stage_composed_fold_delta
+                     if loss_cfg.stage_composed_fold_form == "barrier" else "",
+                     m, args.patches, ks, m * args.patches * ks ** 3, m * args.patches * (ks - 2) ** 3, g,
+                     k + 2 * (stage_cfg.margin - g), k + 2 * stage_cfg.margin, loss_cfg.stage_composed_fold_chunk)
     if loss_cfg.fold_form == "barrier" and loss_cfg.fold_tau == LossConfig().fold_tau:
         log.warning("--fold-form barrier with the hinge default --fold-tau %g: the barrier's margin zone is "
                     "(%g, %g); the design's barrier uses --fold-tau 0.3", loss_cfg.fold_tau, loss_cfg.fold_delta,
@@ -687,6 +777,11 @@ def run(argv=None):
         log.warning("--stage-inv-fold-form barrier with the hinge default --stage-inv-fold-tau %g: the barrier's margin "
                     "zone is (%g, %g); the first test runs use --stage-inv-fold-tau 0.3", loss_cfg.stage_inv_fold_tau,
                     loss_cfg.stage_inv_fold_delta, loss_cfg.stage_inv_fold_tau)
+    if (loss_cfg.lambda_stage_composed_fold > 0 and loss_cfg.stage_composed_fold_form == "barrier"
+            and loss_cfg.stage_composed_fold_tau == LossConfig().stage_composed_fold_tau):
+        log.warning("--stage-composed-fold-form barrier with the hinge default --stage-composed-fold-tau %g: the "
+                    "barrier's margin zone is (%g, %g)", loss_cfg.stage_composed_fold_tau,
+                    loss_cfg.stage_composed_fold_delta, loss_cfg.stage_composed_fold_tau)
     run_dir = os.path.abspath(args.run_dir)
     ckpt_dir = os.path.join(run_dir, "ckpt")
     last_path, best_path = os.path.join(ckpt_dir, "last.pt"), os.path.join(ckpt_dir, "best.pt")

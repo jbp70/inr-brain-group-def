@@ -332,6 +332,43 @@ def test_probe_memory_stage_inverse_variants():
     assert any(submit in ln for ln in header)
 
 
+PROBE_STAGE_CF_VARIANTS = {    # stage-composed-fold design 6: variant -> (base variant, added flags)
+    "stg_x2_aligned_cf16": ("stg_x2_aligned", "--lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16"),
+    "stg_v2_aligned_cf16": ("stg_v2_aligned", "--lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16"),
+    "stg_v2_aligned_cf32": ("stg_v2_aligned", "--lambda-stage-composed-fold 1 --stage-composed-fold-pairs 32"),
+    "stg_v2_aligned_cfi16": ("stg_v2_aligned_cf16", "--stage-composed-fold-map inverse"),
+}
+
+
+def test_probe_memory_stage_composed_variants():
+    """T-C12: every composed-term variant of slurm/probe_memory.sh is its base variant's flags plus the term's flags;
+    the header documents each and has the one-job submit line (pinned to the RTX 8000)."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = sorted(set(PROBE_STAGE_CF_VARIANTS) | {b for b, _ in PROBE_STAGE_CF_VARIANTS.values()})
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    for v, (base, extra) in PROBE_STAGE_CF_VARIANTS.items():
+        assert got[base] != "UNKNOWN", base
+        assert got[v] == got[base] + " " + extra, v
+    assert got["stg_v2_aligned_cfi16"] == ("--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 "
+                                           "--lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad full "
+                                           "--svf-factor 2 --svf-residual 0 --implicit-stage 1 --stage-context aligned "
+                                           "--stage-train stage --lambda-stage-composed-fold 1 "
+                                           "--stage-composed-fold-pairs 16 --stage-composed-fold-map inverse")
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    for v in PROBE_STAGE_CF_VARIANTS:
+        assert any(ln.split()[1:2] == [v] for ln in header), v
+    submit = ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_cf16 '
+              'stg_v2_aligned stg_v2_aligned_cf16 stg_v2_aligned_cf32 stg_v2_aligned_cfi16" N_LIST=16,24,32 P_LIST=48 '
+              'MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --gpus=quadro_rtx_8000:1 '
+              '--time=01:00:00 --mem=64G slurm/probe_memory.sh')
+    assert any(submit in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:

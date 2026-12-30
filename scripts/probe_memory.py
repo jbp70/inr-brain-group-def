@@ -9,7 +9,9 @@
         [--lambda-pair-fold 1 --pair-fold-pairs 16 --pair-fold-patches 16 --pair-fold-patch-size 9 \
          --pair-fold-chunk 4] \
         [--implicit-stage 1 --stage-context aligned|same_voxel|none --stage-margin 3 --stage-train stage|all \
-         --stage-chunk 1] --out probe.json
+         --stage-chunk 1 [--lambda-stage-inv-fold 1] [--lambda-stage-composed-fold 1 \
+         --stage-composed-fold-map pair|inverse --stage-composed-fold-pairs 16 --stage-composed-fold-patch-size 5 \
+         --stage-composed-fold-guard 3 --stage-composed-fold-chunk 4]] --out probe.json
 
 The parent process launches one subprocess per configuration (``--single``), so an OOM cannot
 poison later configurations; for a given (MLP, P) the N sweep stops after the first OOM. Each
@@ -54,6 +56,16 @@ Inverse stage fold term (stage-inverse-fold design 3.6): --lambda-stage-inv-fold
 tau and delta (they do not change the cost): the child also integrates exp(-w) on the training lattices.
 Records gain lambda_stage_inv_fold (always; 0.0 without the term); the label gets ':inv' at the end of
 the '+stg:' suffix. Older records read as weight 0.
+
+Composed stage fold term (stage-composed-fold design 6, 7): --lambda-stage-composed-fold W > 0 (finite; needs
+--implicit-stage 1 and --stage-train stage, checked in the parent) goes into the stage child's LossConfig with
+--stage-composed-fold-map pair | inverse, min(--stage-composed-fold-pairs, N) pairs, --stage-composed-fold-patch-size
+k_s, --stage-composed-fold-guard G (<= --stage-margin, k_s <= --patch-size + 2 (margin - G) - 1) and
+--stage-composed-fold-chunk; form / tau / delta stay at their defaults (they do not change the cost). Records gain
+lambda_stage_composed_fold, stage_composed_fold_map, stage_composed_fold_pairs (requested),
+stage_composed_fold_pairs_used (child, with the term), stage_composed_fold_patch_size, stage_composed_fold_guard and
+stage_composed_fold_chunk; the label gets ':cf<M>' (pair map) or ':cfi<M>' (inverse map), M the requested pairs, at
+the end of the '+stg:' suffix. Older records read as weight 0.
 """
 import argparse
 import json
@@ -75,6 +87,7 @@ STAGE_CONTEXTS = ("aligned", "same_voxel", "none")   # = inrgroup.stage.STAGE_CO
 STAGE_TRAIN_MODES = ("stage", "all")                 # = inrgroup.stage.STAGE_TRAIN_MODES
 DEFAULT_MARGIN = 3                                   # = inrgroup.stage.DEFAULT_MARGIN
 MAX_MARGIN = 8                                       # = inrgroup.stage.MAX_MARGIN
+STAGE_COMPOSED_MAPS = ("pair", "inverse")            # = inrgroup.stagefold.MAPS
 
 
 def _ints(s):
@@ -128,6 +141,13 @@ def build_parser():
     a("--stage-chunk", type=int, default=1, help="subjects per checkpointed stage decode chunk")
     a("--lambda-stage-inv-fold", type=float, default=0.0,
       help="--implicit-stage 1: inverse stage fold term weight (0 = off; the cost does not depend on the weight)")
+    a("--lambda-stage-composed-fold", type=float, default=0.0,
+      help="--implicit-stage 1, --stage-train stage: composed stage fold term weight (0 = off)")
+    a("--stage-composed-fold-map", default="pair", choices=STAGE_COMPOSED_MAPS)
+    a("--stage-composed-fold-pairs", type=int, default=16, help="pairs per step (the child uses min(pairs, N))")
+    a("--stage-composed-fold-patch-size", type=int, default=5, help="k_s of the target-space lattices")
+    a("--stage-composed-fold-guard", type=int, default=3, help="corner nodes >= G nodes inside the stage lattices")
+    a("--stage-composed-fold-chunk", type=int, default=4, help="pairs per checkpointed chunk")
     a("--device", default="cuda")
     a("--memory-fraction", type=float, default=None)
     a("--timeout", type=float, default=1800.0, help="seconds per configuration")
@@ -150,7 +170,13 @@ def _record(args, mlp, n, patches):
             "stage1_residual": bool(args.stage1_residual) if args.cascade == "frozen" else None,
             "lambda_pair_fold": args.lambda_pair_fold, "pair_fold_pairs": args.pair_fold_pairs,
             "pair_fold_patches": args.pair_fold_patches, "pair_fold_patch_size": args.pair_fold_patch_size,
-            "pair_fold_chunk": args.pair_fold_chunk, "lambda_stage_inv_fold": args.lambda_stage_inv_fold}
+            "pair_fold_chunk": args.pair_fold_chunk, "lambda_stage_inv_fold": args.lambda_stage_inv_fold,
+            "lambda_stage_composed_fold": args.lambda_stage_composed_fold,
+            "stage_composed_fold_map": args.stage_composed_fold_map,
+            "stage_composed_fold_pairs": args.stage_composed_fold_pairs,
+            "stage_composed_fold_patch_size": args.stage_composed_fold_patch_size,
+            "stage_composed_fold_guard": args.stage_composed_fold_guard,
+            "stage_composed_fold_chunk": args.stage_composed_fold_chunk}
     stg = bool(args.implicit_stage)
     rec.update(implicit_stage=stg, stage_context=args.stage_context if stg else None,
                stage_margin=args.stage_margin if stg else None, stage_train=args.stage_train if stg else None,
@@ -192,6 +218,34 @@ def _stage_inv_fold_errors(args):
     if w > 0 and not args.implicit_stage:
         return ["--lambda-stage-inv-fold needs --implicit-stage 1"]
     return []
+
+
+def _stage_composed_fold_errors(args):
+    """Messages for composed stage fold flags the child cannot build (checked in the parent, exit 2): the
+    LossConfig ranges always, the model / lattice rules with the term on."""
+    w = args.lambda_stage_composed_fold
+    if not math.isfinite(w) or w < 0:
+        return ["--lambda-stage-composed-fold must be finite and >= 0, got %r" % w]
+    errs = []
+    for name, low in (("stage_composed_fold_pairs", 1), ("stage_composed_fold_patch_size", 3),
+                      ("stage_composed_fold_guard", 2), ("stage_composed_fold_chunk", 1)):
+        if getattr(args, name) < low:
+            errs.append("--%s must be >= %d, got %d" % (name.replace("_", "-"), low, getattr(args, name)))
+    if w == 0 or errs:
+        return errs
+    if not args.implicit_stage:
+        return ["--lambda-stage-composed-fold needs --implicit-stage 1"]
+    if args.stage_train == "all":
+        errs.append("--lambda-stage-composed-fold needs --stage-train stage")
+    g = args.stage_composed_fold_guard
+    if g > args.stage_margin:
+        errs.append("--stage-composed-fold-guard %d exceeds --stage-margin %d" % (g, args.stage_margin))
+    else:
+        usable = args.patch_size + 2 * (args.stage_margin - g)
+        if args.stage_composed_fold_patch_size > usable - 1:
+            errs.append("--stage-composed-fold-patch-size %d does not fit the usable template block %d^3 (needs <= %d)"
+                        % (args.stage_composed_fold_patch_size, usable, usable - 1))
+    return errs
 
 
 def _pair_fold_errors(args):
@@ -329,6 +383,13 @@ def single(args):
                               amp=args.amp, flip_prob=0.5, cascade=runtime, pair_fold=term)
         else:
             inv_kw = {"lambda_stage_inv_fold": args.lambda_stage_inv_fold} if args.implicit_stage else {}
+            if args.implicit_stage and args.lambda_stage_composed_fold > 0:   # stage-composed-fold design 6
+                rec["stage_composed_fold_pairs_used"] = m_cf = min(args.stage_composed_fold_pairs, args.n)
+                inv_kw.update(lambda_stage_composed_fold=args.lambda_stage_composed_fold,
+                              stage_composed_fold_map=args.stage_composed_fold_map, stage_composed_fold_pairs=m_cf,
+                              stage_composed_fold_patch_size=args.stage_composed_fold_patch_size,
+                              stage_composed_fold_guard=args.stage_composed_fold_guard,
+                              stage_composed_fold_chunk=args.stage_composed_fold_chunk)
             loss_cfg = LossConfig(ncc_window=args.ncc_window, lambda_smooth_coarse=args.lambda_smooth_coarse, **inv_kw)
             trainer = Trainer(model, loss_cfg, sampler, device, lr=1e-4, warmup=0,
                               steps=max(1, args.steps), amp=args.amp, flip_prob=0.5, cascade=runtime, **stage_kw)
@@ -388,7 +449,13 @@ def _run_child(args, mlp, n, patches):
            "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk),
            "--implicit-stage", str(int(args.implicit_stage)), "--stage-context", args.stage_context,
            "--stage-margin", str(args.stage_margin), "--stage-train", args.stage_train,
-           "--stage-chunk", str(args.stage_chunk), "--lambda-stage-inv-fold", repr(float(args.lambda_stage_inv_fold))]
+           "--stage-chunk", str(args.stage_chunk), "--lambda-stage-inv-fold", repr(float(args.lambda_stage_inv_fold)),
+           "--lambda-stage-composed-fold", repr(float(args.lambda_stage_composed_fold)),
+           "--stage-composed-fold-map", args.stage_composed_fold_map,
+           "--stage-composed-fold-pairs", str(args.stage_composed_fold_pairs),
+           "--stage-composed-fold-patch-size", str(args.stage_composed_fold_patch_size),
+           "--stage-composed-fold-guard", str(args.stage_composed_fold_guard),
+           "--stage-composed-fold-chunk", str(args.stage_composed_fold_chunk)]
     for k in ("enc_widths", "feature_scales"):
         if getattr(args, k) is not None:
             cmd += ["--" + k.replace("_", "-"), ",".join(str(v) for v in getattr(args, k))]
@@ -427,16 +494,21 @@ def _deform_label(r):
     """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
     cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
     V2x<K>:<grad> (recursive). With the pair-map fold term on, '+pf<pairs>' (requested pairs) is
-    appended; with the implicit stage '+stg:<context>[:all][:m<E>][:inv]' (':all' for mode all, ':m<E>'
-    for a margin other than 3, ':inv' with the inverse stage fold term). Older records read as plain
-    (and as weight 0, no stage)."""
+    appended; with the implicit stage '+stg:<context>[:all][:m<E>][:inv][:cf<M>|:cfi<M>]' (':all' for mode
+    all, ':m<E>' for a margin other than 3, ':inv' with the inverse stage fold term, ':cf<M>' / ':cfi<M>' with
+    the composed stage fold term on the pair / inverse map, M the requested pairs). Older records read as
+    plain (and as weight 0, no stage)."""
     cascade = r.get("cascade") or "none"
     pf = "+pf%s" % r.get("pair_fold_pairs") if (r.get("lambda_pair_fold") or 0) > 0 else ""
     if r.get("implicit_stage"):
         margin = r.get("stage_margin")
-        pf += "+stg:%s%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
-                                 ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "",
-                                 ":inv" if (r.get("lambda_stage_inv_fold") or 0) > 0 else "")
+        cf = ""
+        if (r.get("lambda_stage_composed_fold") or 0) > 0:
+            cf = ":%s%s" % ("cfi" if r.get("stage_composed_fold_map") == "inverse" else "cf",
+                            r.get("stage_composed_fold_pairs"))
+        pf += "+stg:%s%s%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
+                                   ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "",
+                                   ":inv" if (r.get("lambda_stage_inv_fold") or 0) > 0 else "", cf)
     if cascade == "recursive":
         return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full") + pf
     d = r.get("deformation") or "centered_disp"
@@ -465,7 +537,8 @@ def table(records):
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
-    errs = _cascade_errors(args) + _pair_fold_errors(args) + _stage_errors(args) + _stage_inv_fold_errors(args)
+    errs = (_cascade_errors(args) + _pair_fold_errors(args) + _stage_errors(args) + _stage_inv_fold_errors(args)
+            + _stage_composed_fold_errors(args))
     if errs:
         parser.error("; ".join(errs))
     if args.single:

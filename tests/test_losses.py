@@ -583,7 +583,8 @@ def test_stage_inv_fold_config_defaults_and_round_trip():
         assert getattr(cfg, key) == value and type(getattr(cfg, key)) is type(value), key
     names = list(cfg.to_dict())
     i = names.index("fold_delta")
-    assert names[i + 1:i + 5] == list(STAGE_INV_DEFAULTS) and names[i + 5] == "lambda_smooth_coarse"
+    # the composed stage fold fields follow (stage-composed-fold design 4.6): all stage fold settings stay together
+    assert names[i + 1:i + 5] == list(STAGE_INV_DEFAULTS) and names[i + 5] == "lambda_stage_composed_fold"
     cfg = LossConfig(lambda_stage_inv_fold=20.0, stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3,
                      stage_inv_fold_delta=0.05)
     assert LossConfig.from_dict(cfg.to_dict()) == cfg
@@ -678,3 +679,73 @@ def test_stage_inverse_fold_affine(device):
         assert torch.equal(fwd["loss_fold"], inv["loss_stage_inv_fold"]) and torch.equal(fwd["fold_frac"],
                                                                                           inv["stage_inv_fold_frac"])
         assert torch.equal(fwd["neardet_frac"], inv["stage_inv_neardet_frac"])
+
+
+# ------------------------------------------------------------------ composed stage fold term (stage-composed-fold 4.6)
+STAGE_COMPOSED_DEFAULTS = dict(lambda_stage_composed_fold=0.0, stage_composed_fold_map="pair",
+                               stage_composed_fold_form="hinge", stage_composed_fold_tau=0.05,
+                               stage_composed_fold_delta=0.02, stage_composed_fold_pairs=16,
+                               stage_composed_fold_patch_size=5, stage_composed_fold_guard=3,
+                               stage_composed_fold_chunk=4)
+
+
+def test_stage_composed_fold_config_defaults_and_round_trip():
+    """T-C13 / AC 13: defaults and types, position right after stage_inv_fold_delta (before lambda_smooth_coarse),
+    round trip, and a loss_config of an older checkpoint (without the 9 keys) loads with the defaults."""
+    from inrgroup.losses import STAGE_COMPOSED_MAPS
+    assert STAGE_COMPOSED_MAPS == ("pair", "inverse")
+    cfg = LossConfig()
+    for key, value in STAGE_COMPOSED_DEFAULTS.items():
+        assert getattr(cfg, key) == value and type(getattr(cfg, key)) is type(value), key
+    names = list(cfg.to_dict())
+    i = names.index("stage_inv_fold_delta")
+    assert names[i + 1:i + 10] == list(STAGE_COMPOSED_DEFAULTS) and names[i + 10] == "lambda_smooth_coarse"
+    cfg = LossConfig(lambda_stage_composed_fold=1000.0, stage_composed_fold_map="inverse",
+                     stage_composed_fold_form="barrier", stage_composed_fold_tau=0.3, stage_composed_fold_delta=0.05,
+                     stage_composed_fold_pairs=8, stage_composed_fold_patch_size=3, stage_composed_fold_guard=2,
+                     stage_composed_fold_chunk=1)
+    assert LossConfig.from_dict(cfg.to_dict()) == cfg
+    old = LossConfig().to_dict()
+    for key in STAGE_COMPOSED_DEFAULTS:
+        del old[key]
+    assert LossConfig.from_dict(old) == LossConfig()
+
+
+@pytest.mark.parametrize("bad, match", [
+    (dict(lambda_stage_composed_fold=-1.0), "loss weights"),
+    (dict(lambda_stage_composed_fold=float("nan")), "lambda_stage_composed_fold must be finite"),
+    (dict(lambda_stage_composed_fold=float("inf")), "lambda_stage_composed_fold must be finite"),
+    (dict(stage_composed_fold_map="both"), "stage_composed_fold_map must be one of"),
+    (dict(stage_composed_fold_form="bogus"), "stage_composed_fold_form must be one of"),
+    (dict(stage_composed_fold_tau=float("nan")), "stage_composed_fold_tau must be finite"),
+    (dict(stage_composed_fold_tau=float("inf")), "stage_composed_fold_tau must be finite"),
+    (dict(stage_composed_fold_form="barrier", stage_composed_fold_tau=0.0), "needs stage_composed_fold_tau > 0"),
+    (dict(stage_composed_fold_form="barrier", stage_composed_fold_tau=0.3, stage_composed_fold_delta=0.3),
+     "stage_composed_fold_delta"),
+    (dict(stage_composed_fold_form="barrier", stage_composed_fold_tau=0.3, stage_composed_fold_delta=0.0),
+     "stage_composed_fold_delta"),
+    (dict(stage_composed_fold_form="barrier", stage_composed_fold_delta=0.05), "stage_composed_fold_delta"),
+    (dict(stage_composed_fold_pairs=0), "stage_composed_fold_pairs must be an int >= 1"),
+    (dict(stage_composed_fold_pairs=True), "stage_composed_fold_pairs"),
+    (dict(stage_composed_fold_patch_size=2), "stage_composed_fold_patch_size must be an int >= 3"),
+    (dict(stage_composed_fold_patch_size=4.5), "stage_composed_fold_patch_size"),
+    (dict(stage_composed_fold_guard=1), "stage_composed_fold_guard must be an int >= 2"),
+    (dict(stage_composed_fold_guard="3"), "stage_composed_fold_guard"),
+    (dict(stage_composed_fold_chunk=0), "stage_composed_fold_chunk must be an int >= 1")])
+def test_stage_composed_fold_config_rejections(bad, match):
+    with pytest.raises(ValueError, match=match):
+        LossConfig(**bad)
+
+
+def test_stage_composed_fold_config_accepts():
+    LossConfig(stage_composed_fold_tau=0.0, stage_composed_fold_delta=0.5)      # the hinge ignores the delta
+    LossConfig(stage_composed_fold_tau=2.0)                                     # no upper bound (the tests use 2.0)
+    LossConfig(stage_composed_fold_form="barrier")                              # tau 0.05 / delta 0.02 is valid
+    LossConfig(stage_composed_fold_form="barrier", stage_composed_fold_tau=0.3, stage_composed_fold_delta=0.02,
+               lambda_stage_composed_fold=1e6, stage_composed_fold_pairs=1, stage_composed_fold_patch_size=3,
+               stage_composed_fold_guard=2, stage_composed_fold_chunk=1)
+    # the inverse stage and pair-fold settings stay independent
+    cfg = LossConfig(stage_inv_fold_form="barrier", stage_inv_fold_tau=0.3, stage_composed_fold_form="hinge",
+                     stage_composed_fold_tau=0.05, pair_fold_tau=0.5)
+    assert (cfg.stage_inv_fold_form, cfg.stage_composed_fold_form, cfg.stage_composed_fold_tau,
+            cfg.pair_fold_tau) == ("barrier", "hinge", 0.05, 0.5)

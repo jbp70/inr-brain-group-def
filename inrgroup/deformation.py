@@ -28,7 +28,7 @@ A new variant subclasses `DeformationModel`, implements `maps(feats, x_mm, subje
 """
 import math
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -48,12 +48,15 @@ class DeformationParts:
     none); ``coarse_disp``: the integrated coarse displacement [N, 3, X', Y', Z'] mm (None if the
     model has no coarse field); ``coarse_spacing``: its grid spacing (mm per axis); ``inv_disp``: the
     displacement of the inverse stage map exp(-w) - id [N, K, 3] mm at the same points (implicit stage
-    with the inverse fold term, set by `train.Trainer._stage_maps`; None otherwise)."""
+    with the inverse fold term, set by `train.Trainer._stage_maps`; None otherwise); ``stage_ctx``: the
+    stage lattice context of the composed stage fold term (`stagefold.StageComposedContext`, set by
+    `train.Trainer._stage_maps` with the term on; None otherwise)."""
     maps: torch.Tensor
     reg_disp: Optional[torch.Tensor] = None
     coarse_disp: Optional[torch.Tensor] = None
     coarse_spacing: Optional[Tuple[float, float, float]] = None
     inv_disp: Optional[torch.Tensor] = None
+    stage_ctx: Optional[Any] = None
 
 
 class DeformationModel(nn.Module):

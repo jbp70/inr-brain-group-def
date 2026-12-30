@@ -481,7 +481,7 @@ class CascadeRuntime:
             return phi, parts, extra, stats, records
         return phi, parts, extra, stats
 
-    def stage_coarse(self, images, amp, frozen):
+    def stage_coarse(self, images, amp, frozen, keep_fields=False):
         """Coarse part of a training step of a recursive cascade with the implicit stage
         (implicit-group-stage design 4.2): returns (feats1, us, extra_losses, stats) with ``feats1``
         the pass-1 `GroupFeatures` of the ORIGINAL images (feature heads included; with a frozen
@@ -490,11 +490,19 @@ class CascadeRuntime:
         (``loss_smooth_coarse_pass<k>``, ``pass<k>_disp_mm``, ``prewarp_nonfinite``). Passes >= 2 are
         encoded without feature heads. A pass is tracked (grad) when grad is enabled, ``frozen`` is
         False and ``recursive_grad`` is "full" or it is the last pass; with ``frozen`` every u, the
-        pre-warps and the extras carry no graph (no extras are built)."""
+        pre-warps and the extras carry no graph (no extras are built).
+
+        ``keep_fields`` (composed stage fold term, stage-composed-fold design 6): also return the per-pass
+        `pairfold.PassFields` records (pass 1 first; `stagefold.pass_record`, built in each pass's grad
+        mode) as a fifth element; ValueError with non-default `set_integration` settings."""
         if self.mode != "recursive":
             raise CascadeError("stage_coarse needs --cascade recursive (frozen cascades do not support the stage)")
         model = self.model
         dfm = model.deformation
+        if keep_fields:
+            from . import stagefold as SF       # lazy: stagefold must not depend on cascade
+            SF.check_integration(dfm)
+            records = []
         grid = model.grid
         f = dfm._int_factor()
         k_last = self.passes
@@ -513,6 +521,8 @@ class CascadeRuntime:
                     feats = model.encode(inp, amp=amp, heads=False)
                 u = dfm.coarse(feats, images.device)
                 us.append(u)
+                if keep_fields:
+                    records.append(SF.pass_record(dfm, feats, u))
                 if k < k_last:
                     if track and self.lambda_smooth_coarse > 0:
                         extra["loss_smooth_coarse_pass%d" % k] = compat.checkpoint(LS.smoothness_grid, u,
@@ -522,6 +532,8 @@ class CascadeRuntime:
             del feats
             stats["pass%d_disp_mm" % k] = _mean_norm(u, 1)
         stats["prewarp_nonfinite"] = nonfinite
+        if keep_fields:
+            return feats1, us, extra, stats, records
         return feats1, us, extra, stats
 
     # -------------------------------------------------------------- dense (validation, tools)

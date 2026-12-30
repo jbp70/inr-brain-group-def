@@ -355,6 +355,104 @@ def test_probe_stage_inverse_labels():
     assert pm._deform_label(dict(stg, implicit_stage=False, lambda_stage_inv_fold=1.0)) == "svf2_nores"
 
 
+# Composed stage fold term (stage-composed-fold design 6 / slurm/probe_memory.sh): (flags, label, recursive, map). The
+# tiny probe's 5^3 patches give a usable 5^3 block at margin 3 / guard 3, so the target lattices are 3^3 here.
+_CF = " --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16 --stage-composed-fold-patch-size 3"
+STAGE_CF_VARIANTS = {
+    "stg_x2_aligned_cf16": (STAGE_VARIANTS["stg_x2_aligned"][0] + _CF, "svf2_nores+stg:aligned:cf16", False, "pair"),
+    "stg_v2_aligned_cf16": (STAGE_VARIANTS["stg_v2_aligned"][0] + _CF, "V2x2:full+stg:aligned:cf16", True, "pair"),
+    "stg_v2_aligned_cfi16": (STAGE_VARIANTS["stg_v2_aligned"][0] + _CF + " --stage-composed-fold-map inverse",
+                             "V2x2:full+stg:aligned:cfi16", True, "inverse"),
+}
+
+
+@pytest.mark.parametrize("variant", sorted(STAGE_CF_VARIANTS))
+def test_probe_tiny_stage_composed(device, tmp_path, variant):
+    """T-C12: the composed-term probe variants run on the device (AMP on cuda): status ok, the term's record fields
+    (pairs used = min(16, n)) and the ':cf16' / ':cfi16' labels in the records and the table."""
+    flags, label, recursive, map_name = STAGE_CF_VARIANTS[variant]
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + flags.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["lambda_stage_composed_fold"] == 1.0 and r["stage_composed_fold_map"] == map_name
+        assert r["stage_composed_fold_pairs"] == 16 and r["stage_composed_fold_pairs_used"] == r["n"]
+        assert r["stage_composed_fold_patch_size"] == 3 and r["stage_composed_fold_guard"] == 3
+        assert r["stage_composed_fold_chunk"] == 4 and r["lambda_stage_inv_fold"] == 0.0
+        assert r["implicit_stage"] is True and r["stage_train"] == "stage"
+        assert r["cascade"] == ("recursive" if recursive else "none")
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    pm = _probe_module()
+    assert all(pm._deform_label(r) == label for r in recs)
+    assert label in res.stdout
+
+
+def test_probe_stage_composed_off(tmp_path):
+    """T-C12: without the term the record reads weight 0 (the settings at their defaults, no pairs used) and the label
+    has no ':cf'."""
+    out = str(tmp_path / "probe.json")
+    flags = STAGE_VARIANTS["stg_x2_aligned"][0].split()
+    res = _probe(_SVF + flags + ["--n-list", "2", "--steps", "1", "--device", "cpu", "--out", out], tmp_path)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        (r,) = json.load(f)["records"]
+    assert r["status"] == "ok" and r["lambda_stage_composed_fold"] == 0.0 and "stage_composed_fold_pairs_used" not in r
+    assert (r["stage_composed_fold_map"], r["stage_composed_fold_pairs"], r["stage_composed_fold_patch_size"],
+            r["stage_composed_fold_guard"], r["stage_composed_fold_chunk"]) == ("pair", 16, 5, 3, 4)
+    assert _probe_module()._deform_label(r) == "svf2_nores+stg:aligned" and ":cf" not in res.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-composed-fold", "-1"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-composed-fold", "nan"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-composed-fold", "inf"],
+    ["--svf-residual", "0", "--lambda-stage-composed-fold", "1", "--stage-composed-fold-patch-size", "3"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-train", "all", "--lambda-stage-composed-fold", "1",
+     "--stage-composed-fold-patch-size", "3"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-composed-fold-pairs", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-composed-fold-patch-size", "2"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-composed-fold-guard", "1"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-composed-fold-chunk", "0"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-composed-fold", "1",
+     "--stage-composed-fold-patch-size", "3", "--stage-composed-fold-guard", "4"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--lambda-stage-composed-fold", "1"],   # k_s 5 in a 5^3 block
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-composed-fold-map", "both"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_stage_composed_flags_exit_2(tmp_path, bad):
+    """T-C12: composed-term flags the child cannot build exit 2 in the parent, before any child."""
+    out = tmp_path / "probe.json"
+    res = _probe(["--deformation", "svf_coarse"] + bad + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and "stage-composed-fold" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+
+
+def test_probe_stage_composed_labels():
+    """T-C12: ':cf<M>' / ':cfi<M>' (M = the requested pairs) close the '+stg:' suffix only with the term on; older
+    records read as weight 0."""
+    pm = _probe_module()
+    stg = {"mlp": "fourier", "n": 8, "patches": 48, "k_points": 48 * 11 ** 3, "deformation": "svf_coarse",
+           "svf_factor": 2, "svf_residual": False, "implicit_stage": True, "stage_context": "aligned",
+           "stage_train": "stage", "stage_margin": 3}
+    on = dict(stg, lambda_stage_composed_fold=1.0, stage_composed_fold_map="pair", stage_composed_fold_pairs=16,
+              stage_composed_fold_pairs_used=8)
+    assert pm._deform_label(stg) == "svf2_nores+stg:aligned"
+    assert pm._deform_label(dict(on, lambda_stage_composed_fold=0.0)) == "svf2_nores+stg:aligned"
+    assert pm._deform_label(on) == "svf2_nores+stg:aligned:cf16"
+    assert pm._deform_label(dict(on, stage_composed_fold_map="inverse")) == "svf2_nores+stg:aligned:cfi16"
+    assert pm._deform_label(dict(on, lambda_stage_inv_fold=1.0, stage_train="all", stage_margin=4,
+                                 stage_composed_fold_pairs=32)) == "svf2_nores+stg:aligned:all:m4:inv:cf32"
+    assert pm._deform_label(dict(on, cascade="recursive", passes=2, recursive_grad="full")) == \
+        "V2x2:full+stg:aligned:cf16"
+    assert pm._deform_label(dict(on, implicit_stage=False)) == "svf2_nores"
+
+
 def _probe_module():
     spec = importlib.util.spec_from_file_location("probe_memory_mod", SCRIPT)
     mod = importlib.util.module_from_spec(spec)
