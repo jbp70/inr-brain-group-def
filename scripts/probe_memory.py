@@ -9,7 +9,7 @@
         [--lambda-pair-fold 1 --pair-fold-pairs 16 --pair-fold-patches 16 --pair-fold-patch-size 9 \
          --pair-fold-chunk 4] \
         [--implicit-stage 1 --stage-context aligned|same_voxel|none --stage-margin 3 --stage-train stage|all \
-         --stage-chunk 1 [--lambda-stage-inv-fold 1] [--lambda-stage-composed-fold 1 \
+         --stage-chunk 1 --stage-features pass1|pass2 [--lambda-stage-inv-fold 1] [--lambda-stage-composed-fold 1 \
          --stage-composed-fold-map pair|inverse --stage-composed-fold-pairs 16 --stage-composed-fold-patch-size 5 \
          --stage-composed-fold-guard 3 --stage-composed-fold-chunk 4]] --out probe.json
 
@@ -51,6 +51,12 @@ the memory). Only svf_coarse without the residual (--svf-residual 0), --svf-step
 stage_chunk (None without the stage); the label gets '+stg:<context>[:all][:m<E>]' (':m<E>' only
 for E != 3). Older records read as no stage.
 
+Pass-2 features (stage-pass2-features design 6): --stage-features pass1 | pass2 (default pass1) selects the
+encoder pass whose feature heads the stage reads; pass2 needs --implicit-stage 1 and --cascade recursive
+(checked in the parent, exit 2), --stage-features pass2 without --implicit-stage 1 exits 2 as well. Records
+gain stage_features (None without the stage); the label gets ':p2' right after the context
+('V2x2:full+stg:aligned:p2'). Older records read as pass1 (no suffix).
+
 Inverse stage fold term (stage-inverse-fold design 3.6): --lambda-stage-inv-fold W > 0 (finite; needs
 --implicit-stage 1, checked in the parent) goes into the stage child's LossConfig with the default form,
 tau and delta (they do not change the cost): the child also integrates exp(-w) on the training lattices.
@@ -88,6 +94,7 @@ STAGE_TRAIN_MODES = ("stage", "all")                 # = inrgroup.stage.STAGE_TR
 DEFAULT_MARGIN = 3                                   # = inrgroup.stage.DEFAULT_MARGIN
 MAX_MARGIN = 8                                       # = inrgroup.stage.MAX_MARGIN
 STAGE_COMPOSED_MAPS = ("pair", "inverse")            # = inrgroup.stagefold.MAPS
+STAGE_FEATURES = ("pass1", "pass2")                  # = inrgroup.stage.STAGE_FEATURES
 
 
 def _ints(s):
@@ -139,6 +146,8 @@ def build_parser():
     a("--stage-train", default="stage", choices=STAGE_TRAIN_MODES,
       help="stage = random coarse model frozen (no init); all = joint")
     a("--stage-chunk", type=int, default=1, help="subjects per checkpointed stage decode chunk")
+    a("--stage-features", default="pass1", choices=STAGE_FEATURES,
+      help="--implicit-stage 1: the encoder pass whose feature heads the stage reads (pass2: --cascade recursive)")
     a("--lambda-stage-inv-fold", type=float, default=0.0,
       help="--implicit-stage 1: inverse stage fold term weight (0 = off; the cost does not depend on the weight)")
     a("--lambda-stage-composed-fold", type=float, default=0.0,
@@ -180,15 +189,19 @@ def _record(args, mlp, n, patches):
     stg = bool(args.implicit_stage)
     rec.update(implicit_stage=stg, stage_context=args.stage_context if stg else None,
                stage_margin=args.stage_margin if stg else None, stage_train=args.stage_train if stg else None,
-               stage_chunk=args.stage_chunk if stg else None)
+               stage_chunk=args.stage_chunk if stg else None, stage_features=args.stage_features if stg else None)
     return rec
 
 
 def _stage_errors(args):
     """Messages for implicit-stage flags the child cannot build (checked in the parent, exit 2)."""
     if not args.implicit_stage:
+        if args.stage_features != "pass1":
+            return ["--stage-features %s needs --implicit-stage 1" % args.stage_features]
         return []
     errs = []
+    if args.stage_features == "pass2" and args.cascade != "recursive":
+        errs.append("--stage-features pass2 needs --cascade recursive (got --cascade %s)" % args.cascade)
     if args.deformation != "svf_coarse":
         errs.append("--implicit-stage 1 needs --deformation svf_coarse, got %s" % args.deformation)
     if args.svf_residual:
@@ -353,7 +366,7 @@ def single(args):
             if getattr(args, k) is not None:
                 kw[k] = getattr(args, k)
         if args.implicit_stage:
-            kw.update(implicit_stage=True, stage_context=args.stage_context)
+            kw.update(implicit_stage=True, stage_context=args.stage_context, stage_features=args.stage_features)
         cfg = ModelConfig(**kw)
         compat.seed_all(0)
         model = build_model(cfg, ckpt_encoder=args.ckpt_encoder, ckpt_decoder=args.ckpt_decoder,
@@ -449,7 +462,8 @@ def _run_child(args, mlp, n, patches):
            "--pair-fold-patch-size", str(args.pair_fold_patch_size), "--pair-fold-chunk", str(args.pair_fold_chunk),
            "--implicit-stage", str(int(args.implicit_stage)), "--stage-context", args.stage_context,
            "--stage-margin", str(args.stage_margin), "--stage-train", args.stage_train,
-           "--stage-chunk", str(args.stage_chunk), "--lambda-stage-inv-fold", repr(float(args.lambda_stage_inv_fold)),
+           "--stage-chunk", str(args.stage_chunk), "--stage-features", args.stage_features,
+           "--lambda-stage-inv-fold", repr(float(args.lambda_stage_inv_fold)),
            "--lambda-stage-composed-fold", repr(float(args.lambda_stage_composed_fold)),
            "--stage-composed-fold-map", args.stage_composed_fold_map,
            "--stage-composed-fold-pairs", str(args.stage_composed_fold_pairs),
@@ -494,10 +508,10 @@ def _deform_label(r):
     """centered_disp, or svf<factor>_res / svf<factor>_nores (older records: centered_disp);
     cascades prefix V1: / V1s1res: (frozen stage 1 without / with the residual) or are
     V2x<K>:<grad> (recursive). With the pair-map fold term on, '+pf<pairs>' (requested pairs) is
-    appended; with the implicit stage '+stg:<context>[:all][:m<E>][:inv][:cf<M>|:cfi<M>]' (':all' for mode
-    all, ':m<E>' for a margin other than 3, ':inv' with the inverse stage fold term, ':cf<M>' / ':cfi<M>' with
-    the composed stage fold term on the pair / inverse map, M the requested pairs). Older records read as
-    plain (and as weight 0, no stage)."""
+    appended; with the implicit stage '+stg:<context>[:p2][:all][:m<E>][:inv][:cf<M>|:cfi<M>]' (':p2' for
+    pass-2 features, ':all' for mode all, ':m<E>' for a margin other than 3, ':inv' with the inverse stage fold
+    term, ':cf<M>' / ':cfi<M>' with the composed stage fold term on the pair / inverse map, M the requested
+    pairs). Older records read as plain (and as weight 0, no stage, pass-1 features)."""
     cascade = r.get("cascade") or "none"
     pf = "+pf%s" % r.get("pair_fold_pairs") if (r.get("lambda_pair_fold") or 0) > 0 else ""
     if r.get("implicit_stage"):
@@ -506,9 +520,11 @@ def _deform_label(r):
         if (r.get("lambda_stage_composed_fold") or 0) > 0:
             cf = ":%s%s" % ("cfi" if r.get("stage_composed_fold_map") == "inverse" else "cf",
                             r.get("stage_composed_fold_pairs"))
-        pf += "+stg:%s%s%s%s%s" % (r.get("stage_context") or "aligned", ":all" if r.get("stage_train") == "all" else "",
-                                   ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "",
-                                   ":inv" if (r.get("lambda_stage_inv_fold") or 0) > 0 else "", cf)
+        pf += "+stg:%s%s%s%s%s%s" % (r.get("stage_context") or "aligned",
+                                     ":p2" if r.get("stage_features") == "pass2" else "",
+                                     ":all" if r.get("stage_train") == "all" else "",
+                                     ":m%s" % margin if margin not in (None, DEFAULT_MARGIN) else "",
+                                     ":inv" if (r.get("lambda_stage_inv_fold") or 0) > 0 else "", cf)
     if cascade == "recursive":
         return "V2x%s:%s" % (r.get("passes") or 2, r.get("recursive_grad") or "full") + pf
     d = r.get("deformation") or "centered_disp"

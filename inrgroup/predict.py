@@ -36,12 +36,14 @@ composed fields and the svf integration flags apply to every stage; --two-pass,
 embedded frozen stage. predict.json then also holds ``cascade`` (absent for plain checkpoints).
 
 Implicit-stage checkpoints (``model_config.implicit_stage``, inrgroup.stage; single pass or a
-recursive cascade, also with --cascade-passes K) keep the pass-1 features with the feature heads
-(later passes are encoded without them), form the coarse fields as above and refine them in
+recursive cascade, also with --cascade-passes K) keep the features of the stage's feature pass with
+the feature heads (``model_config.stage_features``: pass 1 by default, pass 2 for "pass2"; every
+other pass is encoded without them), form the coarse fields as above and refine them in
 `export_group(..., stage=stage.StageExport(...))`: T_i = phi_i o exp(w_i), inverse
 exp(-w_i) o phi_i^-1, with --recenter planned from the final fields. --two-pass,
 --svf-velocity-scale != 1, --svf-integration-steps 0 and --stream-export exit 2 before anything
-is written. predict.json ``stage`` holds the stage record (null for every other checkpoint).
+is written, and so does a "pass2" checkpoint without its recursive cascade record. predict.json
+``stage`` holds the stage record (null for every other checkpoint).
 
 --stream-export (svf_coarse without a residual: plain, --two-pass, cascades) runs
 `inrgroup.stream_export.export_streamed` instead of steps 2-5: the same files and statistics at
@@ -62,6 +64,7 @@ import sys
 import time
 import types
 from dataclasses import asdict, dataclass, field
+from typing import Any, Optional
 
 import numpy as np
 import torch
@@ -73,6 +76,7 @@ from . import recenter as RC
 from . import stage as STG
 from .coords import Grid
 from .dataio import find_subjects
+from .encoder import GroupFeatures
 from .model import ModelConfig, build_model
 from .train import git_sha
 
@@ -295,13 +299,17 @@ class FirstPass:
     `first_pass(keep_parts=True)`): the per-pass dense forward fields d_1..d_k [N, X, Y, Z, 3]
     (host), so that the forward composition uses the exact association of training and
     validation (`compose_exact`, cascade.py module docstring) instead of resampling the composed
-    field; empty for --two-pass and K = 2, where both associations are the same compose_mm(d2, d1)."""
+    field; empty for --two-pass and K = 2, where both associations are the same compose_mm(d2, d1).
+    ``stage_feats`` (`_cascade_passes` of an implicit-stage cascade with pass-2 features): the feature
+    heads of pass 2 (`encoder.GroupFeatures` without the velocity) until the caller hands them to the
+    `stage.StageExport`; None otherwise."""
     fwd: torch.Tensor
     inv: torch.Tensor
     moved: torch.Tensor
     record: dict
     passes: list = field(default_factory=list)
     parts: list = field(default_factory=list)
+    stage_feats: Optional[Any] = None
 
 
 def compose_exact(d_k, parts, i, grid, device):
@@ -463,7 +471,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
 
     ``stage``: a `stage.StageExport` of an implicit-stage model (implicit-group-stage design 5.3;
     None = no stage). Its dense fields are prepared from the coarse forward fields (``fwd``, or
-    the composed ``prior.fwd`` of a cascade, whose ``prior.parts`` then hold d_1..d_K-1); the
+    the composed ``prior.fwd`` of a cascade, whose ``prior.parts`` then hold d_1..d_K-1) and the
+    per-pass fields [d_1, ..., d_K] (the lookup positions of pass-2 features); the
     written pair is T_i = phi_i o exp(w_i), fwd_i = `stage.compose_forward`(s_i, [d_1, ..., d_K])
     (training's association), inv_i = compose_mm(coarse inv_i, e_i); --recenter plans from the group
     mean of these final forward fields. Per-subject keys coarse_residual_* (coarse pair),
@@ -515,7 +524,8 @@ def export_group(deformation, feats, subjects, images, labels, affine, grid, out
         if prior is not None and not prior.parts:
             raise ValueError("the implicit stage needs the per-pass fields of the prior passes "
                              "(first_pass(keep_parts=True))")
-        stage.prepare(comp)
+        # [d_1, ..., d_K] (host): the lookup positions of the stage's feature pass (stage-pass2-features design 5.3)
+        stage.prepare(comp, ([] if prior is None else list(prior.parts)) + [fwd])
 
     def stage_parts(i):     # [d_1, ..., d_K] of subject i on the device (single pass [d])
         head = [] if prior is None else [p[i].to(device) for p in prior.parts]
@@ -755,14 +765,17 @@ def _stage_rejection(args, scale):
     return None
 
 
-def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, store, stage=False):
+def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, store, stage=False, feature_pass=1):
     """Passes 1..K-1 of a cascade (stage models ``stages``; ``feats`` encode the original
     images with stage 1): `first_pass`, then `next_pass` for k = 2..K-1, each on the moved images
     of the passes before. Returns (the `FirstPass`, the GroupFeatures of pass K). The pass-K
     encode time goes to the last prior record as ``pass<K>_encode_s`` (K = 2: --two-pass's key).
     ``stage`` (implicit-stage cascades): keep the per-pass fields for every K, clear the pass-1
-    features' cache after `first_pass` (the caller keeps the features for the stage) and encode
-    passes >= 2 without the feature heads."""
+    features' cache after `first_pass` (with pass-1 features the caller keeps them for the stage) and
+    encode every pass k >= 2 without the feature heads except the stage's ``feature_pass`` (pass 2 for
+    ``stage_features`` "pass2", stage-pass2-features design 5.3): its encode runs the heads and is split
+    right away, the heads into ``FirstPass.stage_feats`` (for the stage only), the velocity into the
+    GroupFeatures the passes and the export use."""
     k_last = len(stages)
     fp = first_pass(stages[0].deformation, feats, images, grid, opt, keep_parts=stage or k_last >= 3)
     if stage:
@@ -772,10 +785,14 @@ def _cascade_passes(stages, feats, images, grid, opt, encoder_chunk, device, sto
         if device.type == "cuda":
             torch.cuda.empty_cache()
         t = time.time()
-        feats = _encode(stages[k - 1], fp.moved.numpy(), encoder_chunk, device, store, heads=not stage)
+        feats = _encode(stages[k - 1], fp.moved.numpy(), encoder_chunk, device, store,
+                        heads=(not stage) or k == feature_pass)
         if device.type == "cuda":
             torch.cuda.synchronize(device)
         enc_s = time.time() - t
+        if stage and k == feature_pass:     # the heads go to the stage, the velocity to the passes / export
+            fp.stage_feats = GroupFeatures(feats.grids, feats.means, feats.factors)
+            feats = GroupFeatures([], [], (), velocity=feats.velocity, velocity_factor=feats.velocity_factor)
         if k == k_last:
             (fp.passes[-1] if fp.passes else fp.record)["timing_s"]["pass%d_encode_s" % k] = enc_s
             log.info("cascade: encoded the pass-%d moved images for pass %d: %.1f s", k - 1, k, enc_s)
@@ -943,8 +960,14 @@ def run(argv=None):
         log.info("--cascade-passes: %d passes at inference (trained with %d)", runtime.passes, runtime.trained_passes)
     scale = float(args.svf_velocity_scale)
     stages = None
+    has_stage = getattr(model, "stage", None) is not None
+    feature_pass = model.stage.feature_pass if has_stage else 1   # stage-pass2-features design 5.3
     if runtime is None:
-        bad = _stage_rejection(args, scale) if getattr(model, "stage", None) is not None else None
+        if feature_pass > 1:
+            print("error: implicit-stage checkpoint %s: stage_features %s needs a recursive cascade checkpoint (it has "
+                  "no 'cascade' record)" % (args.checkpoint, cfg.stage_features), file=sys.stderr)
+            return EXIT_BAD_INPUT
+        bad = _stage_rejection(args, scale) if has_stage else None
         if bad:
             print("error: implicit-stage checkpoint %s: %s" % (args.checkpoint, bad), file=sys.stderr)
             return EXIT_BAD_INPUT
@@ -1000,7 +1023,8 @@ def run(argv=None):
     t = time.time()
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
-    feats = _encode(model if stages is None else stages[0], images, args.encoder_chunk, device, store)
+    feats = _encode(model if stages is None else stages[0], images, args.encoder_chunk, device, store,
+                    heads=feature_pass == 1)    # pass-2 features: pass 1 runs without the feature heads
     if device.type == "cuda":
         torch.cuda.synchronize(device)
     timing["encode_s"] = time.time() - t
@@ -1016,10 +1040,11 @@ def run(argv=None):
             "store_device": str(store), "gpu_peak_encode": enc_mem, "timing_s": timing}
     fp = None
     stage = None
-    if getattr(model, "stage", None) is not None:   # keeps the pass-1 features (with heads) for the implicit stage
-        stage = STG.StageExport(model.stage, feats, opt, device, train_record=stage_ck)
-        log.info("implicit stage: context %s, steps %d, train %s", model.stage.context, model.stage.steps,
-                 None if stage_ck is None else stage_ck.get("train"))
+    if has_stage:
+        if feature_pass == 1:      # keeps the pass-1 features (with heads) for the implicit stage
+            stage = STG.StageExport(model.stage, feats, opt, device, train_record=stage_ck)
+        log.info("implicit stage: context %s, steps %d, features %s, train %s", model.stage.context,
+                 model.stage.steps, cfg.stage_features, None if stage_ck is None else stage_ck.get("train"))
     if args.two_pass:
         fp = first_pass(model.deformation, feats, images, model.grid, opt)
         del feats
@@ -1033,7 +1058,10 @@ def run(argv=None):
         log.info("two-pass: encoded the pass-1 moved images: %.1f s", fp.record["timing_s"]["pass2_encode_s"])
     elif stages is not None:
         fp, feats = _cascade_passes(stages, feats, images, model.grid, opt, args.encoder_chunk, device, store,
-                                    stage=stage is not None)
+                                    stage=has_stage, feature_pass=feature_pass)
+        if has_stage and feature_pass > 1:     # the pass-2 feature heads, held only by the StageExport
+            stage = STG.StageExport(model.stage, fp.stage_feats, opt, device, train_record=stage_ck)
+            fp.stage_feats = None
         meta["cascade"] = _cascade_record(runtime, stages, fp)
     rec = export_group(model.deformation, feats, subjects, images, labels, affine, model.grid, out, opt, meta,
                        prior=fp, stage=stage)

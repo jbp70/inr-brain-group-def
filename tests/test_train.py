@@ -1139,3 +1139,204 @@ def test_train_cli_stage_composed_predict_seam(fine_export, stage1, tmp_path):
     with open(os.path.join(out, "predict.json")) as f:
         done = json.load(f)
     assert done["stage"] is not None and done["stage"]["nonfinite"] == 0
+
+
+# ------------------------------------------------------------------ pass-2 features (stage-pass2-features AC 1, 7-11)
+P2 = ["--stage-features", "pass2"]
+P2_VAL = ["--val-every", "2", "--val-subject-pairs", "--val-parcels", "synthfine", "--val-stage-folds",
+          "--val-at-start"]
+
+
+def _stage_info(stderr):
+    """The startup INFO line of the implicit stage."""
+    return [l for l in stderr.splitlines() if "implicit stage: context" in l][0]
+
+
+@pytest.mark.parametrize("context,mode", [("aligned", "stage"), ("same_voxel", "stage"), ("none", "stage"),
+                                          ("aligned", "all")])
+def test_train_cli_stage_pass2(fine_export, stage1, tmp_path, context, mode):
+    """AC 7: V2 pass-2 stage runs train, validate at steps 0 and 2 (every key of metric_names(True, True) with the
+    suffixes '', _identity, _coarse and _pass1, the 2 stage keys and the 4 stage fold keys, all finite) and checkpoint
+    with stage_features pass2 in config.json (model_config, args), last.pt and best.pt; the INFO line names the
+    features; the init line lists only encoder.heads.* / stage.* as fresh; mode stage keeps every coarse tensor."""
+    from inrgroup.validate import metric_names
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *P2_VAL, *_stage_args("v2", context, mode, stage1["nores"]), *P2)
+    _ok(res)
+    info = _stage_info(res.stderr)
+    want = "implicit stage: context %s, steps 7, features pass2, cond_dim %d" % (context, 24 if context == "none" else 48)
+    assert want in info and ("train %s;" % mode) in info, info
+    fresh = _fresh_names(res.stderr)
+    assert fresh and all(k.startswith(STAGE_PREFIXES) for k in fresh), fresh
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["stage_nonfinite"] == 0 and r["prewarp_nonfinite"] == 0
+        assert all(math.isfinite(r[k]) for k in STAGE_TRAIN_KEYS + ("loss_smooth", "loss_fold", "total", "pass1_disp_mm",
+                                                                    "pass2_disp_mm"))
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    names = metric_names(subject_pairs=True, parcels=True)
+    for v in val:
+        for m in names:
+            for s in ("", "_identity", "_coarse", "_pass1"):
+                assert math.isfinite(v["val/%s%s" % (m, s)]), m + s
+        for k in ("stage_disp_mm", "stage_lattice_err_mm") + INV_VAL_KEYS:
+            assert math.isfinite(v["val/" + k]), k
+        assert v["val/stage_lattice_err_mm"] <= 1e-3
+    assert val[0]["val/stage_disp_mm"] == 0.0 and all(val[0]["val/" + m] == 0.0 for m in INV_VAL_KEYS)
+    if mode == "stage":                                                 # frozen coarse model: same coarse keys
+        assert all(val[0]["val/%s_coarse" % m] == val[1]["val/%s_coarse" % m] for m in names)
+    ck, best, cfg = _ck(run), _ck(run, "best.pt"), _config(run)
+    for mc in (ck["model_config"], best["model_config"], cfg["model_config"]):
+        assert mc["stage_features"] == "pass2" and mc["stage_context"] == context
+    assert cfg["args"]["stage_features"] == "pass2" and ck["args"]["stage_features"] == "pass2"
+    assert ck["cascade"]["passes"] == 2 and ck["stage"]["train"] == mode
+    src = compat.torch_load(stage1["nores"])["model"]
+    assert set(ck["model"]) == set(src) | set(fresh)
+    coarse_same = [torch.equal(ck["model"][k], src[k]) for k in src]
+    assert all(coarse_same) if mode == "stage" else not all(coarse_same)
+
+
+def test_train_stage_pass2_resume_is_exact(fine_export, stage1, tmp_path):
+    """AC 8: --max-steps-this-run 2 then the same command == one uninterrupted 4-step run; a resume with
+    --stage-features pass1 or without the flag exits 2 with both configs printed and leaves last.pt at step 2."""
+    common = ["--val-every", "0", "--ckpt-every", "100"] + _stage_args("v2", init=stage1["nores"])
+    args = ["--steps", "4"] + common + P2
+    a, b = tmp_path / "a", tmp_path / "b"
+    _ok(_train(fine_export, a, *args, "--max-steps-this-run", "2"))
+    assert _ck(a)["step"] == 2 and _ck(a)["model_config"]["stage_features"] == "pass2"
+    for flags in (["--stage-features", "pass1"], []):
+        res = _train(fine_export, a, "--steps", "4", *common, *flags)
+        assert res.returncode == 2 and "ModelConfig of" in res.stderr, (flags, res.stderr[-2000:])
+        assert "differs from this command" in res.stderr
+        assert '"stage_features": "pass2"' in res.stderr and '"stage_features": "pass1"' in res.stderr
+        assert _ck(a)["step"] == 2
+    _ok(_train(fine_export, a, *args))
+    _ok(_train(fine_export, b, *args))
+    ra, rb = _records(a, "train"), _records(b, "train")
+    assert [r["step"] for r in ra] == [r["step"] for r in rb] == [1, 2, 3, 4]
+    for x, y in zip(ra, rb):
+        for k in ("total", "stage_disp_mm", "loss_smooth"):
+            assert x[k] == pytest.approx(y[k], rel=1e-5, abs=1e-7), k
+        assert x["lr"] == pytest.approx(y["lr"], rel=1e-9)
+    sa, sb = _ck(a), _ck(b)
+    for k in sa["model"]:
+        assert torch.allclose(sa["model"][k], sb["model"][k], rtol=1e-5, atol=1e-6), k
+    assert sa["step"] == sb["step"] == 4
+    assert sa["model_config"]["stage_features"] == sb["model_config"]["stage_features"] == "pass2"
+
+
+def test_train_cli_stage_pass2_startup_errors(fine_export, stage1, tmp_path):
+    """AC 9 (design 4.2): every startup error of --stage-features exits 2 with its message and leaves no run
+    directory."""
+    nores = stage1["nores"]
+    v2 = _stage_args("v2", init=nores)
+    single = _stage_args("single", init=nores)
+    cases = [
+        (NORES + P2, "--stage-features is only for --implicit-stage 1"),
+        (NORES + ["--cascade", "recursive", "--stage-features", "pass1"], "--stage-features is only for --implicit-stage 1"),
+        (v2 + ["--stage-features", "pass3"], "invalid choice"),
+        (single + P2, "--stage-features pass2 needs --cascade recursive (the stage reads pass 2 of the recursive "
+                      "cascade; got --cascade none)"),
+        (single + ["--cascade", "frozen", "--stage1-checkpoint", nores] + P2,
+         "--cascade frozen does not support implicit-stage"),
+        (_stage_args("v2", mode="all", init=nores) + ["--recursive-grad", "detach"] + P2,
+         "--stage-train all needs --recursive-grad full (joint stage training is supported with full gradients only)"),
+        (v2 + P2 + ["--lambda-pair-fold", "1"], "--lambda-pair-fold does not support implicit-stage"),
+        ([a for a in v2 if a not in ("--init-from", nores)] + P2, "--stage-train stage needs --init-from"),
+    ]
+    for k, (extra, msg) in enumerate(cases):
+        run = tmp_path / ("bad%d" % k)
+        res = _train(fine_export, run, "--steps", "1", *extra)
+        assert res.returncode == 2 and msg in res.stderr, (extra, res.stderr[-2000:])
+        assert "error:" in res.stderr
+        assert not os.path.exists(str(run)), extra
+
+
+@pytest.mark.parametrize("term", ["inverse", "composed"])
+def test_train_cli_stage_pass2_with_stage_terms(fine_export, stage1, tmp_path, term):
+    """AC 10: V2 pass-2 runs with the inverse stage fold term (hinge 10 at tau 1.5) or the composed stage fold term
+    (pair map, CF_FLAGS) exit 0 with the term's INFO line and train keys finite; validation with subject pairs."""
+    if term == "inverse":
+        flags, keys, info = INV_FORMS["hinge"][0], INV_TRAIN_KEYS, INV_INFO % INV_FORMS["hinge"][2]
+    else:
+        flags, keys, info = CF_FLAGS["pair"], CF_TRAIN_KEYS, CF_INFO % "pair"
+    run = tmp_path / "run"
+    res = _train(fine_export, run, "--steps", "2", *STAGE_VAL, *_stage_args("v2", init=stage1["nores"]), *P2, *flags)
+    _ok(res)
+    assert "features pass2" in _stage_info(res.stderr)
+    assert res.stderr.count(info) == 1, res.stderr[-3000:]
+    tr = _records(run, "train")
+    assert [r["step"] for r in tr] == [1, 2]
+    for r in tr:
+        assert r["nonfinite"] == 0 and r["stage_nonfinite"] == 0
+        assert all(math.isfinite(r[k]) for k in keys + ("loss_fold", "total")), r
+    val = _records(run, "val")
+    assert [r["step"] for r in val] == [0, 2]
+    for v in val:
+        assert math.isfinite(v["val/spair_fold_pct"]) and math.isfinite(v["val/spair_fold_pct_coarse"])
+    assert _ck(run)["model_config"]["stage_features"] == "pass2"
+
+
+def test_train_cli_stage_default_features_and_old_checkpoint(fine_export, stage1, tmp_path):
+    """AC 1 / AC 2: a stage run without the flag records stage_features pass1 (args None, INFO 'features pass1'); a
+    last.pt whose model_config lacks the key (written before the field) resumes (exit 0) and predicts (exit 0,
+    predict.json model_config.stage_features pass1, the stage record)."""
+    from inrgroup.synthetic import write_processed
+    run = tmp_path / "run"
+    args = ["--steps", "3", "--val-every", "0"] + _stage_args("v2", init=stage1["nores"])
+    res = _train(fine_export, run, *args, "--max-steps-this-run", "2")
+    _ok(res)
+    assert "steps 7, features pass1, cond_dim 48" in _stage_info(res.stderr)
+    cfg = _config(run)
+    assert cfg["model_config"]["stage_features"] == "pass1" and cfg["args"]["stage_features"] is None
+    last = os.path.join(str(run), "ckpt", "last.pt")
+    ck = compat.torch_load(last)
+    assert ck["model_config"]["stage_features"] == "pass1" and ck["step"] == 2
+    del ck["model_config"]["stage_features"]
+    torch.save(ck, last)
+    res = _train(fine_export, run, *args)
+    _ok(res)
+    assert "resumed from" in res.stderr and _ck(run)["step"] == 3
+    ck = _ck(run)
+    assert ck["model_config"]["stage_features"] == "pass1"
+    del ck["model_config"]["stage_features"]
+    old = str(tmp_path / "old_last.pt")
+    torch.save(ck, old)
+    processed = str(tmp_path / "processed")
+    write_processed(processed, 3, SHAPE, seed=5)
+    out = str(tmp_path / "pred")
+    cmd = [sys.executable, "-m", "inrgroup.predict", "--checkpoint", old, "--processed-dir", processed, "--out", out,
+           "--device", "cpu"]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=600)
+    _ok(res)
+    assert "features pass1" in res.stderr
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    assert done["model_config"]["stage_features"] == "pass1" and done["stage"]["nonfinite"] == 0
+    assert done["cascade"]["passes"] == 2
+
+
+def test_train_cli_stage_pass2_predict_seam(fine_export, stage1, tmp_path):
+    """AC 11 seam (the VT chain): the predict CLI of a V2 pass-2 last.pt with --recenter 2 --svf-integration-grid fine
+    --store-device cpu exits 0 with a stage record (0 non-finite), model_config.stage_features pass2, 2 cascade
+    passes and re-centring ok."""
+    from inrgroup.synthetic import write_processed
+    run = tmp_path / "run"
+    _ok(_train(fine_export, run, "--steps", "2", "--val-every", "0", *_stage_args("v2", init=stage1["nores"]), *P2))
+    processed = str(tmp_path / "processed")
+    write_processed(processed, 3, SHAPE, seed=5)
+    out = str(tmp_path / "pred")
+    cmd = [sys.executable, "-m", "inrgroup.predict", "--checkpoint", os.path.join(str(run), "ckpt", "last.pt"),
+           "--processed-dir", processed, "--out", out, "--device", "cpu", "--recenter", "2",
+           "--svf-integration-grid", "fine", "--store-device", "cpu"]
+    res = subprocess.run(cmd, cwd=REPO, capture_output=True, text=True, timeout=600)
+    _ok(res)
+    assert "implicit stage: context aligned, steps 7, features pass2, train stage" in res.stderr
+    with open(os.path.join(out, "predict.json")) as f:
+        done = json.load(f)
+    assert done["stage"] is not None and done["stage"]["nonfinite"] == 0 and done["stage"]["train"] == "stage"
+    assert done["model_config"]["stage_features"] == "pass2" and done["cascade"]["passes"] == 2
+    assert done["recenter"]["status"] == "ok" and done["nonfinite"] == {"fwd": 0, "inv": 0}
+    assert done["store_device"] == "cpu" and done["svf_integration"]["grid"] == "fine"

@@ -27,9 +27,10 @@ compose_mm(d2, d1), the `--two-pass` rule. Inverses fold as inv_{1..k} = compose
 e_k), e_k = the pass-k inverse of the deformation model (mask: the pass-k input image > 0).
 
 Implicit group stage (implicit-group-stage design 4.2, 5.2, 8.4): a recursive cascade of a stage
-model trains through `CascadeRuntime.stage_coarse` (pass 1 keeps its feature heads, passes >= 2
-are encoded without them) and validates through ``dense_fields(..., keep_feats1=True)``; frozen
-cascades reject stage models in either stage (`check_frozen_pair`).
+model trains through `CascadeRuntime.stage_coarse` (the feature pass keeps its feature heads, every
+other pass is encoded without them: pass 1 by default, pass 2 for ModelConfig ``stage_features``
+"pass2", stage-pass2-features design 5.1) and validates through ``dense_fields(..., keep_feats1=True)``;
+frozen cascades reject stage models in either stage (`check_frozen_pair`).
 """
 import hashlib
 import math
@@ -361,8 +362,9 @@ class CascadeFields:
     """`CascadeRuntime.dense_fields` output on the device: ``fwd`` / ``inv`` the composed dense
     displacements [N, X, Y, Z, 3] float32 mm (``inv`` None without inverses), ``pass1_fwd`` /
     ``pass1_inv`` those of pass 1 / stage 1 alone. With ``keep_feats1`` (implicit stage):
-    ``feats1`` the pass-1 `GroupFeatures` (feature heads included) and ``parts`` the per-pass dense
-    fields [d_1, ..., d_K], each [N, X, Y, Z, 3]; None otherwise."""
+    ``feats1`` the `GroupFeatures` of the stage's feature pass (feature heads included; pass 1, or
+    pass 2 for ``stage_features`` "pass2") and ``parts`` the per-pass dense fields [d_1, ..., d_K],
+    each [N, X, Y, Z, 3]; None otherwise."""
     fwd: torch.Tensor
     inv: Optional[torch.Tensor]
     pass1_fwd: torch.Tensor
@@ -413,6 +415,12 @@ class CascadeRuntime:
         if self.mode == "frozen":
             return [self.frozen.model, self.model]
         return [self.model] * self.passes
+
+    def _stage_feature_pass(self):
+        """The pass whose encode runs the feature heads for the implicit stage: ``model.stage.feature_pass``
+        (stage-pass2-features design 5.1), 1 for a model without a stage."""
+        stage = getattr(self.model, "stage", None)
+        return 1 if stage is None else int(stage.feature_pass)
 
     # -------------------------------------------------------------- training
     def train_forward(self, images, x, amp, with_fields=False):
@@ -484,10 +492,12 @@ class CascadeRuntime:
     def stage_coarse(self, images, amp, frozen, keep_fields=False):
         """Coarse part of a training step of a recursive cascade with the implicit stage
         (implicit-group-stage design 4.2): returns (feats1, us, extra_losses, stats) with ``feats1``
-        the pass-1 `GroupFeatures` of the ORIGINAL images (feature heads included; with a frozen
-        model the trunk runs without grad, the heads with grad), ``us`` the coarse displacements
+        the `GroupFeatures` of the stage's feature pass p (`_stage_feature_pass`; feature heads included,
+        encoded in the caller's grad mode: with a frozen model the trunk runs without grad, the heads with
+        grad): pass 1 on the ORIGINAL images, or (``stage_features`` "pass2", stage-pass2-features design
+        5.1) pass 2 on the images pre-warped by pass 1; ``us`` the coarse displacements
         [N, 3, X', Y', Z'] of passes 1..K and the extras / stats of `_train_recursive`
-        (``loss_smooth_coarse_pass<k>``, ``pass<k>_disp_mm``, ``prewarp_nonfinite``). Passes >= 2 are
+        (``loss_smooth_coarse_pass<k>``, ``pass<k>_disp_mm``, ``prewarp_nonfinite``). Every other pass is
         encoded without feature heads. A pass is tracked (grad) when grad is enabled, ``frozen`` is
         False and ``recursive_grad`` is "full" or it is the last pass; with ``frozen`` every u, the
         pre-warps and the extras carry no graph (no extras are built).
@@ -506,6 +516,7 @@ class CascadeRuntime:
         grid = model.grid
         f = dfm._int_factor()
         k_last = self.passes
+        fp = self._stage_feature_pass()
         grad = torch.is_grad_enabled()
         inp = images
         feats1 = None
@@ -513,11 +524,11 @@ class CascadeRuntime:
         nonfinite = 0
         for k in range(1, k_last + 1):
             track = grad and not frozen and (self.recursive_grad == "full" or k == k_last)
-            if k == 1:
+            if k == fp:
                 feats = model.encode(inp, amp=amp)
                 feats1 = feats
             with torch.set_grad_enabled(track):
-                if k > 1:
+                if k != fp:
                     feats = model.encode(inp, amp=amp, heads=False)
                 u = dfm.coarse(feats, images.device)
                 us.append(u)
@@ -548,8 +559,9 @@ class CascadeRuntime:
         e_k = deformation.invert(..., 50 iterations, tol 1e-4, mask = pass-k input image > 0) are
         folded as inv_{1..k} = compose_mm(inv_{1..k-1}, e_k).
 
-        ``keep_feats1`` (implicit stage, recursive only): keep the pass-1 `GroupFeatures` (with the
-        feature heads), encode passes >= 2 without heads, and return ``feats1`` and ``parts`` (the
+        ``keep_feats1`` (implicit stage, recursive only): keep the `GroupFeatures` of the stage's feature
+        pass p (`_stage_feature_pass`: pass 1, or pass 2 for ``stage_features`` "pass2"; with the feature
+        heads), encode every other pass without heads, and return them as ``feats1`` with ``parts`` (the
         per-pass dense fields d_1 .. d_K); the composed fields are the same."""
         if keep_feats1 and self.mode != "recursive":
             raise CascadeError("keep_feats1 needs --cascade recursive (frozen cascades do not support the stage)")
@@ -558,6 +570,7 @@ class CascadeRuntime:
         grid = self.model.grid
         stages = self.stages()
         k_last = len(stages)
+        fp = self._stage_feature_pass() if keep_feats1 else 1
         modes = [(m, m.training) for m in {id(s): s for s in stages}.values()]
         for m, _ in modes:
             m.eval()
@@ -571,8 +584,8 @@ class CascadeRuntime:
                         feats, (d, reg) = self.frozen._encode_dense(inp, with_parts=True)
                     elif keep_feats1:
                         feats = stage.encode(inp, chunk=encoder_chunk, store_device=device if encoder_chunk else None,
-                                             heads=k == 1)
-                        if k == 1:
+                                             heads=k == fp)
+                        if k == fp:
                             feats1 = feats
                         d, reg = FL.dense_maps(stage, feats, grid, point_chunk=point_chunk,
                                                subject_chunk=subject_chunk, device=device, with_parts=True)

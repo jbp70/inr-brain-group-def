@@ -40,10 +40,12 @@ builds nothing and leaves training unchanged.
 Implicit group stage (implicit-group-stage design 4, 6, 8.1; `inrgroup.stage`): --implicit-stage 1 on
 a svf_coarse model without residual (single pass or --cascade recursive) refines the coarse maps
 phi_i with a group-conditioned velocity w_i, T_i = phi_i o exp(w_i) (--stage-context aligned |
-same_voxel | none, --stage-steps squarings). Training decodes w on enlarged voxel-aligned lattices
-(--patch-align voxel, --stage-margin E per side, --stage-chunk subjects per checkpointed decode
-chunk), integrates exp(w) there and computes the losses at the inner points; the lattice smoothness
-and fold penalty (--lambda-smooth / --lambda-fold) act on s = exp(w) - id. --stage-train stage
+same_voxel | none, --stage-steps squarings, --stage-features pass1 | pass2: the encoder pass whose
+feature heads the stage reads, pass2 only with --cascade recursive; stage-pass2-features design 3, 4;
+a ModelConfig field, so a resume with another value exits 2). Training decodes w on enlarged
+voxel-aligned lattices (--patch-align voxel, --stage-margin E per side, --stage-chunk subjects per
+checkpointed decode chunk), integrates exp(w) there and computes the losses at the inner points; the
+lattice smoothness and fold penalty (--lambda-smooth / --lambda-fold) act on s = exp(w) - id. --stage-train stage
 (default) freezes the coarse model (only encoder.heads.* and stage.* train; a fresh run needs
 --init-from, which may leave only those tensors fresh), all trains jointly. Stage checkpoints and
 config.json add ``stage`` (StageTrainConfig); resume needs the same --stage-train (else exit 2;
@@ -150,7 +152,14 @@ class Trainer:
                                                                                 stage_cfg.train == "stage"))
             if cascade is not None and cascade.mode != "recursive":
                 raise ValueError(STG.unsupported_message(model.cfg, "--cascade %s" % cascade.mode))
+            feature_pass = model.stage.feature_pass
+            if feature_pass > 1 and cascade is None:     # stage-pass2-features design 3.4
+                raise ValueError("stage_features pass%d needs a recursive cascade (cascade=CascadeRuntime('recursive', "
+                                 "...))" % feature_pass)
             if (cascade is not None and stage_cfg.train == "all" and cascade.recursive_grad != "full"):
+                if feature_pass > 1:
+                    raise ValueError("--stage-train all needs --recursive-grad full (joint stage training is "
+                                     "supported with full gradients only)")
                 raise ValueError("--stage-train all with --cascade recursive needs --recursive-grad full (pass 1 "
                                  "carries the feature heads)")
             if pair_fold is not None or loss_cfg.lambda_pair_fold > 0:
@@ -297,7 +306,9 @@ class Trainer:
         """Composed maps of an implicit-stage step (implicit-group-stage design 4.2): returns (x
         [P k^3, 3], patch_shape, phi [N, P k^3, 3], parts, extra_losses, stats). Coarse part: single
         pass ``model.encode`` + ``deformation.coarse`` (under no_grad in mode "stage"), recursive
-        `CascadeRuntime.stage_coarse`; stage displacement s = exp(w) - id at the inner points
+        `CascadeRuntime.stage_coarse` (which also gives the features of the stage's feature pass: pass 1, or
+        pass 2 with ``stage_features`` "pass2", read at T_p o ... o T_K (x)); stage displacement
+        s = exp(w) - id at the inner points
         (`ImplicitStage.train_maps` on the enlarged lattices of `PatchSampler.sample_stage`);
         phi = `stage.chain_points_from(us, factor, x + s)` (T_i(x) = phi_i(x + s_i(x))) and parts =
         DeformationParts(phi, s, u_K, spacing), so the lattice regularisers act on s. With the inverse
@@ -445,6 +456,9 @@ def build_parser():
       help="--implicit-stage 1: group context of the stage decoder (default %s)" % mc.stage_context)
     a("--stage-steps", type=int, default=None,
       help="--implicit-stage 1: scaling-and-squaring steps of exp(w), 1-12 (default %d)" % mc.stage_steps)
+    a("--stage-features", default=None, choices=STG.STAGE_FEATURES,
+      help="--implicit-stage 1: the encoder pass whose feature heads the stage reads (default %s); pass2 = pass 2 of "
+           "--cascade recursive (the pass-1 moved images), read at T_2 o ... o T_K (x)" % mc.stage_features)
     a("--stage-margin", type=int, default=None,
       help="--implicit-stage 1: lattice enlargement E per side, 1-%d (default %d)" % (STG.MAX_MARGIN,
                                                                                      STG.DEFAULT_MARGIN))
@@ -475,7 +489,9 @@ def model_config_from_args(args):
                       svf_factor=args.svf_factor, svf_steps=args.svf_steps, svf_residual=bool(args.svf_residual),
                       implicit_stage=bool(args.implicit_stage),
                       stage_context=args.stage_context if args.stage_context is not None else ModelConfig.stage_context,
-                      stage_steps=args.stage_steps if args.stage_steps is not None else ModelConfig.stage_steps)
+                      stage_steps=args.stage_steps if args.stage_steps is not None else ModelConfig.stage_steps,
+                      stage_features=(args.stage_features if args.stage_features is not None
+                                      else ModelConfig.stage_features))
     cfg.validate()
     return cfg
 
@@ -506,7 +522,7 @@ def check_cascade_args(args, cfg):
         CC.check_recursive(cfg)
 
 
-STAGE_ONLY_FLAGS = ("stage_context", "stage_steps", "stage_margin", "stage_train", "stage_chunk")
+STAGE_ONLY_FLAGS = ("stage_context", "stage_steps", "stage_margin", "stage_train", "stage_chunk", "stage_features")
 # LossConfig fields of the inverse stage fold term (stage-inverse-fold design 3.2): stage-only when not default
 STAGE_INV_FOLD_FIELDS = ("lambda_stage_inv_fold", "stage_inv_fold_form", "stage_inv_fold_tau", "stage_inv_fold_delta")
 # LossConfig fields of the composed stage fold term (stage-composed-fold design 4.6): stage-only when not default
@@ -545,6 +561,10 @@ def check_stage_args(args, cfg):
         raise ValueError("--stage-chunk must be >= 1, got %d" % chunk)
     if args.cascade == "frozen":
         raise ValueError(STG.unsupported_message(cfg, "--cascade frozen") + " (use --cascade none or recursive)")
+    features = cfg.stage_features            # stage-pass2-features design 4.2
+    if STG.FEATURE_PASS[features] > 1 and args.cascade != "recursive":
+        raise ValueError("--stage-features %s needs --cascade recursive (the stage reads pass %d of the recursive "
+                         "cascade; got --cascade %s)" % (features, STG.FEATURE_PASS[features], args.cascade))
     if getattr(args, "patch_align", "off") != "voxel":
         raise ValueError("--implicit-stage 1 needs --patch-align voxel (the stage lattices are sub-blocks of the "
                          "template grid)")
@@ -561,6 +581,9 @@ def check_stage_args(args, cfg):
         raise ValueError("--lambda-stage-inv-fold > 0 needs --patch-size >= 3 (the Jacobian needs interior lattice "
                          "points), got %d" % k)
     if train == "all" and args.cascade == "recursive" and (args.recursive_grad or "full") == "detach":
+        if STG.FEATURE_PASS[features] > 1:
+            raise ValueError("--stage-train all needs --recursive-grad full (joint stage training is supported with "
+                             "full gradients only)")
         raise ValueError("--stage-train all needs --recursive-grad full (with detach pass 1, which carries the "
                          "feature heads, has no graph)")
     if float(getattr(args, "lambda_stage_composed_fold", 0.0)) > 0:   # stage-composed-fold design 7
@@ -927,10 +950,11 @@ def run(argv=None):
             model.freeze_coarse()
         n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
         k, k2 = args.patch_size, args.patch_size + 2 * stage_cfg.margin
-        log.info("implicit stage: context %s, steps %d, cond_dim %d, margin %d (lattice %d -> %d, %d decoder rows per "
-                 "step), chunk %d, train %s; %d trainable / %d frozen parameters", cfg.stage_context, cfg.stage_steps,
-                 cfg.stage_cond_dim, stage_cfg.margin, k, k2, args.group_size * args.patches * k2 ** 3,
-                 stage_cfg.chunk, stage_cfg.train, n_train, model.n_parameters() - n_train)
+        log.info("implicit stage: context %s, steps %d, features %s, cond_dim %d, margin %d (lattice %d -> %d, %d "
+                 "decoder rows per step), chunk %d, train %s; %d trainable / %d frozen parameters", cfg.stage_context,
+                 cfg.stage_steps, cfg.stage_features, cfg.stage_cond_dim, stage_cfg.margin, k, k2,
+                 args.group_size * args.patches * k2 ** 3, stage_cfg.chunk, stage_cfg.train, n_train,
+                 model.n_parameters() - n_train)
 
     runtime, cascade_cfg, ck_extra = None, None, {}
     if args.cascade != "none":

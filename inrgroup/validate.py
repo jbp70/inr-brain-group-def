@@ -37,7 +37,9 @@ New keys get ``_identity`` versions from zero fields (cached on the `ValGroup` n
 
 Implicit-stage models (``model.stage`` not None; implicit-group-stage design 5.2) always take the
 extended path: every key above on the final fields of `stage_dense_fields` (T_i = phi_i o exp(w_i),
-T_i^-1 = exp(-w_i) o phi_i^-1), ``<key>_coarse`` on the coarse fields phi_i alone (cached on the
+T_i^-1 = exp(-w_i) o phi_i^-1; the stage reads the features of its feature pass, pass 1 or with
+ModelConfig ``stage_features`` "pass2" pass 2 of the recursive cascade, at T_p o ... o T_K (x);
+stage-pass2-features design 5.2), ``<key>_coarse`` on the coarse fields phi_i alone (cached on the
 `ValGroup` while the coarse model is frozen, ``model.coarse_frozen``), ``_pass1`` / ``_identity`` as
 above, and the stage keys (no ``_identity`` / ``_coarse`` versions) on STAGE_VAL_PATCHES fixed
 voxel-aligned lattices per group: ``stage_disp_mm`` (mean |s_i| at the inner points, mean over the
@@ -389,15 +391,21 @@ def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_
 
     * coarse: single pass ``feats1 = model.encode(images, chunk=encoder_chunk)``, fwd_c from
       `fields.dense_maps`, inv_c = exp(-v_i) by ``deformation.invert``; cascade
-      `CascadeRuntime.dense_fields(..., keep_feats1=True)` (composed fwd / inv, per-pass parts);
-    * stage: ``model.stage.dense_fields(feats1, fwd_c, ...)``, per subject (s_i, e_i) =
-      ``StageFields.pair(i)``, fwd_i = `stage.compose_forward(s_i, parts_i)` (training's association),
-      inv_i = compose_mm(inv_c_i, e_i).
+      `CascadeRuntime.dense_fields(..., keep_feats1=True)` (composed fwd / inv, per-pass parts, and the
+      features of the stage's feature pass: pass 1, or pass 2 with ``stage_features`` "pass2");
+    * stage: ``model.stage.dense_fields(feats1, lookup, ...)`` with lookup =
+      ``model.stage.lookup_displacements(fwd_c, parts)`` (fwd_c itself for pass 1, d_2 for pass 2 of a K 2
+      cascade; stage-pass2-features design 5.2), per subject (s_i, e_i) = ``StageFields.pair(i)``,
+      fwd_i = `stage.compose_forward(s_i, parts_i)` (training's association), inv_i = compose_mm(inv_c_i, e_i).
     ``lattice`` (`stage_val_lattice`): also compute ``stage_metrics`` from the same pairs.
     ``stage_dets`` (stage-inverse-fold design 3.4): also keep det_s / det_e, the dense det J of the
-    same pairs (`fields.jacobian_det_grid` of s_i / e_i in voxels, the ``fold_pct`` rule)."""
+    same pairs (`fields.jacobian_det_grid` of s_i / e_i in voxels, the ``fold_pct`` rule).
+    ValueError for pass-2 features without a recursive ``cascade``."""
     grid = grid if grid is not None else model.grid
     device = torch.device(device)
+    if cascade is None and model.stage.feature_pass > 1:
+        raise ValueError("stage_features pass%d needs a recursive cascade (cascade=CascadeRuntime('recursive', ...))"
+                         % model.stage.feature_pass)
     with torch.no_grad():
         p1f = p1i = None
         if cascade is not None:
@@ -417,8 +425,9 @@ def stage_dense_fields(model, images, grid, device, point_chunk=131072, subject_
                                                            grid, INVERT_ITERS, INVERT_TOL, mask=images[i, 0] > 0)
             del reg
             parts = [fwd_c]
-        sf = model.stage.dense_fields(feats1, fwd_c, device, subject_chunk=subject_chunk, point_chunk=point_chunk)
-        del feats1
+        lookup = model.stage.lookup_displacements(fwd_c, parts, device)
+        sf = model.stage.dense_fields(feats1, lookup, device, subject_chunk=subject_chunk, point_chunk=point_chunk)
+        del feats1, lookup
         n = int(fwd_c.shape[0])
         fwd = torch.empty_like(fwd_c)
         inv = torch.empty_like(fwd_c) if inverses else None

@@ -183,7 +183,12 @@ w_i(x) = MLP(Fourier(x), f_i(phi_i(x)), m(x)) at shared template points, centres
 group at every point (sum_i w_i(x) = 0) and integrates it by scaling and squaring:
 T_i = phi_i o exp(w_i), inverse exp(-w_i) o phi_i^-1 (no fixed-point inverse). f_i are the
 feature heads (2 / 4 / 8 mm) of the pass-1 encoder read at phi_i(x) (lookup positions without
-gradient); m is the group context. Training decodes w on voxel-aligned lattices enlarged by
+gradient); with `--stage-features pass2` (`--cascade recursive` only) they are the feature heads of
+the pass-2 encoder (its input is the pass-1 moved image) read at T_2,i o ... o T_K,i(x), which is
+T_2,i(x) for K = 2: the same anatomical point as phi_i(x) on the original image, so the two
+settings differ only in which encoder pass computed the features. m is the group context
+(`aligned`: the mean of the subject features at their lookup positions; `same_voxel`: the mean of
+the feature pass's grids at x). Training decodes w on voxel-aligned lattices enlarged by
 `--stage-margin` E lattice steps per side, integrates exp(w) on each lattice and computes the
 losses at the inner k^3 points; validation and predict decode w on the 1 mm template grid and
 integrate there.
@@ -193,6 +198,7 @@ integrate there.
 | `--implicit-stage 0\|1` | 1 = add the stage (ModelConfig `implicit_stage`); needs `--deformation svf_coarse --svf-residual 0`, `--svf-steps` >= 1, `--svf-factor` >= 2, isotropic `--spacing`, `--patch-align voxel` and `--patch-spacing` = the grid spacing |
 | `--stage-context aligned\|same_voxel\|none` | group context m(x): `aligned` (default) = mean_j f_j(phi_j(x)); `same_voxel` (GroupBlock-style) = mean_j f_j(x); `none` = no context |
 | `--stage-steps T` | squarings of exp(w), 1-12 (default 7) |
+| `--stage-features pass1\|pass2` | the encoder pass whose feature heads the stage reads (ModelConfig `stage_features`, default `pass1`); `pass2` needs `--cascade recursive`: pass 1 then runs without the heads and pass 2 with them (one head set, the same parameters and initial weights as `pass1`). A resume with another value (or without the flag after a `pass2` run) exits 2 |
 | `--stage-margin E` | lattice enlargement per side, 1-8 (default 3); a patch of k plus 2 E must fit the grid |
 | `--stage-train stage\|all` | `stage` (default): the coarse model is frozen (no grad, not in the optimizer); only `encoder.heads.*` and `stage.*` train. `all`: joint training (with `--cascade recursive` it needs `--recursive-grad full`) |
 | `--stage-chunk C` | subjects per checkpointed stage decode chunk (default 1; a memory knob) |
@@ -207,7 +213,9 @@ s = exp(w) - id at the inner points; in mode `stage` the coarse model is fixed, 
 `--lambda-smooth-coarse 0` (a value > 0 adds a constant and logs a WARNING). A resume needs the
 checkpoint's `--stage-train` (else exit 2); margin and chunk may change (INFO). Not supported
 with the stage (exit 2 before anything is written): `--cascade frozen` (in either stage) and
-`--lambda-pair-fold`. Checkpoints and config.json add `stage` (train, margin, chunk). Training
+`--lambda-pair-fold`; with `--stage-features pass2` also `--cascade none` and `--stage-train all
+--recursive-grad detach` (joint stage training needs full gradients). Checkpoints and config.json
+add `stage` (train, margin, chunk). Training
 records add `stage_disp_mm` (mean |s|), `stage_w_max_mm` (max |w|), `stage_reach_mm` (max
 integration reach), `stage_reach_over_frac` (share of lattices whose reach exceeds E h) and
 `stage_nonfinite`. Validation evaluates the final fields T_i and adds `val/<m>_coarse` for every
@@ -372,6 +380,12 @@ suffix, M the requested pairs (e.g. `V2x2:full+stg:aligned:cf16`). `slurm/probe_
 flags plus `--lambda-stage-composed-fold 1 --stage-composed-fold-pairs M`, the last one also
 `--stage-composed-fold-map inverse`).
 
+Pass-2 features: `--stage-features pass1|pass2` (default pass1; pass2 needs `--implicit-stage 1` and
+`--cascade recursive`, and pass2 without `--implicit-stage 1` exits 2) selects the encoder pass whose feature
+heads the probed stage reads. Records add `stage_features` (None without the stage); labels get `:p2` right
+after the context (e.g. `V2x2:full+stg:aligned:p2`; older records read as pass1). `slurm/probe_memory.sh`
+variant: `stg_v2_aligned_p2` (`stg_v2_aligned` plus `--stage-features pass2`).
+
 ### Fold diagnostic
 
 ```bash
@@ -530,7 +544,11 @@ pass at 1 mm); K = 2 is compose(d_2, d_1) everywhere.
 `scripts/diagnose_folds.py` exits 2 for cascade checkpoints.
 
 Implicit-stage checkpoints (`--implicit-stage 1` in training; single pass or recursive cascade,
-also with `--cascade-passes K`) are detected from the checkpoint's model config. Predict computes
+also with `--cascade-passes K`) are detected from the checkpoint's model config, including its
+`stage_features`: with `pass2` the first pass is encoded without the feature heads and pass 2
+with them (its heads feed only the stage; with `--cascade-passes K` the stage still reads pass 2,
+at T_2 o ... o T_K(x)); a `pass2` checkpoint without its recursive `cascade` record exits 2 before
+anything is written. Predict computes
 the coarse fields as usual, then the aligned context and the stage velocity w_i on the 1 mm
 template grid (subject chunks of `--subject-chunk`, point chunks of `--point-chunk`) and writes
 fwd_i = T_i = phi_i o exp(w_i) and inv_i = exp(-w_i) o phi_i^-1; `--recenter` acts once on these

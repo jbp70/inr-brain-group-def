@@ -369,6 +369,31 @@ def test_probe_memory_stage_composed_variants():
     assert any(submit in ln for ln in header)
 
 
+def test_probe_memory_stage_pass2_variants():
+    """stage-pass2-features AC 12: stg_v2_aligned_p2 of slurm/probe_memory.sh is stg_v2_aligned's flags plus
+    ' --stage-features pass2'; the header documents it and has the one-job submit line (pinned to the RTX 8000)."""
+    path = os.path.join(REPO, "slurm", "probe_memory.sh")
+    names = ["stg_v2_aligned", "stg_v2_aligned_p2"]
+    script = ('eval "$(sed -n \'/^variant_flags() {/,/^}/p\' "$1")"; shift\n'
+              'for v in "$@"; do if f=$(variant_flags "$v"); then echo "$v=$f"; else echo "$v=UNKNOWN"; fi; done\n')
+    res = subprocess.run(["bash", "-c", script, "x", path] + names, capture_output=True, text=True, timeout=60)
+    assert res.returncode == 0, res.stderr
+    got = dict(ln.split("=", 1) for ln in res.stdout.splitlines())
+    assert got["stg_v2_aligned"] != "UNKNOWN"
+    assert got["stg_v2_aligned_p2"] == got["stg_v2_aligned"] + " --stage-features pass2"
+    assert got["stg_v2_aligned_p2"] == ("--ckpt-encoder --amp --deformation svf_coarse --svf-steps 7 "
+                                        "--lambda-smooth-coarse 4 --cascade recursive --passes 2 --recursive-grad full "
+                                        "--svf-factor 2 --svf-residual 0 --implicit-stage 1 --stage-context aligned "
+                                        "--stage-train stage --stage-features pass2")
+    with open(path) as f:
+        header = [ln for ln in f.read().splitlines() if ln.startswith("#")]
+    assert any(ln.split()[1:2] == ["stg_v2_aligned_p2"] for ln in header)
+    submit = ('PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_v2_aligned stg_v2_aligned_p2" '
+              'N_LIST=16,24,32 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" '
+              'sbatch --gpus=quadro_rtx_8000:1 --time=01:00:00 --mem=64G slurm/probe_memory.sh')
+    assert any(submit in ln for ln in header)
+
+
 def test_no_forbidden_account():
     for path in SLURM:
         with open(path) as f:

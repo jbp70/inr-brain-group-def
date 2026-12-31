@@ -492,3 +492,91 @@ def test_probe_constants_and_tables():
     assert pm._deform_label(v1) == "V1s1res:svf2_nores" and pm._deform_label(v2) == "V2x3:detach"
     lines = pm.table([old, v1, v2]).splitlines()
     assert lines[0].rstrip().endswith("frozen_s") and "1.250" in lines[3] and lines[4].split()[-2] == "-"
+
+
+# Pass-2 stage features (stage-pass2-features design 6 / slurm/probe_memory.sh: stg_v2_aligned_p2).
+STAGE_P2 = STAGE_VARIANTS["stg_v2_aligned"][0] + " --stage-features pass2"
+
+
+def test_probe_tiny_stage_pass2(device, tmp_path):
+    """AC 12: the pass-2 variant runs on the device (AMP on cuda): status ok, stage_features pass2 in the records and
+    the ':p2' label in the records and the table."""
+    out = str(tmp_path / "probe.json")
+    res = _probe(_SVF + STAGE_P2.split() + ["--out", out], tmp_path, device)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        recs = json.load(f)["records"]
+    assert [r["n"] for r in recs] == [2, 3]
+    for r in recs:
+        assert r["status"] == "ok" and r["nonfinite"] == 0, r
+        assert r["stage_features"] == "pass2" and r["implicit_stage"] is True and r["stage_context"] == "aligned"
+        assert r["stage_train"] == "stage" and r["cascade"] == "recursive" and r["passes"] == 2
+        assert r["step_s"] is not None and r["step_s"] > 0
+        if device.type == "cuda":
+            assert r["peak_allocated_mib"] > 0 and r["peak_reserved_mib"] >= r["peak_allocated_mib"]
+    pm = _probe_module()
+    assert all(pm._deform_label(r) == "V2x2:full+stg:aligned:p2" for r in recs)
+    assert "V2x2:full+stg:aligned:p2" in res.stdout
+
+
+def test_probe_stage_features_records(tmp_path):
+    """AC 12: with the stage and without the flag the record has stage_features pass1 (no ':p2'); without the stage it
+    is None; the child's model has the same parameter count for both values."""
+    flags = STAGE_VARIANTS["stg_v2_aligned"][0].split()
+    counts = {}
+    for name, extra in (("pass1", []), ("pass2", ["--stage-features", "pass2"])):
+        out = str(tmp_path / ("probe_%s.json" % name))
+        res = _probe(_SVF + flags + extra + ["--n-list", "2", "--steps", "1", "--device", "cpu", "--out", out], tmp_path)
+        assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+        with open(out) as f:
+            (r,) = json.load(f)["records"]
+        assert r["status"] == "ok" and r["stage_features"] == name
+        assert (":p2" in res.stdout) == (name == "pass2")
+        counts[name] = r["n_parameters"]
+    assert counts["pass1"] == counts["pass2"]
+    out = str(tmp_path / "probe_nostage.json")
+    res = _probe(_SVF + CASCADE_VARIANTS["v2_full"][0].split() + ["--n-list", "2", "--steps", "1", "--device", "cpu",
+                                                                  "--out", out], tmp_path)
+    assert res.returncode == 0, res.stdout[-3000:] + res.stderr[-3000:]
+    with open(out) as f:
+        (r,) = json.load(f)["records"]
+    assert r["implicit_stage"] is False and r["stage_features"] is None and "+stg" not in res.stdout
+
+
+@pytest.mark.parametrize("bad", [
+    ["--svf-residual", "0", "--cascade", "recursive", "--stage-features", "pass2"],          # no --implicit-stage 1
+    ["--implicit-stage", "1", "--svf-residual", "0", "--stage-features", "pass2"],           # --cascade none
+    ["--implicit-stage", "1", "--svf-residual", "0", "--cascade", "frozen", "--stage-features", "pass2"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--cascade", "recursive", "--stage-features", "pass3"],
+    ["--implicit-stage", "1", "--svf-residual", "0", "--cascade", "recursive", "--recursive-grad", "detach",
+     "--stage-train", "all", "--stage-features", "pass2"],
+], ids=lambda b: "_".join(b).replace("-", ""))
+def test_probe_bad_stage_features_flags_exit_2(tmp_path, bad):
+    """AC 12: --stage-features combinations the child cannot build exit 2 in the parent, before any child."""
+    out = tmp_path / "probe.json"
+    res = _probe(["--deformation", "svf_coarse"] + bad + ["--out", str(out)], tmp_path)
+    assert res.returncode == 2, res.stdout[-2000:] + res.stderr[-2000:]
+    assert "error:" in res.stderr and not out.exists()
+    assert "alloc_MiB" not in res.stdout
+    if "pass3" not in bad and "detach" not in bad:
+        assert "--stage-features pass2 needs" in res.stderr or "--cascade frozen" in res.stderr, res.stderr[-2000:]
+
+
+def test_probe_stage_features_labels():
+    """AC 12: ':p2' follows the context (before ':all', ':m<E>', ':inv', ':cf<M>') only for pass-2 records; records
+    without the key read as pass1; the parent's copy of the constants matches inrgroup.stage."""
+    from inrgroup import stage as STG
+    pm = _probe_module()
+    assert pm.STAGE_FEATURES == STG.STAGE_FEATURES
+    stg = {"mlp": "fourier", "n": 32, "patches": 48, "k_points": 48 * 11 ** 3, "deformation": "svf_coarse",
+           "svf_factor": 2, "svf_residual": False, "implicit_stage": True, "stage_context": "aligned",
+           "stage_train": "stage", "stage_margin": 3, "cascade": "recursive", "passes": 2, "recursive_grad": "full"}
+    assert pm._deform_label(stg) == "V2x2:full+stg:aligned"
+    assert pm._deform_label(dict(stg, stage_features="pass1")) == "V2x2:full+stg:aligned"
+    assert pm._deform_label(dict(stg, stage_features=None)) == "V2x2:full+stg:aligned"
+    p2 = dict(stg, stage_features="pass2")
+    assert pm._deform_label(p2) == "V2x2:full+stg:aligned:p2"
+    assert pm._deform_label(dict(p2, stage_context="none", stage_train="all", stage_margin=4, lambda_stage_inv_fold=1.0,
+                                 lambda_stage_composed_fold=1.0, stage_composed_fold_map="pair",
+                                 stage_composed_fold_pairs=16)) == "V2x2:full+stg:none:p2:all:m4:inv:cf16"
+    assert pm._deform_label(dict(p2, implicit_stage=False)) == "V2x2:full"

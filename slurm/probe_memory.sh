@@ -62,6 +62,9 @@
 #   stg_v2_aligned_cf16   stg_v2_aligned + 16 pairs, pair map
 #   stg_v2_aligned_cf32   stg_v2_aligned + 32 pairs, pair map
 #   stg_v2_aligned_cfi16  stg_v2_aligned_cf16 + --stage-composed-fold-map inverse (final inverse map)
+# Pass-2 feature variant (stage-pass2-features design 6; base variant's flags + --stage-features pass2: the stage
+# reads the feature heads of pass 2 of the recursive cascade instead of pass 1):
+#   stg_v2_aligned_p2     stg_v2_aligned + --stage-features pass2
 # (EXTRA_ARGS applies to every variant, so the svf settings live here.)
 #
 # Submit (from the repo clone):
@@ -73,6 +76,7 @@
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="svf2_nores stg_x2_aligned stg_x2_same_voxel stg_x2_none stg_x2_aligned_m4 stg_x2_aligned_all v2_full stg_v2_aligned stg_v2_aligned_all" N_LIST=16,24,32,48,64 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_inv stg_v2_aligned stg_v2_aligned_inv" N_LIST=16,24,32,48 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_x2_aligned stg_x2_aligned_cf16 stg_v2_aligned stg_v2_aligned_cf16 stg_v2_aligned_cf32 stg_v2_aligned_cfi16" N_LIST=16,24,32 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --gpus=quadro_rtx_8000:1 --time=01:00:00 --mem=64G slurm/probe_memory.sh
+#   PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True VARIANTS="stg_v2_aligned stg_v2_aligned_p2" N_LIST=16,24,32 P_LIST=48 MLPS=fourier EXTRA_ARGS="--enc-widths 20,40,80,120,160" sbatch --gpus=quadro_rtx_8000:1 --time=01:00:00 --mem=64G slurm/probe_memory.sh
 #
 # Environment overrides: REPO, SIF, N_LIST (default 4,8,16,24,32), P_LIST (default 16,32,48,64),
 # PATCH_SIZE (11), MLPS (fourier,siren), VARIANTS (default "ckpt ckpt_amp"), STEPS (6),
@@ -133,6 +137,7 @@ variant_flags() {
         stg_v2_aligned_cf16) echo "$(variant_flags stg_v2_aligned) --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 16" ;;
         stg_v2_aligned_cf32) echo "$(variant_flags stg_v2_aligned) --lambda-stage-composed-fold 1 --stage-composed-fold-pairs 32" ;;
         stg_v2_aligned_cfi16) echo "$(variant_flags stg_v2_aligned_cf16) --stage-composed-fold-map inverse" ;;
+        stg_v2_aligned_p2) echo "$(variant_flags stg_v2_aligned) --stage-features pass2" ;;
         *) return 1 ;;
     esac
 }

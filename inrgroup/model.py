@@ -5,7 +5,9 @@ Which modules exist depends on ``deformation``, ``svf_residual`` and ``implicit_
 decoder; ``svf_coarse`` adds the velocity head; ``svf_coarse`` without a residual builds neither feature
 heads nor a point decoder, unless ``implicit_stage`` is set: then the feature heads and the stage
 (`stage.ImplicitStage`, state_dict keys ``stage.decoder.*``) are built on top (implicit-group-stage
-design 6.1). Every parameter then receives a gradient in a training step for all ``svf_coarse``
+design 6.1); both ``stage_features`` values build the same modules (they only choose the pass whose
+encode runs the heads, stage-pass2-features design 3.3). Every parameter then receives a gradient in a
+training step for all ``svf_coarse``
 configurations without a stage and for ``centered_disp`` with the default ``feature_scales``
 (2, 4, 8). ``centered_disp`` with feature scales that omit 2 keeps the original, unused 2 mm
 decoder stage ``encoder.dec.0`` (gradient None) so that existing checkpoints load unchanged
@@ -51,10 +53,12 @@ class ModelConfig:
     svf_steps: int = 7                 # scaling-and-squaring steps (0 = no integration)
     svf_residual: bool = True          # centred INR residual on top of the coarse SVF
     # Implicit group stage (svf_coarse without residual only; implicit-group-stage design 6.1); the
-    # two stage settings are validated and used only with implicit_stage.
+    # three stage settings are validated and used only with implicit_stage.
     implicit_stage: bool = False       # correspondence-aware implicit group stage T_i = phi_i o exp(w_i)
     stage_context: str = "aligned"     # "aligned" | "same_voxel" | "none"
     stage_steps: int = 7               # scaling-and-squaring steps of exp(w), 1..12
+    stage_features: str = "pass1"      # "pass1" | "pass2": the encoder pass whose feature heads the stage reads
+                                       # (pass2: recursive cascades only; stage-pass2-features design 4.1)
 
     def to_dict(self):
         d = asdict(self)
@@ -130,6 +134,8 @@ class ModelConfig:
             need(isinstance(self.stage_steps, int) and not isinstance(self.stage_steps, bool)
                  and 1 <= self.stage_steps <= 12,
                  "stage_steps must be an int in [1, 12], got {!r}".format(self.stage_steps))
+            need(isinstance(self.stage_features, str) and self.stage_features in STG.STAGE_FEATURES,
+                 "stage_features must be one of {}, got {!r}".format(STG.STAGE_FEATURES, self.stage_features))
             sp = Grid(self.grid_shape, self.spacing).spacing
             need(sp[0] == sp[1] == sp[2], "implicit_stage needs an isotropic spacing, got {}".format(sp))
 

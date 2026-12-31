@@ -5,14 +5,18 @@ A coarse diffeomorphic model (single pass or the recursive cascade) gives per su
 phi_i = T1_i o ... o TK_i, T_k,i(z) = z + u_k,i(z), with u_k the centred, integrated coarse displacement
 of pass k. The stage refines it with a group-conditioned neural velocity field:
 
-  m(x)   = (1/N) sum_j f_j(a_j(x))                    context "aligned" (a_j = phi_j, detached)
+  m(x)   = (1/N) sum_j f_j(a_j(x))                    context "aligned" (a_j: the lookup positions, detached)
          = (1/N) sum_j f_j(x)                          context "same_voxel" (GroupBlock-style)
          = no columns                                  context "none"
   w~_i(x) = decoder(gamma(x_n), f_i(a_i(x)), m(x)),   w_i = w~_i - (1/N) sum_j w~_j  (exact centring)
   T_i = phi_i o exp(w_i),                              T_i^-1 = exp(-w_i) o phi_i^-1
 
-f_j are the pass-1 encoder feature heads of subject j (`GroupFeatures.grids`), sampled with the
-`coords.sample_features_points` rule. exp(w) is integrated by scaling and squaring with ``stage_steps``
+f_j are the encoder feature heads of subject j (`GroupFeatures.grids`) of the feature pass p, sampled with the
+`coords.sample_features_points` rule: pass 1 (ModelConfig ``stage_features`` "pass1", the default) or, in a
+recursive cascade, pass 2 ("pass2", stage-pass2-features design 3.1). Pass p encodes the moved images of passes
+1..p-1, so its features are read at the lookup positions a_j = T_p,j o ... o T_K,j (x) (detached): phi_j(x) for
+pass 1, T_2,j(x) for pass 2 of a K 2 cascade, the same anatomical point in both cases. exp(w) is integrated by
+scaling and squaring with ``stage_steps``
 squarings: in training on enlarged, voxel-aligned patch lattices (`lattice_exp`, inner points kept),
 in dense evaluation on the template grid (`StageFields.pair`, `recenter.exp_pair`). Both paths decode
 with the one formula `ImplicitStage._decode`. With the inverse stage fold term on (stage-inverse-fold
@@ -42,6 +46,8 @@ from .decoders import build_decoder
 
 STAGE_CONTEXTS = ("aligned", "same_voxel", "none")
 STAGE_TRAIN_MODES = ("stage", "all")
+STAGE_FEATURES = ("pass1", "pass2")             # ModelConfig stage_features (stage-pass2-features design 4.1)
+FEATURE_PASS = {"pass1": 1, "pass2": 2}         # the encoder pass whose feature heads the stage reads
 DEFAULT_MARGIN = 3              # lattice enlargement E (lattice steps per side), design 4.4
 MAX_MARGIN = 8
 STAGE_DENSE_ROWS = 2 ** 21      # decoder rows per call in the dense sweeps (5.1)
@@ -236,8 +242,9 @@ def train_aligned_field(gviews, aviews, factors, grid, n):
 
 def dense_aligned_field(feats1, coarse, grid, device, subject_chunk=None, point_chunk=131072):
     """m [V, C] on ``device`` at every voxel centre of ``grid`` (V = X Y Z, C order; design 5.1 sweep 1):
-    m(x) = (1/N) sum_j f_j(x + coarse_j(x)), ``coarse`` [N, X, Y, Z, 3] mm the coarse forward
-    displacements at the voxel centres (host or device). Subject chunks outermost (their feature grids
+    m(x) = (1/N) sum_j f_j(x + coarse_j(x)), ``feats1`` the feature pass's `GroupFeatures` and ``coarse``
+    [N, X, Y, Z, 3] mm its lookup displacements at the voxel centres (`ImplicitStage.lookup_displacements`;
+    pass 1: the final coarse forward displacements), host or device. Subject chunks outermost (their feature grids
     moved to ``device`` once per chunk), point chunks from `fields.grid_points` (float32 voxel centres
     cast to the grid dtype); float32 sums (float64 kept). No grad."""
     device = torch.device(device)
@@ -305,8 +312,10 @@ class ImplicitStage(nn.Module):
     ``cfg``: the `model.ModelConfig` (``implicit_stage`` true): the decoder is
     `decoders.build_decoder(cfg.decoder, cfg.stage_cond_dim, ...)` with the model's decoder settings and
     a zero output layer (w = 0, T_i = phi_i at initialisation); ``context`` = cfg.stage_context,
-    ``steps`` = cfg.stage_steps, ``factors`` = cfg.feature_scales; ``grid`` the template `coords.Grid`
-    (isotropic spacing h = the lattice spacing)."""
+    ``steps`` = cfg.stage_steps, ``factors`` = cfg.feature_scales, ``feature_pass`` p =
+    FEATURE_PASS[cfg.stage_features] (the encoder pass whose feature heads it reads; the features of
+    pass p are looked up at T_p o ... o T_K (x)); ``grid`` the template `coords.Grid` (isotropic spacing
+    h = the lattice spacing)."""
 
     def __init__(self, cfg, grid):
         super().__init__()
@@ -319,6 +328,7 @@ class ImplicitStage(nn.Module):
         self.context = str(cfg.stage_context)
         self.steps = int(cfg.stage_steps)
         self.factors = tuple(int(f) for f in cfg.feature_scales)
+        self.feature_pass = FEATURE_PASS[cfg.stage_features]
         self.grid = grid
 
     def _param_dtype(self):
@@ -326,8 +336,37 @@ class ImplicitStage(nn.Module):
 
     def _check_feats(self, feats1):
         if not feats1.grids or tuple(feats1.factors) != self.factors:
-            raise ValueError("the stage needs the pass-1 feature grids at factors {}, got {}".format(
-                self.factors, tuple(feats1.factors)))
+            raise ValueError("the stage needs the pass-{} feature grids at factors {}, got {}".format(
+                self.feature_pass, self.factors, tuple(feats1.factors)))
+
+    def lookup_displacements(self, composed, parts, device=None):
+        """The lookup displacements of the feature pass p at the voxel centres [N, X, Y, Z, 3] mm
+        (stage-pass2-features design 5.2, 5.3): the displacement of T_p o ... o T_K. ``composed``: the final
+        coarse forward displacements (all passes), ``parts``: the per-pass dense coarse fields [d_1, ..., d_K]
+        (each [N, X, Y, Z, 3]; None is allowed for p = 1). p = 1 returns ``composed`` itself, p = K returns
+        ``parts[-1]`` itself (no copy); 2 <= p < K returns a new tensor on ``parts[-1]``'s device with, per
+        subject, `compose_forward`(d_K, [d_p, ..., d_(K-1)]) computed on ``device`` (default: the parts'
+        device), the exact association of `cascade.CascadeRuntime.dense_fields`. ValueError for p > K or
+        ``parts`` None with p > 1."""
+        p = self.feature_pass
+        if p == 1:
+            return composed
+        if parts is None:
+            raise ValueError("stage_features pass{} needs the per-pass coarse fields (parts) for its lookup "
+                             "positions".format(p))
+        k = len(parts)
+        if p > k:
+            raise ValueError("stage_features pass{} reads pass {} of the coarse chain, got {} coarse pass{}".format(
+                p, p, k, "" if k == 1 else "es"))
+        if p == k:
+            return parts[-1]
+        last = parts[-1]
+        dev = torch.device(device) if device is not None else last.device
+        out = torch.empty_like(last)
+        for i in range(int(last.shape[0])):
+            out[i] = compose_forward(last[i].to(dev), [d[i].to(dev) for d in parts[p - 1:-1]], self.grid).to(
+                out.device)
+        return out
 
     def _decode(self, grids_c, a_c, m, x_n):
         """w~ [c, L, 3] = decoder(x_n [L, 3], f(a_c) [c, L, C], m [L, Cm]): subject features sampled at
@@ -339,17 +378,23 @@ class ImplicitStage(nn.Module):
 
     # -------------------------------------------------------------- training lattices
     def lattice_velocity(self, feats1, us, factor, x_enl, chunk):
-        """(w~, w) [N, L, 3] mm at the shared points x_enl [L, 3] mm (design 4.2): lookup positions
-        a = phi(x_enl) (`chain_points_from`, under no_grad), subject-chunk views made once with
-        `torch.split` (per feature level and for a) and shared by the aligned-field sweep and the decode,
-        each decode chunk one `compat.checkpoint` while grad is enabled, w = w~ - (1/N) sum_j w~_j."""
+        """(w~, w) [N, L, 3] mm at the shared points x_enl [L, 3] mm (design 4.2): ``feats1`` the feature
+        pass's `GroupFeatures`, ``us`` the coarse displacements of passes 1..K; lookup positions
+        a = T_p o ... o T_K (x_enl) (`chain_points_from` over us[p - 1:], under no_grad; phi(x_enl) for
+        p = 1), subject-chunk views made once with `torch.split` (per feature level and for a) and shared by
+        the aligned-field sweep and the decode, each decode chunk one `compat.checkpoint` while grad is
+        enabled, w = w~ - (1/N) sum_j w~_j. ValueError if ``us`` has fewer than p passes."""
+        p = self.feature_pass
+        if p > 1 and len(us) < p:
+            raise ValueError("stage_features pass{} reads pass {} of the coarse chain, got {} coarse pass{}".format(
+                p, p, len(us), "" if len(us) == 1 else "es"))
         self._check_feats(feats1)
         if not _is_int(chunk) or chunk < 1:
             raise ValueError("stage chunk must be an int >= 1, got {!r}".format(chunk))
         n = feats1.n_subjects
         x_enl = x_enl.to(us[-1].dtype)
         with torch.no_grad():
-            a = chain_points_from(us, factor, x_enl[None].expand(n, -1, -1), self.grid)
+            a = chain_points_from(us[p - 1:], factor, x_enl[None].expand(n, -1, -1), self.grid)
         gviews = [torch.split(g, chunk, dim=0) for g in feats1.grids]
         aviews = torch.split(a, chunk, dim=0)
         if self.context == "aligned":
@@ -433,8 +478,10 @@ class ImplicitStage(nn.Module):
     def dense_fields(self, feats1, coarse, device, subject_chunk=None, point_chunk=131072, out_device=None):
         """`StageFields` at every voxel centre (design 5.1 sweeps 1-2), no grad.
 
-        ``coarse`` [N, X, Y, Z, 3] mm the final coarse forward displacements (lookup positions
-        x + coarse_j(x) = phi_j(x)); aligned m from `dense_aligned_field` (dropped after the decode),
+        ``feats1`` the feature pass's `GroupFeatures`; ``coarse`` [N, X, Y, Z, 3] mm its lookup
+        displacements (`lookup_displacements`; lookup positions x + coarse_j(x) = T_p,j o ... o T_K,j (x), for
+        pass 1 the final coarse forward displacements, x + coarse_j(x) = phi_j(x)); aligned m from
+        `dense_aligned_field` (dropped after the decode),
         same_voxel means sampled per point chunk; subject chunks outermost, decoder calls capped at
         STAGE_DENSE_ROWS rows (point chunk = min(point_chunk, 2^21 // subjects in the chunk)); w~ kept
         on ``out_device`` (default ``device``) in the parameter dtype, w_sum on ``device``."""
@@ -495,14 +542,15 @@ class ImplicitStage(nn.Module):
 class StageExport:
     """The stage in `predict.export_group` (design 5.3).
 
-    ``stage``: the model's `ImplicitStage`; ``feats1``: the pass-1 `GroupFeatures` (with the feature
-    heads; released after `prepare`); ``options``: a `predict.ExportOptions` (only ``subject_chunk`` and
-    ``point_chunk`` are read); ``device``: where the sweeps and the pairs run; ``train_record``: the
-    checkpoint's ``stage`` record (`StageTrainConfig.to_dict`; None -> train / margin recorded as None,
-    one WARNING).
+    ``stage``: the model's `ImplicitStage`; ``feats1``: the `GroupFeatures` of the feature pass (with the
+    feature heads: pass 1, or pass 2 for ``stage_features`` "pass2"; released after `prepare`); ``options``:
+    a `predict.ExportOptions` (only ``subject_chunk`` and ``point_chunk`` are read); ``device``: where the
+    sweeps and the pairs run; ``train_record``: the checkpoint's ``stage`` record
+    (`StageTrainConfig.to_dict`; None -> train / margin recorded as None, one WARNING).
 
-    `prepare(comp_fwd)` runs sweeps 1-2 of design 5.1 on the coarse forward fields comp_fwd
-    [N, X, Y, Z, 3] mm (w~ on the host); `pair(i)` gives (s_i, e_i) [X, Y, Z, 3] float32 on ``device``;
+    `prepare(comp_fwd, parts)` runs sweeps 1-2 of design 5.1 at the feature pass's lookup positions
+    (`ImplicitStage.lookup_displacements` of the coarse forward fields comp_fwd [N, X, Y, Z, 3] mm and the
+    per-pass fields ``parts``; w~ on the host); `pair(i)` gives (s_i, e_i) [X, Y, Z, 3] float32 on ``device``;
     `record(per_subject)` the predict.json ``stage`` record."""
 
     def __init__(self, stage, feats1, options, device, train_record=None):
@@ -518,13 +566,17 @@ class StageExport:
         self.gpu_peak = None
         self.pairs_s = 0.0
 
-    def prepare(self, comp_fwd):
-        """Dense stage fields of the group from the coarse forward fields ``comp_fwd`` (design 5.1
-        sweeps 1-2; `ImplicitStage.dense_fields` with out_device cpu). Releases ``feats1``."""
+    def prepare(self, comp_fwd, parts=None):
+        """Dense stage fields of the group from the coarse forward fields ``comp_fwd`` and the per-pass
+        fields ``parts`` [d_1, ..., d_K] (None only for pass-1 features) at the feature pass's lookup
+        positions (`ImplicitStage.lookup_displacements`; design 5.1 sweeps 1-2; `ImplicitStage.dense_fields`
+        with out_device cpu). Releases ``feats1`` (and a composed lookup field, 2 <= p < K)."""
         if self.feats1 is None:
             raise RuntimeError("StageExport.prepare runs once per group")
-        self.fields = self.stage.dense_fields(self.feats1, comp_fwd, self.device, subject_chunk=self.subject_chunk,
+        lookup = self.stage.lookup_displacements(comp_fwd, parts, self.device)
+        self.fields = self.stage.dense_fields(self.feats1, lookup, self.device, subject_chunk=self.subject_chunk,
                                               point_chunk=self.point_chunk, out_device="cpu")
+        del lookup
         self.feats1 = None
         self.gpu_peak = compat.gpu_memory_stats(self.device)
         log.info("implicit stage (%s): aligned field %.1f s, decode %.1f s, %d decoder rows, %d non-finite",
